@@ -1,0 +1,2930 @@
+<!DOCTYPE html>
+<html lang="en" class="dark">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>AI MIDI Instrument Studio</title>
+  <!-- Tailwind CSS for responsive, modern styling -->
+  <script src="https://cdn.tailwindcss.com"></script>
+  <!-- Inter & JetBrains Mono fonts -->
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet" />
+
+  <script>
+    tailwind.config = {
+      darkMode: 'class',
+      theme: {
+        extend: {
+          fontFamily: {
+            sans: ['Inter', 'sans-serif'],
+            mono: ['JetBrains Mono', 'monospace'],
+          },
+        },
+      },
+    };
+  </script>
+
+  <style>
+    body {
+      font-family: 'Inter', sans-serif;
+      -webkit-tap-highlight-color: transparent;
+      user-select: none;
+    }
+
+    input[type="range"] {
+      accent-color: #6366f1;
+    }
+
+    /* Prevent accidental text selection while playing piano keys on touch devices */
+    .piano-surface {
+      touch-action: none;
+      user-select: none;
+      -webkit-user-select: none;
+    }
+
+    /* Active key glow animations */
+    .white-key.active {
+      background: linear-gradient(to bottom, #e0e7ff 0%, #c7d2fe 100%) !important;
+      transform: translateY(2px);
+      box-shadow: inset 0 2px 6px rgba(79, 70, 229, 0.35);
+    }
+
+    .black-key.active {
+      background: linear-gradient(to bottom, #4f46e5 0%, #3730a3 100%) !important;
+      transform: translateX(-50%) translateY(2px) !important;
+      box-shadow: 0 0 12px rgba(99, 102, 241, 0.7);
+    }
+
+    textarea, input[type="text"], input[type="password"] {
+      user-select: text;
+      -webkit-user-select: text;
+    }
+  </style>
+</head>
+
+<body class="bg-slate-950 text-slate-100 min-h-screen flex flex-col antialiased selection:bg-indigo-500/30">
+
+  <!-- Toast Notification Container (replaces alert/confirm) -->
+  <div id="toastContainer" class="fixed top-4 right-4 z-50 flex flex-col gap-2 pointer-events-none max-w-xs w-full px-2 sm:px-0"></div>
+
+  <!-- Top Header Bar -->
+  <header class="border-b border-slate-800/80 bg-slate-900/70 backdrop-blur-md sticky top-0 z-30">
+    <div class="max-w-7xl mx-auto px-4 py-3 flex flex-wrap items-center justify-between gap-3">
+      <div class="flex items-center gap-3">
+        <div class="w-9 h-9 rounded-xl bg-gradient-to-br from-indigo-500 via-violet-500 to-cyan-400 flex items-center justify-center shadow-lg shadow-indigo-500/20">
+          <svg class="w-5 h-5 text-white" fill="none" stroke="currentColor" stroke-width="2.2" viewBox="0 0 24 24">
+            <path stroke-linecap="round" stroke-linejoin="round" d="M9 19V6l12-3v13M9 19c0 1.105-1.343 2-3 2s-3-.895-3-2 1.343-2 3-2 3 .895 3 2zm12-3c0 1.105-1.343 2-3 2s-3-.895-3-2 1.343-2 3-2 3 .895 3 2zM9 10l12-3" />
+          </svg>
+        </div>
+        <div>
+          <h1 class="text-base sm:text-lg font-bold tracking-tight text-white leading-tight">AI MIDI Instrument Studio</h1>
+          <p class="text-xs text-slate-400">Prompt &rarr; Structured JSON Patch &rarr; Playable Synth</p>
+        </div>
+      </div>
+
+      <!-- Status Badges & Audio Unlock -->
+      <div class="flex items-center flex-wrap gap-2">
+        <span id="midiStatusBadge" class="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full text-xs font-medium bg-slate-800 border border-slate-700 text-slate-300">
+          <span id="midiStatusDot" class="w-2 h-2 rounded-full bg-slate-500"></span>
+          <span id="midiStatusText">MIDI: Checking...</span>
+        </span>
+
+        <button id="audioToggleBtn" type="button" class="px-3.5 py-1.5 rounded-full text-xs font-semibold bg-indigo-600 hover:bg-indigo-500 text-white transition shadow-md shadow-indigo-600/20 flex items-center gap-1.5 cursor-pointer">
+          <span id="audioDot" class="w-2 h-2 rounded-full bg-amber-300 animate-pulse"></span>
+          <span id="audioBtnLabel">Enable Audio</span>
+        </button>
+
+        <button id="audioModeToggleBtn" type="button" class="px-3 py-1.5 rounded-full text-xs font-medium bg-slate-800 hover:bg-slate-700 border border-slate-700 text-cyan-300 transition cursor-pointer" title="Switch to native HTML audio if Web Audio is muted on mobile">
+          Engine: Web Audio
+        </button>
+
+        <button id="toggleAiSettingsBtn" type="button" class="px-3 py-1.5 rounded-full text-xs font-medium bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-200 transition cursor-pointer">
+          LLM Settings
+        </button>
+      </div>
+    </div>
+  </header>
+
+  <!-- Main Workspace -->
+  <main class="flex-1 max-w-7xl w-full mx-auto px-3 sm:px-6 py-5 flex flex-col gap-5">
+
+    <!-- Optional Live LLM Settings Panel (Collapsible) -->
+    <section id="aiSettingsPanel" class="hidden rounded-2xl bg-slate-900 border border-indigo-500/30 p-4 sm:p-5 shadow-xl">
+      <div class="flex flex-wrap items-center justify-between gap-2 mb-3">
+        <div>
+          <h2 class="text-sm font-semibold text-white">AI Engine Mode (Built-in vs. Live LLM)</h2>
+          <p class="text-xs text-slate-400">Use the instant built-in sound designer, or connect your own local Ollama / OpenAI-compatible LLM.</p>
+        </div>
+        <button id="closeAiSettingsBtn" type="button" class="text-xs text-slate-400 hover:text-white px-2 py-1 rounded-lg bg-slate-800 cursor-pointer">Close</button>
+      </div>
+
+      <div class="grid grid-cols-1 md:grid-cols-3 gap-3">
+        <div>
+          <label class="block text-xs font-medium text-slate-300 mb-1">Provider Mode</label>
+          <select id="llmModeSelect" class="w-full rounded-xl bg-slate-950 border border-slate-700 px-3 py-2 text-xs text-slate-100 focus:outline-none focus:border-indigo-500">
+            <option value="builtin">Built-in Offline Sound Designer (Instant)</option>
+            <option value="ollama">Local Ollama (http://localhost:11434)</option>
+            <option value="openai">OpenAI-Compatible Endpoint (Custom Key)</option>
+          </select>
+        </div>
+
+        <div>
+          <label class="block text-xs font-medium text-slate-300 mb-1">Endpoint URL / Model Name</label>
+          <div class="flex gap-2">
+            <input id="llmEndpointInput" type="text" value="http://localhost:11434/api/chat" placeholder="API URL" class="w-3/5 rounded-xl bg-slate-950 border border-slate-700 px-3 py-2 text-xs text-slate-100 font-mono focus:outline-none focus:border-indigo-500" />
+            <input id="llmModelInput" type="text" value="llama3.2" placeholder="Model" class="w-2/5 rounded-xl bg-slate-950 border border-slate-700 px-3 py-2 text-xs text-slate-100 font-mono focus:outline-none focus:border-indigo-500" />
+          </div>
+        </div>
+
+        <div>
+          <label class="block text-xs font-medium text-slate-300 mb-1">API Key (Only if using Cloud API)</label>
+          <input id="llmApiKeyInput" type="password" placeholder="sk-... (optional for Ollama)" class="w-full rounded-xl bg-slate-950 border border-slate-700 px-3 py-2 text-xs text-slate-100 font-mono focus:outline-none focus:border-indigo-500" />
+        </div>
+      </div>
+    </section>
+
+    <!-- Prompt Input & Visualizer Grid -->
+    <section class="grid grid-cols-1 lg:grid-cols-12 gap-5">
+
+      <!-- Left: AI Prompt Console -->
+      <div class="lg:col-span-7 rounded-2xl bg-slate-900/90 border border-slate-800 p-4 sm:p-5 flex flex-col justify-between gap-4 shadow-xl">
+        <div>
+          <div class="flex items-center justify-between gap-2 mb-2">
+            <label for="promptInput" class="text-xs font-semibold uppercase tracking-wider text-indigo-400">
+              1. Describe Your Instrument or Tweak It
+            </label>
+            <span id="activeModePill" class="text-[11px] font-mono px-2.5 py-0.5 rounded-full bg-indigo-500/15 text-indigo-300 border border-indigo-500/30">
+              Mode: Offline AI
+            </span>
+          </div>
+
+          <form id="promptForm" class="flex flex-col sm:flex-row gap-2.5">
+            <input
+              id="promptInput"
+              type="text"
+              autocomplete="off"
+              placeholder='e.g. "Warm 80s analog pad with lush reverb" or "make it darker & punchier"'
+              class="flex-1 rounded-xl bg-slate-950 border border-slate-700 px-4 py-3 text-sm text-white placeholder-slate-500 focus:outline-none focus:ring-2 focus:ring-indigo-500/60 focus:border-indigo-500 transition"
+            />
+            <button
+              id="generateBtn"
+              type="submit"
+              class="px-5 py-3 rounded-xl bg-gradient-to-r from-indigo-600 to-violet-600 hover:from-indigo-500 hover:to-violet-500 text-white text-sm font-semibold shadow-lg shadow-indigo-600/25 transition flex items-center justify-center gap-2 cursor-pointer whitespace-nowrap"
+            >
+              <svg class="w-4 h-4" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24">
+                <path stroke-linecap="round" stroke-linejoin="round" d="M13 10V3L4 14h7v7l9-11h-7z" />
+              </svg>
+              <span>Design Patch</span>
+            </button>
+          </form>
+
+          <!-- Quick Starter & Iterative Refinement Chips -->
+          <div class="mt-3 flex flex-wrap gap-1.5">
+            <button type="button" data-prompt="Warm 80s analog pad with dreamy chorus and reverb" class="chip-btn px-2.5 py-1.5 rounded-lg bg-slate-800/90 hover:bg-slate-700 border border-slate-700/80 text-xs text-slate-300 transition cursor-pointer">
+              80s Analog Pad
+            </button>
+            <button type="button" data-prompt="Punchy dark acid synth bass with resonance" class="chip-btn px-2.5 py-1.5 rounded-lg bg-slate-800/90 hover:bg-slate-700 border border-slate-700/80 text-xs text-slate-300 transition cursor-pointer">
+              Acid Bass
+            </button>
+            <button type="button" data-prompt="Crystal glass bell pluck with echo" class="chip-btn px-2.5 py-1.5 rounded-lg bg-slate-800/90 hover:bg-slate-700 border border-slate-700/80 text-xs text-slate-300 transition cursor-pointer">
+              Glass Pluck
+            </button>
+            <button type="button" data-prompt="Retro 8-bit square arcade lead" class="chip-btn px-2.5 py-1.5 rounded-lg bg-slate-800/90 hover:bg-slate-700 border border-slate-700/80 text-xs text-slate-300 transition cursor-pointer">
+              8-Bit Lead
+            </button>
+            <button type="button" data-prompt="Make it darker and softer with more reverb" class="chip-btn px-2.5 py-1.5 rounded-lg bg-indigo-950/80 hover:bg-indigo-900/70 border border-indigo-500/40 text-xs text-indigo-300 transition cursor-pointer">
+              + Darker &amp; Reverb
+            </button>
+            <button type="button" data-prompt="Make it brighter and punchier" class="chip-btn px-2.5 py-1.5 rounded-lg bg-indigo-950/80 hover:bg-indigo-900/70 border border-indigo-500/40 text-xs text-indigo-300 transition cursor-pointer">
+              + Brighter &amp; Punchy
+            </button>
+          </div>
+
+          <!-- Piano & Rhodes One-Tap Presets -->
+          <div class="mt-3 pt-3 border-t border-slate-800/80">
+            <div class="text-[11px] font-semibold uppercase tracking-wider text-amber-400/90 mb-1.5">Piano &amp; Rhodes Presets</div>
+            <div class="flex flex-wrap gap-1.5">
+              <button type="button" data-preset="grandPianoLite" title="Softened grand tone, ambient pop, indie chill, delicate scoring" class="preset-btn px-2.5 py-1.5 rounded-lg bg-amber-500/10 hover:bg-amber-500/20 border border-amber-500/30 text-xs font-medium text-amber-200 transition cursor-pointer">
+                Grand Piano Lite
+              </button>
+              <button type="button" data-preset="pianomix" title="Hybrid layered piano textures, cinematic EDM, atmospheric pop, emotional hybrid keys" class="preset-btn px-2.5 py-1.5 rounded-lg bg-amber-500/10 hover:bg-amber-500/20 border border-amber-500/30 text-xs font-medium text-amber-200 transition cursor-pointer">
+                Pianomix
+              </button>
+              <button type="button" data-preset="pianopad" title="Piano–pad fusion, dream pop, chillwave ambient beds, soft cinematic layers" class="preset-btn px-2.5 py-1.5 rounded-lg bg-amber-500/10 hover:bg-amber-500/20 border border-amber-500/30 text-xs font-medium text-amber-200 transition cursor-pointer">
+                Pianopad
+              </button>
+              <button type="button" data-preset="rhodesBasic" title="Classic Rhodes tone, neo-soul, jazz-hop, smooth lounge keys" class="preset-btn px-2.5 py-1.5 rounded-lg bg-amber-500/10 hover:bg-amber-500/20 border border-amber-500/30 text-xs font-medium text-amber-200 transition cursor-pointer">
+                Rhodes Basic
+              </button>
+              <button type="button" data-preset="rhodesMk1" title="Authentic MK1 character, soul R&B, vintage jazz fusion, warm analog EP" class="preset-btn px-2.5 py-1.5 rounded-lg bg-amber-500/10 hover:bg-amber-500/20 border border-amber-500/30 text-xs font-medium text-amber-200 transition cursor-pointer">
+                Rhodes MK1
+              </button>
+              <button type="button" data-preset="torusAum" title="Resonant harmonic field tuned for hexagonal symmetry and AUM overtone fusion" class="preset-btn px-2.5 py-1.5 rounded-lg bg-fuchsia-500/15 hover:bg-fuchsia-500/25 border border-fuchsia-500/40 text-xs font-medium text-fuchsia-200 transition cursor-pointer">
+                Torus AUM Drone
+              </button>
+            </div>
+          </div>
+        </div>
+
+        <!-- Active Patch Header + Lydian Latch, Arpeggiator & Quick Preview Buttons -->
+        <div class="pt-3 border-t border-slate-800 flex flex-col gap-3">
+          <div class="flex flex-wrap items-center justify-between gap-3">
+            <div>
+              <div class="flex items-center gap-2">
+                <span class="text-xs text-slate-400">Active Instrument:</span>
+                <span id="patchNameDisplay" class="text-sm font-bold text-white">Warm 80s Analog Pad</span>
+              </div>
+              <p id="patchDescDisplay" class="text-xs text-slate-400 mt-0.5">Lush detuned saw pad with smooth attack and dreamy reverb.</p>
+            </div>
+
+            <div class="flex items-center flex-wrap gap-2">
+              <button id="mirrorToggleBtn" type="button" aria-pressed="false" class="px-3.5 py-2 rounded-xl bg-fuchsia-600/20 hover:bg-fuchsia-600/30 border border-fuchsia-500/40 text-fuchsia-200 text-xs font-semibold transition flex items-center gap-1.5 cursor-pointer" title="Cycle D–A♭ Mirror Axis mode (Off / Mirror / Dual Counterpoint)">
+                <span id="mirrorDot" class="w-2 h-2 rounded-full bg-fuchsia-400/70"></span>
+                <span id="mirrorLabel">Mirror: OFF</span>
+              </button>
+              <button id="lydianLatchBtn" type="button" aria-pressed="false" class="px-3.5 py-2 rounded-xl bg-violet-600/20 hover:bg-violet-600/30 border border-violet-500/40 text-violet-200 text-xs font-semibold transition flex items-center gap-1.5 cursor-pointer" title="Toggle continuous C Lydian chord progression">
+                <span id="lydianLatchDot" class="w-2 h-2 rounded-full bg-violet-400/70"></span>
+                <span id="lydianLatchLabel">Lydian Latch</span>
+              </button>
+              <button id="lydianArpBtn" type="button" aria-pressed="false" class="px-3.5 py-2 rounded-xl bg-cyan-600/20 hover:bg-cyan-600/30 border border-cyan-500/40 text-cyan-200 text-xs font-semibold transition flex items-center gap-1.5 cursor-pointer" title="Toggle Lydian arpeggiator mode">
+                <span id="lydianArpDot" class="w-2 h-2 rounded-full bg-cyan-400/70"></span>
+                <span id="lydianArpLabel">Lydian Arp</span>
+              </button>
+              <button id="previewChordBtn" type="button" class="px-3.5 py-2 rounded-xl bg-emerald-600/20 hover:bg-emerald-600/30 border border-emerald-500/40 text-emerald-300 text-xs font-semibold transition flex items-center gap-1.5 cursor-pointer">
+                <svg class="w-3.5 h-3.5" fill="currentColor" viewBox="0 0 24 24"><path d="M8 5v14l11-7z"/></svg>
+                <span>Audition Chord</span>
+              </button>
+              <button id="panicBtn" type="button" class="px-3 py-2 rounded-xl bg-slate-800 hover:bg-rose-950/60 border border-slate-700 hover:border-rose-500/40 text-slate-300 hover:text-rose-300 text-xs font-medium transition cursor-pointer" title="Stop all stuck notes">
+                Stop Notes
+              </button>
+            </div>
+          </div>
+
+          <!-- Compact Lydian Arpeggiator Settings Bar -->
+          <div class="rounded-xl bg-slate-950/80 border border-slate-800/90 px-3 py-2.5 flex flex-wrap items-center gap-3 text-xs">
+            <span class="text-[11px] font-semibold uppercase tracking-wider text-cyan-400/90">Arp Controls</span>
+
+            <label class="flex items-center gap-1.5 text-slate-400">
+              <span>Pattern</span>
+              <select id="arpPatternSelect" class="rounded-lg bg-slate-900 border border-slate-700 px-2 py-1 text-xs text-slate-100 focus:outline-none focus:border-cyan-500 cursor-pointer">
+                <option value="up" selected>Up</option>
+                <option value="down">Down</option>
+                <option value="updown">Up-Down</option>
+                <option value="random">Random</option>
+              </select>
+            </label>
+
+            <label class="flex items-center gap-1.5 text-slate-400">
+              <span>Rate</span>
+              <select id="arpRateSelect" class="rounded-lg bg-slate-900 border border-slate-700 px-2 py-1 text-xs text-slate-100 focus:outline-none focus:border-cyan-500 cursor-pointer">
+                <option value="4n">1/4</option>
+                <option value="8n" selected>1/8</option>
+                <option value="16n">1/16</option>
+              </select>
+            </label>
+
+            <label class="flex items-center gap-1.5 text-slate-400">
+              <span>Range</span>
+              <select id="arpOctaveSelect" class="rounded-lg bg-slate-900 border border-slate-700 px-2 py-1 text-xs text-slate-100 focus:outline-none focus:border-cyan-500 cursor-pointer">
+                <option value="1" selected>1 Oct</option>
+                <option value="2">2 Oct</option>
+              </select>
+            </label>
+
+            <label class="flex items-center gap-2 text-slate-400 ml-auto">
+              <span>BPM</span>
+              <input id="arpBpmSlider" type="range" min="65" max="150" step="1" value="100" class="w-20 sm:w-24 cursor-pointer" />
+              <span id="arpBpmVal" class="font-mono text-cyan-300 min-w-[30px] text-right">100</span>
+            </label>
+          </div>
+        </div>
+      </div>
+
+      <!-- Right: Live Oscilloscope & Active Notes Monitor -->
+      <div class="lg:col-span-5 rounded-2xl bg-slate-900/90 border border-slate-800 p-4 sm:p-5 flex flex-col justify-between gap-3 shadow-xl">
+        <div class="flex items-center justify-between">
+          <span class="text-xs font-semibold uppercase tracking-wider text-cyan-400">Live Audio Waveform</span>
+          <span id="activeNotesReadout" class="text-xs font-mono text-slate-400 bg-slate-950 px-2.5 py-1 rounded-lg border border-slate-800">
+            Notes: —
+          </span>
+        </div>
+
+        <!-- Responsive Canvas Container -->
+        <div id="visualizerContainer" class="relative w-full h-32 sm:h-36 rounded-xl bg-slate-950 border border-slate-800 overflow-hidden">
+          <canvas id="waveformCanvas" class="block w-full h-full"></canvas>
+          <div class="absolute bottom-2 right-2.5 text-[10px] font-mono text-slate-500 pointer-events-none">
+            Native Web Audio API
+          </div>
+        </div>
+
+        <div class="flex items-center justify-between text-xs text-slate-400">
+          <span>MIDI CC1 (Mod Wheel) &rarr; Filter Cutoff</span>
+          <span id="polyVoiceCount" class="font-mono text-slate-300">Polyphonic (8 voices)</span>
+        </div>
+      </div>
+    </section>
+
+    <!-- Torus Geometry, 12-Ray Hexagonal Star & D-Ab Mirror Matrix -->
+    <section id="torusSection" class="rounded-2xl bg-slate-900/90 border border-fuchsia-500/25 p-4 sm:p-5 shadow-xl">
+      <div class="flex flex-wrap items-center justify-between gap-3 mb-3">
+        <div>
+          <div class="flex items-center gap-2">
+            <h2 class="text-xs font-semibold uppercase tracking-wider text-fuchsia-400">2. Torus Geometry &amp; D&ndash;A&flat; Mirror Matrix</h2>
+            <span id="torusPhaseBadge" class="text-[10px] font-mono px-2 py-0.5 rounded-full bg-slate-800 border border-slate-700 text-slate-300">Hex Star</span>
+          </div>
+          <p id="torusStatusReadout" class="text-xs text-slate-400 mt-0.5">
+            Vertical D&ndash;A&flat; axis flips fifths &harr; fourths and major &harr; minor twins. Tap any hex cell to play.
+          </p>
+        </div>
+
+        <div class="flex items-center flex-wrap gap-2">
+          <button id="torusViewModeBtn" type="button" class="px-3 py-1.5 rounded-xl bg-slate-800 hover:bg-slate-700 border border-slate-700 text-xs font-medium text-slate-200 transition cursor-pointer">
+            View: Hex Star
+          </button>
+          <button id="torusOrderBtn" type="button" class="px-3 py-1.5 rounded-xl bg-slate-800 hover:bg-slate-700 border border-slate-700 text-xs font-medium text-indigo-300 transition cursor-pointer">
+            Order: Fifths
+          </button>
+          <button id="torusAumBtn" type="button" aria-pressed="false" class="px-3.5 py-1.5 rounded-xl bg-amber-500/15 hover:bg-amber-500/25 border border-amber-400/40 text-amber-200 text-xs font-semibold transition flex items-center gap-1.5 cursor-pointer" title="Accelerate 12 radial rays outward until they fuse into an AUM harmonic drone">
+            <span id="torusAumDot" class="w-2 h-2 rounded-full bg-amber-300/80"></span>
+            <span id="torusAumLabel">AUM Pulse</span>
+          </button>
+        </div>
+      </div>
+
+      <div id="torusCanvasContainer" class="piano-surface relative w-full h-72 sm:h-80 rounded-xl bg-slate-950 border border-slate-800 overflow-hidden">
+        <canvas id="torusCanvas" class="block w-full h-full cursor-pointer"></canvas>
+        <div class="absolute top-2.5 left-3 text-[10px] font-mono text-fuchsia-300/80 pointer-events-none">
+          D &harr; A&flat; Mirror Axis
+        </div>
+        <div class="absolute bottom-2.5 right-3 text-[10px] font-mono text-slate-500 pointer-events-none">
+          Tap cells &bull; Drag in 3D Torus
+        </div>
+      </div>
+    </section>
+
+    <!-- Playable Piano Keyboard Section -->
+    <section class="rounded-2xl bg-slate-900/90 border border-slate-800 p-4 sm:p-5 shadow-xl">
+      <div class="flex flex-wrap items-center justify-between gap-3 mb-4">
+        <div class="flex items-center gap-3">
+          <h2 class="text-xs font-semibold uppercase tracking-wider text-indigo-400">3. Playable MIDI Keyboard</h2>
+          <span class="hidden sm:inline-block text-xs text-slate-400">
+            Click / Tap keys, use your computer keyboard (<span class="font-mono text-slate-300">A-K</span>, <span class="font-mono text-slate-300">W-U</span>), or plug in a USB MIDI keyboard
+          </span>
+        </div>
+
+        <!-- Octave Controls -->
+        <div class="flex items-center gap-2">
+          <button id="octaveDownBtn" type="button" class="px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-xs font-semibold text-slate-200 cursor-pointer">
+            Oct &minus; (Z)
+          </button>
+          <span id="octaveDisplay" class="px-2.5 py-1.5 rounded-lg bg-slate-950 border border-slate-800 text-xs font-mono text-indigo-300 min-w-[74px] text-center">
+            C3 - C5
+          </span>
+          <button id="octaveUpBtn" type="button" class="px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-xs font-semibold text-slate-200 cursor-pointer">
+            Oct + (X)
+          </button>
+        </div>
+      </div>
+
+      <!-- Responsive 2-Octave Piano Keyboard -->
+      <div id="pianoKeyboard" class="piano-surface relative w-full h-44 sm:h-52 rounded-xl overflow-hidden bg-slate-950 border border-slate-700/80 shadow-inner">
+        <!-- Dynamically populated by JS for exact responsive alignment -->
+      </div>
+    </section>
+
+    <!-- Bottom Split: Live Synth Parameters + Structured JSON Patch Schema -->
+    <section class="grid grid-cols-1 lg:grid-cols-12 gap-5">
+
+      <!-- Left: Interactive Synth Controls (Manual Override) -->
+      <div class="lg:col-span-7 rounded-2xl bg-slate-900/90 border border-slate-800 p-4 sm:p-5 shadow-xl">
+        <div class="flex items-center justify-between mb-4">
+          <h2 class="text-xs font-semibold uppercase tracking-wider text-indigo-400">3. Live Synth Engine Controls</h2>
+          <span class="text-xs text-slate-400">Manual tweaks sync back to JSON</span>
+        </div>
+
+        <div class="grid grid-cols-1 sm:grid-cols-2 gap-4">
+          <!-- Oscillator Waveform -->
+          <div class="p-3 rounded-xl bg-slate-950/70 border border-slate-800">
+            <label class="block text-xs font-medium text-slate-300 mb-1.5">Oscillator Waveform</label>
+            <select id="ctrlOscType" class="w-full rounded-lg bg-slate-900 border border-slate-700 px-3 py-2 text-xs text-slate-100 focus:outline-none focus:border-indigo-500">
+              <option value="fatsawtooth">Fat Sawtooth (Analog Lush)</option>
+              <option value="sawtooth">Sawtooth (Sharp / Brass)</option>
+              <option value="fattriangle">Fat Triangle (Warm Keys)</option>
+              <option value="triangle">Triangle (Soft / Flute)</option>
+              <option value="fatsquare">Fat Square (Hollow Synth)</option>
+              <option value="square">Square (Retro 8-Bit)</option>
+              <option value="sine">Sine (Pure / Sub / Bell)</option>
+            </select>
+          </div>
+
+          <!-- Filter Cutoff -->
+          <div class="p-3 rounded-xl bg-slate-950/70 border border-slate-800">
+            <div class="flex justify-between text-xs mb-1.5">
+              <span class="font-medium text-slate-300">Filter Cutoff</span>
+              <span id="valCutoff" class="font-mono text-indigo-300">1800 Hz</span>
+            </div>
+            <input id="ctrlCutoff" type="range" min="100" max="12000" step="10" value="1800" class="w-full cursor-pointer" />
+          </div>
+
+          <!-- Filter Resonance (Q) -->
+          <div class="p-3 rounded-xl bg-slate-950/70 border border-slate-800">
+            <div class="flex justify-between text-xs mb-1.5">
+              <span class="font-medium text-slate-300">Filter Resonance (Q)</span>
+              <span id="valResonance" class="font-mono text-indigo-300">2.2</span>
+            </div>
+            <input id="ctrlResonance" type="range" min="0.5" max="14" step="0.1" value="2.2" class="w-full cursor-pointer" />
+          </div>
+
+          <!-- Attack -->
+          <div class="p-3 rounded-xl bg-slate-950/70 border border-slate-800">
+            <div class="flex justify-between text-xs mb-1.5">
+              <span class="font-medium text-slate-300">Envelope Attack</span>
+              <span id="valAttack" class="font-mono text-indigo-300">0.08 s</span>
+            </div>
+            <input id="ctrlAttack" type="range" min="0.005" max="2.0" step="0.005" value="0.08" class="w-full cursor-pointer" />
+          </div>
+
+          <!-- Release -->
+          <div class="p-3 rounded-xl bg-slate-950/70 border border-slate-800">
+            <div class="flex justify-between text-xs mb-1.5">
+              <span class="font-medium text-slate-300">Envelope Release</span>
+              <span id="valRelease" class="font-mono text-indigo-300">1.40 s</span>
+            </div>
+            <input id="ctrlRelease" type="range" min="0.05" max="4.0" step="0.05" value="1.4" class="w-full cursor-pointer" />
+          </div>
+
+          <!-- Chorus Wet -->
+          <div class="p-3 rounded-xl bg-slate-950/70 border border-slate-800">
+            <div class="flex justify-between text-xs mb-1.5">
+              <span class="font-medium text-slate-300">Chorus Width</span>
+              <span id="valChorus" class="font-mono text-indigo-300">55%</span>
+            </div>
+            <input id="ctrlChorus" type="range" min="0" max="1" step="0.01" value="0.55" class="w-full cursor-pointer" />
+          </div>
+
+          <!-- Delay Wet -->
+          <div class="p-3 rounded-xl bg-slate-950/70 border border-slate-800">
+            <div class="flex justify-between text-xs mb-1.5">
+              <span class="font-medium text-slate-300">Echo / Delay Mix</span>
+              <span id="valDelay" class="font-mono text-indigo-300">25%</span>
+            </div>
+            <input id="ctrlDelay" type="range" min="0" max="0.8" step="0.01" value="0.25" class="w-full cursor-pointer" />
+          </div>
+
+          <!-- Reverb Wet -->
+          <div class="p-3 rounded-xl bg-slate-950/70 border border-slate-800">
+            <div class="flex justify-between text-xs mb-1.5">
+              <span class="font-medium text-slate-300">Reverb Space</span>
+              <span id="valReverb" class="font-mono text-indigo-300">55%</span>
+            </div>
+            <input id="ctrlReverb" type="range" min="0" max="0.95" step="0.01" value="0.55" class="w-full cursor-pointer" />
+          </div>
+        </div>
+      </div>
+
+      <!-- Right: Live JSON Patch Schema (What the AI Outputs) -->
+      <div class="lg:col-span-5 rounded-2xl bg-slate-900/90 border border-slate-800 p-4 sm:p-5 flex flex-col gap-3 shadow-xl">
+        <div class="flex flex-wrap items-center justify-between gap-2">
+          <h2 class="text-xs font-semibold uppercase tracking-wider text-cyan-400">4. AI JSON Patch Schema</h2>
+          <div class="flex items-center gap-2">
+            <button id="applyJsonBtn" type="button" class="px-2.5 py-1 rounded-lg bg-indigo-600/20 hover:bg-indigo-600/40 border border-indigo-500/40 text-indigo-300 text-xs font-medium transition cursor-pointer">
+              Apply JSON
+            </button>
+            <button id="copyJsonBtn" type="button" class="px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-300 text-xs font-medium transition cursor-pointer">
+              Copy
+            </button>
+          </div>
+        </div>
+
+        <textarea
+          id="jsonPatchEditor"
+          spellcheck="false"
+          class="flex-1 min-h-[260px] w-full rounded-xl bg-slate-950 border border-slate-800 p-3 font-mono text-xs text-emerald-300 leading-relaxed focus:outline-none focus:border-indigo-500 resize-none"
+        ></textarea>
+
+        <p class="text-[11px] text-slate-400">
+          This JSON object is the exact bridge between an LLM and your audio engine—just like how a DAW agent writes synth presets or `.vital` patches.
+        </p>
+      </div>
+    </section>
+  </main>
+
+  <script>
+    /* =========================================================================
+     * AI MIDI INSTRUMENT STUDIO
+     * Complete self-contained Web Audio + Mobile <audio> + Web MIDI + Lydian Latch
+     * ========================================================================= */
+
+    // -------------------------
+    // 1. DEFAULT PATCH & STATE
+    // -------------------------
+    const DEFAULT_PATCH = {
+      name: "Warm 80s Analog Pad",
+      description: "Lush detuned saw pad with smooth attack and dreamy reverb.",
+      oscillator: {
+        type: "fatsawtooth",
+        spread: 24
+      },
+      envelope: {
+        attack: 0.08,
+        decay: 0.5,
+        sustain: 0.75,
+        release: 1.4
+      },
+      filter: {
+        type: "lowpass",
+        frequency: 1800,
+        Q: 2.2,
+        envOctaves: 2.2,
+        envAttack: 0.12,
+        envDecay: 0.7
+      },
+      effects: {
+        chorus: 0.55,
+        delay: 0.25,
+        delayTime: 0.32,
+        reverb: 0.55,
+        distortion: 0.04
+      }
+    };
+
+    let currentPatch = JSON.parse(JSON.stringify(DEFAULT_PATCH));
+    let baseOctave = 3; // Keyboard spans C3 to C5 by default
+    let isAudioReady = false;
+    let activeNotes = new Set(); // Currently held note names (e.g., "C4")
+    let activeVoices = new Map(); // Map<noteName, voiceObject>
+    let mouseIsDown = false;
+    let currentPointerNote = null;
+    let useHtmlAudioFallback = false;
+    let iosUnlockAudioEl = null;
+
+    // D - Ab Mirror Axis & Torus Geometry State
+    let mirrorMode = "off"; // "off" | "mirror" | "dual"
+    const sourceNoteMap = new Map(); // Map<sourceNote, string[] of active sounding notes>
+    let torusViewMode = "hex"; // "hex" | "torus3d"
+    let torusOrderMode = "fifths"; // "fifths" | "chromatic"
+    let torusHexCells = [];
+    let torusPointerDown = false;
+    let torusPointerNote = null;
+    let torusRotY = 0.45;
+    let torusRotX = 0.58;
+    let torusDragLast = null;
+
+    // 12-Ray "AUM" Accelerator & Harmonic Drone State
+    let isAumRunning = false;
+    let aumPhase = "idle"; // "idle" | "pulse" | "drone"
+    let aumTimer = null;
+    let aumStepMs = 340;
+    let aumRayIndex = 0;
+    let aumRingIndex = 0;
+    let aumActiveRayFlash = -1;
+    let aumPulseIntensity = 0;
+    let aumDroneNodes = null;
+
+    // Web Audio Graph Node References
+    let audioCtx = null;
+    let masterGain = null;
+    let compressorNode = null;
+    let analyserNode = null;
+    let waveformBuffer = null;
+    let voiceBus = null;
+    let fxInputBus = null;
+    let distDryGain = null;
+    let distWetGain = null;
+    let distShaper = null;
+    let chorusDelay = null;
+    let chorusLfo = null;
+    let chorusWetGain = null;
+    let delayNode = null;
+    let delayFeedback = null;
+    let delayWetGain = null;
+    let reverbNode = null;
+    let reverbWetGain = null;
+
+    // Continuous C Lydian Chord Progression Latch & Arpeggiator state
+    const LYDIAN_PROGRESSION = [
+      { name: "Cmaj7#11", notes: ["C3", "G3", "B3", "E4", "F#4"] },
+      { name: "D/C (II/I)", notes: ["C3", "F#3", "A3", "D4", "E4"] },
+      { name: "Em9", notes: ["E3", "B3", "D4", "F#4", "G4"] },
+      { name: "Dadd9", notes: ["D3", "A3", "E4", "F#4", "A4"] }
+    ];
+    let isLydianLatched = false;
+    let isLydianArpOn = false;
+    let lydianArpPattern = "up"; // "up" | "down" | "updown" | "random"
+    let lydianArpRate = "8n";    // "4n" | "8n" | "16n"
+    let lydianArpOctaves = 1;    // 1 | 2
+    let lydianBpm = 100;
+    let lydianStepIndex = 0;
+    let lydianArpBarStep = 0;
+    let lydianArpNoteCursor = 0;
+    let lydianActiveChordObj = LYDIAN_PROGRESSION[0];
+    let lydianStepTimer = null;
+    let lydianReleaseTimer = null;
+    let lydianStrumTimers = [];
+    let lydianCurrentNotes = [];
+
+    // -------------------------
+    // 2. TOAST NOTIFICATIONS
+    // -------------------------
+    function showToast(message, type = "info") {
+      const container = document.getElementById("toastContainer");
+      if (!container) return;
+
+      const colors = {
+        success: "bg-emerald-950/95 border-emerald-500/50 text-emerald-200",
+        error: "bg-rose-950/95 border-rose-500/50 text-rose-200",
+        info: "bg-slate-900/95 border-indigo-500/50 text-slate-100"
+      };
+
+      const toast = document.createElement("div");
+      toast.className = `pointer-events-auto px-3.5 py-2.5 rounded-xl border text-xs font-medium shadow-xl backdrop-blur-md transition-opacity duration-300 ${colors[type] || colors.info}`;
+      toast.textContent = message;
+      container.appendChild(toast);
+
+      setTimeout(() => {
+        toast.style.opacity = "0";
+        setTimeout(() => toast.remove(), 300);
+      }, 2800);
+    }
+
+    // -------------------------
+    // 3. MOBILE <AUDIO> FALLBACK & UNLOCKER
+    // -------------------------
+    const SILENT_WAV_URI = "data:audio/wav;base64,UklGRigAAABXQVZFZm10IBIAAAABAAEARKwAAIhYAQACABAAAABkYXRhAgAAAAEA";
+
+    function unlockMobileAudioSession() {
+      try {
+        if (!iosUnlockAudioEl) {
+          iosUnlockAudioEl = new Audio(SILENT_WAV_URI);
+          iosUnlockAudioEl.setAttribute("playsinline", "");
+        }
+        const p = iosUnlockAudioEl.play();
+        if (p && typeof p.catch === "function") p.catch(() => {});
+      } catch (_) {}
+    }
+
+    function encodeWavDataUri(samples, sampleRate) {
+      const numSamples = samples.length;
+      const buffer = new ArrayBuffer(44 + numSamples * 2);
+      const view = new DataView(buffer);
+
+      const writeStr = (offset, str) => {
+        for (let i = 0; i < str.length; i++) {
+          view.setUint8(offset + i, str.charCodeAt(i));
+        }
+      };
+
+      writeStr(0, "RIFF");
+      view.setUint32(4, 36 + numSamples * 2, true);
+      writeStr(8, "WAVE");
+      writeStr(12, "fmt ");
+      view.setUint32(16, 16, true);
+      view.setUint16(20, 1, true);
+      view.setUint16(22, 1, true);
+      view.setUint32(24, sampleRate, true);
+      view.setUint32(28, sampleRate * 2, true);
+      view.setUint16(32, 2, true);
+      view.setUint16(34, 16, true);
+      writeStr(36, "data");
+      view.setUint32(40, numSamples * 2, true);
+
+      let offset = 44;
+      for (let i = 0; i < numSamples; i++) {
+        const s = Math.max(-1, Math.min(1, samples[i]));
+        view.setInt16(offset, s < 0 ? s * 0x8000 : s * 0x7fff, true);
+        offset += 2;
+      }
+
+      const bytes = new Uint8Array(buffer);
+      let binary = "";
+      const chunk = 0x8000;
+      for (let i = 0; i < bytes.length; i += chunk) {
+        binary += String.fromCharCode.apply(null, bytes.subarray(i, i + chunk));
+      }
+      return "data:audio/wav;base64," + btoa(binary);
+    }
+
+    function playHtmlAudioNote(noteName, velocity = 0.85, durationSec = 0.9) {
+      try {
+        const sampleRate = 22050;
+        const totalSamples = Math.floor(sampleRate * durationSec);
+        const samples = new Float32Array(totalSamples);
+        const freq = noteNameToFreq(noteName);
+        const baseWave = currentPatch.oscillator.type.replace("fat", "");
+        const attackSamples = Math.max(100, Math.floor(sampleRate * Math.min(0.25, currentPatch.envelope.attack)));
+
+        for (let i = 0; i < totalSamples; i++) {
+          const t = i / sampleRate;
+          const phase = (t * freq) % 1;
+          let raw = 0;
+          if (baseWave === "sawtooth") raw = 2 * phase - 1;
+          else if (baseWave === "square") raw = phase < 0.5 ? 1 : -1;
+          else if (baseWave === "triangle") raw = 1 - 4 * Math.abs(phase - 0.5);
+          else raw = Math.sin(2 * Math.PI * freq * t);
+
+          const envAttack = i < attackSamples ? i / attackSamples : 1;
+          const envDecay = Math.pow(1 - i / totalSamples, 1.5);
+          samples[i] = raw * envAttack * envDecay * velocity * 0.45;
+        }
+
+        const audioEl = new Audio(encodeWavDataUri(samples, sampleRate));
+        audioEl.setAttribute("playsinline", "");
+        const playPromise = audioEl.play();
+        if (playPromise && typeof playPromise.catch === "function") {
+          playPromise.catch(() => {});
+        }
+      } catch (err) {
+        console.warn("HTML audio fallback warning:", err);
+      }
+    }
+
+    // -------------------------
+    // 4. NATIVE WEB AUDIO SYNTH ENGINE
+    // -------------------------
+    function makeDistortionCurve(amount) {
+      const k = Math.max(0, amount) * 80;
+      const samples = 2048;
+      const curve = new Float32Array(samples);
+      for (let i = 0; i < samples; i++) {
+        const x = (i * 2) / samples - 1;
+        curve[i] = k === 0 ? x : ((3 + k) * x * 20 * (Math.PI / 180)) / (Math.PI + k * Math.abs(x));
+      }
+      return curve;
+    }
+
+    function createReverbImpulse(ctx, duration = 2.4, decay = 2.5) {
+      const length = Math.floor(ctx.sampleRate * duration);
+      const impulse = ctx.createBuffer(2, length, ctx.sampleRate);
+      for (let ch = 0; ch < 2; ch++) {
+        const data = impulse.getChannelData(ch);
+        for (let i = 0; i < length; i++) {
+          const env = Math.pow(1 - i / length, decay);
+          data[i] = (Math.random() * 2 - 1) * env;
+        }
+      }
+      return impulse;
+    }
+
+    function initAudioEngine() {
+      try {
+        unlockMobileAudioSession();
+
+        if (navigator.audioSession && navigator.audioSession.type !== "playback") {
+          try {
+            navigator.audioSession.type = "playback";
+          } catch (_) {}
+        }
+
+        const AudioCtx = window.AudioContext || window.webkitAudioContext;
+        if (!AudioCtx) {
+          showToast("Web Audio API is not supported in this browser.", "error");
+          return false;
+        }
+
+        if (!audioCtx) {
+          audioCtx = new AudioCtx();
+
+          masterGain = audioCtx.createGain();
+          masterGain.gain.value = 0.92;
+
+          compressorNode = audioCtx.createDynamicsCompressor();
+          compressorNode.threshold.value = -6;
+          compressorNode.knee.value = 10;
+          compressorNode.ratio.value = 8;
+          compressorNode.attack.value = 0.003;
+          compressorNode.release.value = 0.12;
+
+          analyserNode = audioCtx.createAnalyser();
+          analyserNode.fftSize = 512;
+          waveformBuffer = new Float32Array(analyserNode.fftSize);
+
+          masterGain.connect(compressorNode);
+          compressorNode.connect(analyserNode);
+          analyserNode.connect(audioCtx.destination);
+
+          voiceBus = audioCtx.createGain();
+          voiceBus.gain.value = 1.0;
+
+          fxInputBus = audioCtx.createGain();
+          fxInputBus.gain.value = 1.0;
+
+          distDryGain = audioCtx.createGain();
+          distWetGain = audioCtx.createGain();
+          distShaper = audioCtx.createWaveShaper();
+          distShaper.oversample = "2x";
+
+          voiceBus.connect(distDryGain);
+          distDryGain.connect(fxInputBus);
+
+          voiceBus.connect(distShaper);
+          distShaper.connect(distWetGain);
+          distWetGain.connect(fxInputBus);
+
+          const drySend = audioCtx.createGain();
+          drySend.gain.value = 1.0;
+          fxInputBus.connect(drySend);
+          drySend.connect(masterGain);
+
+          // Stereo Chorus send
+          chorusDelay = audioCtx.createDelay(0.1);
+          chorusDelay.delayTime.value = 0.018;
+          chorusLfo = audioCtx.createOscillator();
+          chorusLfo.type = "sine";
+          chorusLfo.frequency.value = 1.6;
+          const chorusDepth = audioCtx.createGain();
+          chorusDepth.gain.value = 0.004;
+          chorusLfo.connect(chorusDepth);
+          chorusDepth.connect(chorusDelay.delayTime);
+          chorusLfo.start();
+
+          chorusWetGain = audioCtx.createGain();
+          fxInputBus.connect(chorusDelay);
+          chorusDelay.connect(chorusWetGain);
+          chorusWetGain.connect(masterGain);
+
+          // Feedback Delay send
+          delayNode = audioCtx.createDelay(1.5);
+          delayFeedback = audioCtx.createGain();
+          delayFeedback.gain.value = 0.35;
+          delayWetGain = audioCtx.createGain();
+
+          fxInputBus.connect(delayNode);
+          delayNode.connect(delayFeedback);
+          delayFeedback.connect(delayNode);
+          delayNode.connect(delayWetGain);
+          delayWetGain.connect(masterGain);
+
+          // Procedural Convolver Reverb send
+          reverbNode = audioCtx.createConvolver();
+          reverbNode.buffer = createReverbImpulse(audioCtx, 2.4, 2.5);
+          reverbWetGain = audioCtx.createGain();
+
+          fxInputBus.connect(reverbNode);
+          reverbNode.connect(reverbWetGain);
+          reverbWetGain.connect(masterGain);
+
+          audioCtx.onstatechange = updateAudioStatusUi;
+          applyPatchToSynth(currentPatch);
+        }
+
+        // Play a 1-sample silent buffer to wake up WebKit/iOS audio hardware
+        try {
+          const silentBuf = audioCtx.createBuffer(1, 1, 22050);
+          const silentSrc = audioCtx.createBufferSource();
+          silentSrc.buffer = silentBuf;
+          silentSrc.connect(audioCtx.destination);
+          silentSrc.start(0);
+        } catch (_) {}
+
+        if (audioCtx.state !== "running") {
+          audioCtx.resume().then(updateAudioStatusUi).catch((err) => {
+            console.warn("Audio resume warning:", err);
+          });
+        }
+
+        isAudioReady = true;
+        updateAudioStatusUi();
+        return true;
+      } catch (err) {
+        console.error("Audio initialization error:", err);
+        showToast("Could not start Web Audio. Try switching to Mobile <audio>.", "error");
+        return false;
+      }
+    }
+
+    function updateAudioStatusUi() {
+      const audioDot = document.getElementById("audioDot");
+      const audioBtnLabel = document.getElementById("audioBtnLabel");
+      const audioToggleBtn = document.getElementById("audioToggleBtn");
+      if (!audioCtx || !audioDot || !audioBtnLabel) return;
+
+      if (audioCtx.state === "running") {
+        audioDot.className = "w-2 h-2 rounded-full bg-emerald-400";
+        audioBtnLabel.textContent = "Test Sound (On)";
+        audioToggleBtn.classList.remove("bg-indigo-600", "hover:bg-indigo-500");
+        audioToggleBtn.classList.add("bg-slate-800", "hover:bg-slate-700", "border", "border-emerald-500/40");
+      } else {
+        audioDot.className = "w-2 h-2 rounded-full bg-amber-300 animate-pulse";
+        audioBtnLabel.textContent = `Enable Audio (${audioCtx.state})`;
+      }
+    }
+
+    function playDirectTestTone() {
+      unlockMobileAudioSession();
+      if (useHtmlAudioFallback) {
+        playHtmlAudioNote("C5", 0.9, 0.35);
+        setTimeout(() => playHtmlAudioNote("E5", 0.9, 0.45), 140);
+        return;
+      }
+
+      if (!initAudioEngine()) return;
+      const runBeep = () => {
+        const now = audioCtx.currentTime;
+        const osc = audioCtx.createOscillator();
+        const gain = audioCtx.createGain();
+        osc.type = "triangle";
+        osc.frequency.setValueAtTime(523.25, now);
+        osc.frequency.setValueAtTime(659.25, now + 0.12);
+        gain.gain.setValueAtTime(0.001, now);
+        gain.gain.linearRampToValueAtTime(0.45, now + 0.02);
+        gain.gain.exponentialRampToValueAtTime(0.001, now + 0.35);
+        osc.connect(gain);
+        gain.connect(audioCtx.destination);
+        osc.start(now);
+        osc.stop(now + 0.38);
+      };
+
+      if (audioCtx.state !== "running") {
+        audioCtx.resume().then(() => {
+          updateAudioStatusUi();
+          runBeep();
+        }).catch(() => {
+          playHtmlAudioNote("C5", 0.9, 0.4);
+        });
+      } else {
+        runBeep();
+      }
+    }
+
+    function sanitizePatch(raw) {
+      const clamp = (val, min, max, fallback) => {
+        const num = Number(val);
+        if (Number.isNaN(num)) return fallback;
+        return Math.min(max, Math.max(min, num));
+      };
+
+      const validOscs = ["sine", "triangle", "sawtooth", "square", "fatsawtooth", "fattriangle", "fatsquare"];
+      const validFilters = ["lowpass", "highpass", "bandpass"];
+
+      const oscType = validOscs.includes(raw?.oscillator?.type) ? raw.oscillator.type : "fatsawtooth";
+      const filterType = validFilters.includes(raw?.filter?.type) ? raw.filter.type : "lowpass";
+
+      return {
+        name: String(raw?.name || "Custom AI Instrument").slice(0, 60),
+        description: String(raw?.description || "AI-designed synthesizer patch.").slice(0, 140),
+        oscillator: {
+          type: oscType,
+          spread: clamp(raw?.oscillator?.spread, 0, 60, 20)
+        },
+        envelope: {
+          attack: clamp(raw?.envelope?.attack, 0.005, 2.5, 0.05),
+          decay: clamp(raw?.envelope?.decay, 0.02, 2.5, 0.3),
+          sustain: clamp(raw?.envelope?.sustain, 0.0, 1.0, 0.6),
+          release: clamp(raw?.envelope?.release, 0.05, 4.5, 0.8)
+        },
+        filter: {
+          type: filterType,
+          frequency: Math.round(clamp(raw?.filter?.frequency, 80, 14000, 1800)),
+          Q: Number(clamp(raw?.filter?.Q, 0.5, 14, 2).toFixed(1)),
+          envOctaves: Number(clamp(raw?.filter?.envOctaves, 0, 5, 2).toFixed(2)),
+          envAttack: Number(clamp(raw?.filter?.envAttack, 0.005, 2.0, 0.05).toFixed(3)),
+          envDecay: Number(clamp(raw?.filter?.envDecay, 0.02, 2.5, 0.4).toFixed(2))
+        },
+        effects: {
+          chorus: Number(clamp(raw?.effects?.chorus, 0, 1, 0.25).toFixed(2)),
+          delay: Number(clamp(raw?.effects?.delay, 0, 0.8, 0.15).toFixed(2)),
+          delayTime: Number(clamp(raw?.effects?.delayTime, 0.08, 0.75, 0.3).toFixed(2)),
+          reverb: Number(clamp(raw?.effects?.reverb, 0, 0.95, 0.35).toFixed(2)),
+          distortion: Number(clamp(raw?.effects?.distortion, 0, 0.85, 0).toFixed(2))
+        }
+      };
+    }
+
+    function applyPatchToSynth(patch) {
+      const clean = sanitizePatch(patch);
+      currentPatch = clean;
+
+      if (audioCtx) {
+        try {
+          const now = audioCtx.currentTime;
+          chorusWetGain.gain.setTargetAtTime(clean.effects.chorus * 0.65, now, 0.04);
+          delayWetGain.gain.setTargetAtTime(clean.effects.delay * 0.6, now, 0.04);
+          delayNode.delayTime.setTargetAtTime(clean.effects.delayTime, now, 0.06);
+          reverbWetGain.gain.setTargetAtTime(clean.effects.reverb * 0.75, now, 0.04);
+
+          const distAmt = clean.effects.distortion;
+          distShaper.curve = makeDistortionCurve(distAmt);
+          distDryGain.gain.setTargetAtTime(1.0, now, 0.04);
+          distWetGain.gain.setTargetAtTime(distAmt > 0.01 ? 0.55 : 0.0, now, 0.04);
+
+          for (const voice of activeVoices.values()) {
+            voice.filter.type = clean.filter.type;
+            voice.filter.frequency.setTargetAtTime(clean.filter.frequency, now, 0.03);
+            voice.filter.Q.setTargetAtTime(clean.filter.Q, now, 0.03);
+          }
+        } catch (err) {
+          console.error("Failed applying patch to synth:", err);
+        }
+      }
+
+      syncUiWithPatch(clean);
+    }
+
+    // -------------------------
+    // 5. NOTE CONVERSION & KEYBOARD HIGHLIGHTS
+    // -------------------------
+    const NOTE_SEMITONES = {
+      C: 0, "C#": 1, Db: 1,
+      D: 2, "D#": 3, Eb: 3,
+      E: 4,
+      F: 5, "F#": 6, Gb: 6,
+      G: 7, "G#": 8, Ab: 8,
+      A: 9, "A#": 10, Bb: 10,
+      B: 11
+    };
+
+    function updateKeyHighlight(noteName, isActive) {
+      const container = document.getElementById("pianoKeyboard");
+      if (!container) return;
+      const escaped = typeof CSS !== "undefined" && typeof CSS.escape === "function"
+        ? CSS.escape(noteName)
+        : noteName.replace(/([#"])/g, "\\$1");
+      const keyEl = container.querySelector(`[data-note="${escaped}"]`);
+      if (keyEl) {
+        keyEl.classList.toggle("active", Boolean(isActive));
+      }
+    }
+
+    function noteNameToMidi(noteName) {
+      const match = /^([A-G][#b]?)(-?\d+)$/.exec(noteName);
+      if (!match) return 60;
+      const semitone = NOTE_SEMITONES[match[1]] ?? 0;
+      const octave = parseInt(match[2], 10);
+      return (octave + 1) * 12 + semitone;
+    }
+
+    function transposeNoteName(noteName, semitones) {
+      const midi = Math.max(24, Math.min(96, noteNameToMidi(noteName) + semitones));
+      return midiNumberToNoteName(midi);
+    }
+
+    function noteNameToFreq(noteName) {
+      const midi = noteNameToMidi(noteName);
+      return 440 * Math.pow(2, (midi - 69) / 12);
+    }
+
+    // D - Ab Mirror Reflection Formula: midi' = 2 * pivotMidi - midi (D4 = MIDI 62)
+    function mirrorNoteDAFlat(noteName, pivotMidi = 62) {
+      const midi = noteNameToMidi(noteName);
+      const mirrored = Math.max(24, Math.min(96, 2 * pivotMidi - midi));
+      return midiNumberToNoteName(mirrored);
+    }
+
+    function updateMirrorUi() {
+      const btn = document.getElementById("mirrorToggleBtn");
+      const dot = document.getElementById("mirrorDot");
+      const label = document.getElementById("mirrorLabel");
+      if (!btn || !dot || !label) return;
+
+      const isActive = mirrorMode !== "off";
+      btn.setAttribute("aria-pressed", String(isActive));
+
+      if (mirrorMode === "off") {
+        btn.className = "px-3.5 py-2 rounded-xl bg-fuchsia-600/20 hover:bg-fuchsia-600/30 border border-fuchsia-500/40 text-fuchsia-200 text-xs font-semibold transition flex items-center gap-1.5 cursor-pointer";
+        dot.className = "w-2 h-2 rounded-full bg-fuchsia-400/70";
+        label.textContent = "Mirror: OFF";
+      } else if (mirrorMode === "mirror") {
+        btn.className = "px-3.5 py-2 rounded-xl bg-fuchsia-600 hover:bg-fuchsia-500 border border-fuchsia-400 text-white text-xs font-semibold shadow-lg shadow-fuchsia-600/30 transition flex items-center gap-1.5 cursor-pointer";
+        dot.className = "w-2 h-2 rounded-full bg-amber-300 animate-pulse";
+        label.textContent = "Mirror: D–A♭";
+      } else {
+        btn.className = "px-3.5 py-2 rounded-xl bg-gradient-to-r from-fuchsia-600 to-indigo-600 hover:from-fuchsia-500 hover:to-indigo-500 border border-fuchsia-300/60 text-white text-xs font-semibold shadow-lg shadow-fuchsia-600/30 transition flex items-center gap-1.5 cursor-pointer";
+        dot.className = "w-2 h-2 rounded-full bg-emerald-300 animate-ping";
+        label.textContent = "Mirror: Dual";
+      }
+    }
+
+    function cycleMirrorMode() {
+      const order = ["off", "mirror", "dual"];
+      mirrorMode = order[(order.indexOf(mirrorMode) + 1) % order.length];
+      updateMirrorUi();
+      const descriptions = {
+        off: "D–A♭ Mirror OFF (normal tuning).",
+        mirror: "D–A♭ Mirror ON — every major chord flips to its minor twin!",
+        dual: "D–A♭ Dual Counterpoint — plays both original & mirrored notes together!"
+      };
+      showToast(descriptions[mirrorMode], "info");
+    }
+
+    // Continuous C Lydian Chord Progression Latch & Arpeggiator
+    function updateLydianLatchUi(chordName = "") {
+      const btn = document.getElementById("lydianLatchBtn");
+      const dot = document.getElementById("lydianLatchDot");
+      const label = document.getElementById("lydianLatchLabel");
+      if (!btn || !dot || !label) return;
+
+      btn.setAttribute("aria-pressed", String(isLydianLatched));
+      if (isLydianLatched) {
+        btn.classList.remove("bg-violet-600/20", "hover:bg-violet-600/30", "border-violet-500/40", "text-violet-200");
+        btn.classList.add("bg-violet-600", "hover:bg-violet-500", "border-violet-400", "text-white", "shadow-lg", "shadow-violet-600/30");
+        dot.className = "w-2 h-2 rounded-full bg-emerald-300 animate-ping";
+        label.textContent = chordName ? `Lydian: ${chordName}` : "Lydian: Playing";
+      } else {
+        btn.classList.remove("bg-violet-600", "hover:bg-violet-500", "border-violet-400", "text-white", "shadow-lg", "shadow-violet-600/30");
+        btn.classList.add("bg-violet-600/20", "hover:bg-violet-600/30", "border-violet-500/40", "text-violet-200");
+        dot.className = "w-2 h-2 rounded-full bg-violet-400/70";
+        label.textContent = "Lydian Latch";
+      }
+      updateLydianArpUi();
+    }
+
+    function updateLydianArpUi() {
+      const btn = document.getElementById("lydianArpBtn");
+      const dot = document.getElementById("lydianArpDot");
+      const label = document.getElementById("lydianArpLabel");
+      if (!btn || !dot || !label) return;
+
+      const active = isLydianArpOn;
+      btn.setAttribute("aria-pressed", String(active));
+      if (active) {
+        btn.classList.remove("bg-cyan-600/20", "hover:bg-cyan-600/30", "border-cyan-500/40", "text-cyan-200");
+        btn.classList.add("bg-cyan-600", "hover:bg-cyan-500", "border-cyan-400", "text-white", "shadow-lg", "shadow-cyan-600/30");
+        dot.className = isLydianLatched
+          ? "w-2 h-2 rounded-full bg-emerald-300 animate-ping"
+          : "w-2 h-2 rounded-full bg-emerald-300";
+        label.textContent = "Arp: ON";
+      } else {
+        btn.classList.remove("bg-cyan-600", "hover:bg-cyan-500", "border-cyan-400", "text-white", "shadow-lg", "shadow-cyan-600/30");
+        btn.classList.add("bg-cyan-600/20", "hover:bg-cyan-600/30", "border-cyan-500/40", "text-cyan-200");
+        dot.className = "w-2 h-2 rounded-full bg-cyan-400/70";
+        label.textContent = "Lydian Arp";
+      }
+    }
+
+    function clearLydianTimers() {
+      if (lydianStepTimer) {
+        clearTimeout(lydianStepTimer);
+        lydianStepTimer = null;
+      }
+      if (lydianReleaseTimer) {
+        clearTimeout(lydianReleaseTimer);
+        lydianReleaseTimer = null;
+      }
+      lydianStrumTimers.forEach((id) => clearTimeout(id));
+      lydianStrumTimers = [];
+    }
+
+    function releaseLydianNotes() {
+      lydianCurrentNotes.forEach((n) => triggerNoteOff(n));
+      lydianCurrentNotes = [];
+    }
+
+    function getArpPoolForChord(chord) {
+      const baseNotes = chord.notes.slice();
+      if (lydianArpOctaves >= 2) {
+        const upperNotes = baseNotes.map((n) => transposeNoteName(n, 12));
+        return baseNotes.concat(upperNotes);
+      }
+      return baseNotes;
+    }
+
+    function getArpTiming() {
+      const beatMs = 60000 / Math.max(50, lydianBpm);
+      if (lydianArpRate === "4n") return { stepMs: beatMs, stepsPerBar: 4 };
+      if (lydianArpRate === "16n") return { stepMs: beatMs / 4, stepsPerBar: 16 };
+      return { stepMs: beatMs / 2, stepsPerBar: 8 }; // default 1/8
+    }
+
+    function pickArpNote(pool, cursor) {
+      const len = pool.length;
+      if (len <= 1) return pool[0];
+
+      if (lydianArpPattern === "down") {
+        return pool[len - 1 - (cursor % len)];
+      }
+      if (lydianArpPattern === "updown") {
+        const cycle = 2 * len - 2;
+        const pos = cursor % cycle;
+        const idx = pos < len ? pos : cycle - pos;
+        return pool[idx];
+      }
+      if (lydianArpPattern === "random") {
+        return pool[Math.floor(Math.random() * len)];
+      }
+      // Default: "up"
+      return pool[cursor % len];
+    }
+
+    function playNextLydianArpStep() {
+      if (!isLydianLatched || !isLydianArpOn) return;
+
+      clearLydianTimers();
+      releaseLydianNotes();
+
+      const { stepMs, stepsPerBar } = getArpTiming();
+
+      // Advance to the next Lydian chord at the start of every bar
+      if (lydianArpBarStep === 0) {
+        lydianActiveChordObj = LYDIAN_PROGRESSION[lydianStepIndex % LYDIAN_PROGRESSION.length];
+        lydianStepIndex = (lydianStepIndex + 1) % LYDIAN_PROGRESSION.length;
+        lydianArpNoteCursor = 0;
+        updateLydianLatchUi(lydianActiveChordObj.name);
+      }
+
+      const pool = getArpPoolForChord(lydianActiveChordObj);
+      const noteName = pickArpNote(pool, lydianArpNoteCursor);
+      const isDownbeat = lydianArpBarStep === 0 || lydianArpBarStep % (stepsPerBar / 4) === 0;
+      const velocity = isDownbeat ? 0.84 : 0.66;
+      const gateMs = Math.max(70, Math.round(stepMs * 0.78));
+
+      lydianCurrentNotes = [noteName];
+      triggerNoteOn(noteName, velocity, Math.max(0.25, gateMs / 1000));
+
+      lydianReleaseTimer = setTimeout(() => {
+        releaseLydianNotes();
+      }, gateMs);
+
+      lydianArpNoteCursor += 1;
+      lydianArpBarStep = (lydianArpBarStep + 1) % stepsPerBar;
+
+      lydianStepTimer = setTimeout(() => {
+        playNextLydianArpStep();
+      }, stepMs);
+    }
+
+    function playNextLydianChord() {
+      if (!isLydianLatched || isLydianArpOn) return;
+
+      clearLydianTimers();
+      releaseLydianNotes();
+
+      const chord = LYDIAN_PROGRESSION[lydianStepIndex % LYDIAN_PROGRESSION.length];
+      lydianActiveChordObj = chord;
+      lydianStepIndex = (lydianStepIndex + 1) % LYDIAN_PROGRESSION.length;
+      updateLydianLatchUi(chord.name);
+
+      const barMs = Math.round((60000 / Math.max(50, lydianBpm)) * 4);
+      const holdDurationMs = Math.max(300, barMs - 220);
+
+      chord.notes.forEach((noteName, idx) => {
+        const tId = setTimeout(() => {
+          if (!isLydianLatched || isLydianArpOn) return;
+          lydianCurrentNotes.push(noteName);
+          triggerNoteOn(noteName, 0.72, Math.max(0.5, holdDurationMs / 1000));
+        }, idx * 35);
+        lydianStrumTimers.push(tId);
+      });
+
+      lydianReleaseTimer = setTimeout(() => {
+        releaseLydianNotes();
+      }, holdDurationMs);
+
+      lydianStepTimer = setTimeout(() => {
+        playNextLydianChord();
+      }, barMs);
+    }
+
+    function startLydianLatch() {
+      if (!useHtmlAudioFallback) {
+        initAudioEngine();
+      } else {
+        unlockMobileAudioSession();
+      }
+      isLydianLatched = true;
+      lydianStepIndex = 0;
+      lydianArpBarStep = 0;
+      lydianArpNoteCursor = 0;
+
+      if (isLydianArpOn) {
+        playNextLydianArpStep();
+        showToast("Lydian Arpeggiator ON — tweak pattern, rate, or presets live!", "info");
+      } else {
+        playNextLydianChord();
+        showToast("Lydian latch ON — switch presets or tweak controls live!", "info");
+      }
+    }
+
+    function stopLydianLatch(notify = true) {
+      isLydianLatched = false;
+      clearLydianTimers();
+      releaseLydianNotes();
+      updateLydianLatchUi();
+      if (notify) {
+        showToast("Lydian latch stopped.", "info");
+      }
+    }
+
+    function toggleLydianLatch() {
+      if (isLydianLatched) {
+        stopLydianLatch(true);
+      } else {
+        startLydianLatch();
+      }
+    }
+
+    function toggleLydianArp() {
+      isLydianArpOn = !isLydianArpOn;
+      updateLydianArpUi();
+
+      if (!isLydianLatched) {
+        // One-tap instant start if user taps Lydian Arp while stopped
+        if (isLydianArpOn) {
+          startLydianLatch();
+        }
+        return;
+      }
+
+      // Live seamless switch between Chord Latch and Arpeggiator while running
+      clearLydianTimers();
+      releaseLydianNotes();
+      if (isLydianArpOn) {
+        lydianArpBarStep = 0;
+        lydianArpNoteCursor = 0;
+        // Re-step on the current chord so the transition feels immediate
+        lydianStepIndex = (lydianStepIndex - 1 + LYDIAN_PROGRESSION.length) % LYDIAN_PROGRESSION.length;
+        playNextLydianArpStep();
+        showToast("Switched Lydian Latch to Arpeggiator mode.", "info");
+      } else {
+        lydianStepIndex = (lydianStepIndex - 1 + LYDIAN_PROGRESSION.length) % LYDIAN_PROGRESSION.length;
+        playNextLydianChord();
+        showToast("Switched Lydian Latch to Sustained Chords.", "info");
+      }
+    }
+
+    function updateActiveNotesReadout() {
+      const el = document.getElementById("activeNotesReadout");
+      if (!el) return;
+      if (activeNotes.size === 0) {
+        el.textContent = "Notes: —";
+      } else {
+        el.textContent = `Notes: ${Array.from(activeNotes).join(", ")}`;
+      }
+    }
+
+    function startWebAudioVoice(noteName, velocity) {
+      if (!audioCtx || !voiceBus) return;
+
+      if (activeVoices.has(noteName)) {
+        releaseWebAudioVoice(noteName, true);
+      }
+
+      if (activeVoices.size >= 8) {
+        const oldestNote = activeVoices.keys().next().value;
+        if (oldestNote) releaseWebAudioVoice(oldestNote, true);
+      }
+
+      const now = audioCtx.currentTime;
+      const freq = noteNameToFreq(noteName);
+      const oscType = currentPatch.oscillator.type;
+      const isFat = oscType.startsWith("fat");
+      const baseWave = isFat ? oscType.replace("fat", "") : oscType;
+      const spread = currentPatch.oscillator.spread || 18;
+      const detunes = isFat ? [-spread, 0, spread] : [0];
+
+      const filter = audioCtx.createBiquadFilter();
+      filter.type = currentPatch.filter.type || "lowpass";
+      filter.Q.setValueAtTime(currentPatch.filter.Q, now);
+
+      const baseCutoff = Math.max(80, Math.min(16000, currentPatch.filter.frequency));
+      const peakCutoff = Math.min(18000, baseCutoff * Math.pow(2, currentPatch.filter.envOctaves || 1.5));
+      filter.frequency.setValueAtTime(baseCutoff, now);
+      filter.frequency.exponentialRampToValueAtTime(Math.max(baseCutoff + 1, peakCutoff), now + Math.max(0.005, currentPatch.filter.envAttack));
+      filter.frequency.exponentialRampToValueAtTime(baseCutoff, now + Math.max(0.01, currentPatch.filter.envAttack) + Math.max(0.02, currentPatch.filter.envDecay));
+
+      const ampGain = audioCtx.createGain();
+      const peakGain = (0.45 * velocity) / Math.sqrt(detunes.length);
+      const sustainGain = Math.max(0.0005, peakGain * Math.max(0.05, currentPatch.envelope.sustain));
+      const attack = Math.max(0.005, currentPatch.envelope.attack);
+      const decay = Math.max(0.02, currentPatch.envelope.decay);
+
+      ampGain.gain.setValueAtTime(0.0001, now);
+      ampGain.gain.linearRampToValueAtTime(peakGain, now + attack);
+      ampGain.gain.exponentialRampToValueAtTime(sustainGain, now + attack + decay);
+
+      filter.connect(ampGain);
+      ampGain.connect(voiceBus);
+
+      const oscillators = detunes.map((cents) => {
+        const osc = audioCtx.createOscillator();
+        osc.type = baseWave;
+        osc.frequency.setValueAtTime(freq, now);
+        if (cents !== 0) osc.detune.setValueAtTime(cents, now);
+        osc.connect(filter);
+        osc.start(now);
+        return osc;
+      });
+
+      activeVoices.set(noteName, { oscillators, filter, ampGain });
+    }
+
+    function releaseWebAudioVoice(noteName, immediate = false) {
+      const voice = activeVoices.get(noteName);
+      if (!voice || !audioCtx) return;
+      activeVoices.delete(noteName);
+
+      try {
+        const now = audioCtx.currentTime;
+        const releaseSec = immediate ? 0.03 : Math.max(0.04, currentPatch.envelope.release);
+
+        voice.ampGain.gain.cancelScheduledValues(now);
+        const currentVal = Math.max(0.0001, voice.ampGain.gain.value);
+        voice.ampGain.gain.setValueAtTime(currentVal, now);
+        voice.ampGain.gain.exponentialRampToValueAtTime(0.0001, now + releaseSec);
+
+        const stopAt = now + releaseSec + 0.04;
+        voice.oscillators.forEach((osc) => {
+          try {
+            osc.stop(stopAt);
+          } catch (_) {}
+        });
+
+        setTimeout(() => {
+          try {
+            voice.filter.disconnect();
+            voice.ampGain.disconnect();
+          } catch (_) {}
+        }, Math.ceil((releaseSec + 0.1) * 1000));
+      } catch (_) {}
+    }
+
+    function startSingleNote(noteName, velocity = 0.85, fallbackDuration = 0.9) {
+      activeNotes.add(noteName);
+      updateKeyHighlight(noteName, true);
+      updateActiveNotesReadout();
+
+      if (useHtmlAudioFallback) {
+        unlockMobileAudioSession();
+        playHtmlAudioNote(noteName, velocity, fallbackDuration);
+        return;
+      }
+
+      if (!initAudioEngine()) {
+        playHtmlAudioNote(noteName, velocity, fallbackDuration);
+        return;
+      }
+
+      if (audioCtx.state !== "running") {
+        audioCtx.resume().then(() => {
+          updateAudioStatusUi();
+          if (activeNotes.has(noteName)) {
+            startWebAudioVoice(noteName, velocity);
+          }
+        }).catch(() => {
+          playHtmlAudioNote(noteName, velocity, fallbackDuration);
+        });
+      } else {
+        startWebAudioVoice(noteName, velocity);
+      }
+    }
+
+    function stopSingleNote(noteName) {
+      activeNotes.delete(noteName);
+      updateKeyHighlight(noteName, false);
+      updateActiveNotesReadout();
+      releaseWebAudioVoice(noteName, false);
+    }
+
+    function triggerNoteOn(noteName, velocity = 0.85, fallbackDuration = 0.9, bypassMirror = false) {
+      let targets = [noteName];
+      if (!bypassMirror && mirrorMode === "mirror") {
+        targets = [mirrorNoteDAFlat(noteName)];
+      } else if (!bypassMirror && mirrorMode === "dual") {
+        const mirrored = mirrorNoteDAFlat(noteName);
+        targets = mirrored === noteName ? [noteName] : [noteName, mirrored];
+      }
+
+      sourceNoteMap.set(noteName, targets);
+      const gainScale = targets.length > 1 ? 0.78 : 1.0;
+      targets.forEach((n) => startSingleNote(n, velocity * gainScale, fallbackDuration));
+    }
+
+    function triggerNoteOff(noteName) {
+      const targets = sourceNoteMap.get(noteName) || [noteName];
+      sourceNoteMap.delete(noteName);
+
+      const stillHeld = new Set();
+      for (const list of sourceNoteMap.values()) {
+        list.forEach((n) => stillHeld.add(n));
+      }
+
+      targets.forEach((n) => {
+        if (!stillHeld.has(n)) {
+          stopSingleNote(n);
+        }
+      });
+    }
+
+    function stopAllNotes() {
+      if (isLydianLatched) {
+        stopLydianLatch(false);
+      }
+      if (isAumRunning) {
+        stopAumAccelerator(false);
+      }
+      sourceNoteMap.clear();
+      for (const noteName of Array.from(activeVoices.keys())) {
+        releaseWebAudioVoice(noteName, true);
+      }
+      activeNotes.clear();
+      const container = document.getElementById("pianoKeyboard");
+      if (container) {
+        container.querySelectorAll(".active").forEach((el) => el.classList.remove("active"));
+      }
+      updateActiveNotesReadout();
+    }
+
+    function auditionCurrentPatch() {
+      if (!useHtmlAudioFallback && !initAudioEngine()) return;
+      stopAllNotes();
+
+      const isBass = currentPatch.name.toLowerCase().includes("bass");
+      const notes = isBass
+        ? ["C2", "G2", "Bb2", "C3"]
+        : ["C3", "G3", "B3", "D4", "E4"];
+
+      if (isBass) {
+        notes.forEach((n, idx) => {
+          setTimeout(() => {
+            triggerNoteOn(n, 0.88, 0.35);
+            setTimeout(() => triggerNoteOff(n), 280);
+          }, idx * 300);
+        });
+      } else {
+        notes.forEach((n, idx) => {
+          setTimeout(() => triggerNoteOn(n, 0.75, 1.3), idx * 65);
+        });
+        setTimeout(() => {
+          notes.forEach((n) => triggerNoteOff(n));
+        }, 1250);
+      }
+    }
+
+    // -------------------------
+    // 6. RESPONSIVE PIANO BUILDER
+    // -------------------------
+    const WHITE_OFFSETS = [
+      { note: "C", keyLabel: "A" },
+      { note: "D", keyLabel: "S" },
+      { note: "E", keyLabel: "D" },
+      { note: "F", keyLabel: "F" },
+      { note: "G", keyLabel: "G" },
+      { note: "A", keyLabel: "H" },
+      { note: "B", keyLabel: "J" },
+      { note: "C", octaveAdd: 1, keyLabel: "K" },
+      { note: "D", octaveAdd: 1, keyLabel: "L" },
+      { note: "E", octaveAdd: 1, keyLabel: ";" },
+      { note: "F", octaveAdd: 1, keyLabel: "" },
+      { note: "G", octaveAdd: 1, keyLabel: "" },
+      { note: "A", octaveAdd: 1, keyLabel: "" },
+      { note: "B", octaveAdd: 1, keyLabel: "" },
+      { note: "C", octaveAdd: 2, keyLabel: "" }
+    ];
+
+    const BLACK_OFFSETS = [
+      { note: "C#", posIndex: 1, keyLabel: "W" },
+      { note: "D#", posIndex: 2, keyLabel: "E" },
+      { note: "F#", posIndex: 4, keyLabel: "T" },
+      { note: "G#", posIndex: 5, keyLabel: "Y" },
+      { note: "A#", posIndex: 6, keyLabel: "U" },
+      { note: "C#", octaveAdd: 1, posIndex: 8, keyLabel: "O" },
+      { note: "D#", octaveAdd: 1, posIndex: 9, keyLabel: "P" },
+      { note: "F#", octaveAdd: 1, posIndex: 11, keyLabel: "" },
+      { note: "G#", octaveAdd: 1, posIndex: 12, keyLabel: "" },
+      { note: "A#", octaveAdd: 1, posIndex: 13, keyLabel: "" }
+    ];
+
+    let computerKeyMap = {};
+
+    function renderPianoKeyboard() {
+      const container = document.getElementById("pianoKeyboard");
+      container.innerHTML = "";
+      computerKeyMap = {};
+
+      const whiteRow = document.createElement("div");
+      whiteRow.className = "flex w-full h-full";
+
+      WHITE_OFFSETS.forEach((item) => {
+        const oct = baseOctave + (item.octaveAdd || 0);
+        const fullNote = `${item.note}${oct}`;
+        if (item.keyLabel) {
+          computerKeyMap[item.keyLabel.toLowerCase()] = fullNote;
+        }
+
+        const keyEl = document.createElement("button");
+        keyEl.type = "button";
+        keyEl.dataset.note = fullNote;
+        keyEl.className =
+          "white-key relative flex-1 h-full bg-gradient-to-b from-slate-100 to-white border-r border-slate-300 last:border-r-0 rounded-b-lg flex flex-col justify-end items-center pb-2.5 text-slate-600 transition-transform duration-75 focus:outline-none cursor-pointer";
+
+        keyEl.innerHTML = `
+          ${item.keyLabel ? `<span class="hidden sm:block text-[10px] font-mono text-slate-400 mb-0.5">${item.keyLabel}</span>` : ""}
+          <span class="text-[10px] sm:text-xs font-semibold ${item.note === "C" ? "text-indigo-600" : "text-slate-500"}">${item.note === "C" ? fullNote : item.note}</span>
+        `;
+
+        attachPointerListeners(keyEl, fullNote);
+        whiteRow.appendChild(keyEl);
+      });
+
+      container.appendChild(whiteRow);
+
+      const totalWhite = WHITE_OFFSETS.length;
+      BLACK_OFFSETS.forEach((item) => {
+        const oct = baseOctave + (item.octaveAdd || 0);
+        const fullNote = `${item.note}${oct}`;
+        if (item.keyLabel) {
+          computerKeyMap[item.keyLabel.toLowerCase()] = fullNote;
+        }
+
+        const keyEl = document.createElement("button");
+        keyEl.type = "button";
+        keyEl.dataset.note = fullNote;
+        const leftPercent = (item.posIndex / totalWhite) * 100;
+        keyEl.style.left = `${leftPercent}%`;
+        keyEl.style.width = `${(0.64 / totalWhite) * 100}%`;
+        keyEl.style.transform = "translateX(-50%)";
+
+        keyEl.className =
+          "black-key absolute top-0 h-[62%] z-20 bg-gradient-to-b from-slate-800 via-slate-900 to-black border border-slate-700 rounded-b-lg shadow-lg flex flex-col justify-end items-center pb-2 text-slate-300 transition-transform duration-75 focus:outline-none cursor-pointer";
+
+        keyEl.innerHTML = item.keyLabel
+          ? `<span class="hidden sm:block text-[9px] font-mono text-slate-400">${item.keyLabel}</span>`
+          : "";
+
+        attachPointerListeners(keyEl, fullNote);
+        container.appendChild(keyEl);
+      });
+
+      document.getElementById("octaveDisplay").textContent = `C${baseOctave} - C${baseOctave + 2}`;
+    }
+
+    function attachPointerListeners(el, note) {
+      el.addEventListener("touchstart", () => {
+        initAudioEngine();
+      }, { passive: true });
+
+      el.addEventListener("pointerdown", (e) => {
+        e.preventDefault();
+        mouseIsDown = true;
+        currentPointerNote = note;
+        triggerNoteOn(note, 0.85);
+      });
+
+      el.addEventListener("pointerenter", (e) => {
+        if (e.pointerType === "mouse" && mouseIsDown && e.buttons === 1) {
+          if (currentPointerNote && currentPointerNote !== note) {
+            triggerNoteOff(currentPointerNote);
+          }
+          currentPointerNote = note;
+          triggerNoteOn(note, 0.78);
+        }
+      });
+
+      el.addEventListener("pointerup", () => {
+        mouseIsDown = false;
+        triggerNoteOff(note);
+        if (currentPointerNote === note) currentPointerNote = null;
+      });
+
+      el.addEventListener("pointerleave", (e) => {
+        if (e.pointerType === "mouse" && mouseIsDown) {
+          triggerNoteOff(note);
+        }
+      });
+
+      el.addEventListener("pointercancel", () => {
+        mouseIsDown = false;
+        triggerNoteOff(note);
+      });
+    }
+
+    window.addEventListener("pointerup", () => {
+      if (mouseIsDown) {
+        mouseIsDown = false;
+        if (currentPointerNote) {
+          triggerNoteOff(currentPointerNote);
+          currentPointerNote = null;
+        }
+      }
+    });
+
+    window.addEventListener("keydown", (e) => {
+      if (e.repeat) return;
+      const tag = document.activeElement?.tagName;
+      if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return;
+
+      const key = e.key.toLowerCase();
+      if (key === "z") {
+        shiftOctave(-1);
+        return;
+      }
+      if (key === "x") {
+        shiftOctave(1);
+        return;
+      }
+      if (computerKeyMap[key]) {
+        e.preventDefault();
+        triggerNoteOn(computerKeyMap[key], 0.8);
+      }
+    });
+
+    window.addEventListener("keyup", (e) => {
+      const key = e.key.toLowerCase();
+      if (computerKeyMap[key]) {
+        triggerNoteOff(computerKeyMap[key]);
+      }
+    });
+
+    function shiftOctave(delta) {
+      const next = Math.min(5, Math.max(1, baseOctave + delta));
+      if (next !== baseOctave) {
+        stopAllNotes();
+        baseOctave = next;
+        renderPianoKeyboard();
+      }
+    }
+
+    // -------------------------
+    // 7. HARDWARE WEB MIDI API
+    // -------------------------
+    function midiNumberToNoteName(midiNum) {
+      const names = ["C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"];
+      const octave = Math.floor(midiNum / 12) - 1;
+      return `${names[midiNum % 12]}${octave}`;
+    }
+
+    function handleMidiMessage(event) {
+      const [status, data1, data2] = event.data;
+      const command = status & 0xf0;
+
+      if (command === 0x90 && data2 > 0) {
+        const noteName = midiNumberToNoteName(data1);
+        const velocity = Math.max(0.15, data2 / 127);
+        triggerNoteOn(noteName, velocity);
+      } else if (command === 0x80 || (command === 0x90 && data2 === 0)) {
+        const noteName = midiNumberToNoteName(data1);
+        triggerNoteOff(noteName);
+      } else if (command === 0xb0 && data1 === 1) {
+        const normalized = data2 / 127;
+        const cutoffHz = Math.round(150 + normalized * normalized * 10000);
+        currentPatch.filter.frequency = cutoffHz;
+        applyPatchToSynth(currentPatch);
+      }
+    }
+
+    async function setupWebMidi() {
+      const dot = document.getElementById("midiStatusDot");
+      const text = document.getElementById("midiStatusText");
+
+      if (!navigator.requestMIDIAccess) {
+        dot.className = "w-2 h-2 rounded-full bg-slate-500";
+        text.textContent = "MIDI: Browser Unsupported";
+        return;
+      }
+
+      try {
+        const midiAccess = await navigator.requestMIDIAccess();
+
+        const bindInputs = () => {
+          let connectedNames = [];
+          for (const input of midiAccess.inputs.values()) {
+            input.onmidimessage = handleMidiMessage;
+            connectedNames.push(input.name || "MIDI Device");
+          }
+
+          if (connectedNames.length > 0) {
+            dot.className = "w-2 h-2 rounded-full bg-emerald-400";
+            text.textContent = `MIDI: ${connectedNames[0].slice(0, 18)}`;
+          } else {
+            dot.className = "w-2 h-2 rounded-full bg-amber-400";
+            text.textContent = "MIDI: Ready (No Device)";
+          }
+        };
+
+        bindInputs();
+        midiAccess.onstatechange = bindInputs;
+      } catch (err) {
+        console.warn("Web MIDI access error:", err);
+        dot.className = "w-2 h-2 rounded-full bg-slate-500";
+        text.textContent = "MIDI: Permission Denied";
+      }
+    }
+
+    // -------------------------
+    // 8. AI SOUND DESIGN ENGINE & PRESETS
+    // -------------------------
+    const ARCHETYPES = {
+      pad: {
+        name: "Warm 80s Analog Pad",
+        description: "Lush detuned saw pad with slow bloom and dreamy reverb.",
+        oscillator: { type: "fatsawtooth", spread: 28 },
+        envelope: { attack: 0.55, decay: 0.6, sustain: 0.8, release: 2.1 },
+        filter: { type: "lowpass", frequency: 1300, Q: 2.0, envOctaves: 2.0, envAttack: 0.7, envDecay: 0.9 },
+        effects: { chorus: 0.6, delay: 0.28, delayTime: 0.38, reverb: 0.72, distortion: 0.03 }
+      },
+      bass: {
+        name: "Dark Acid Synth Bass",
+        description: "Punchy resonant low-end bass with snappy filter bite.",
+        oscillator: { type: "sawtooth", spread: 8 },
+        envelope: { attack: 0.01, decay: 0.25, sustain: 0.45, release: 0.2 },
+        filter: { type: "lowpass", frequency: 320, Q: 7.5, envOctaves: 3.4, envAttack: 0.01, envDecay: 0.24 },
+        effects: { chorus: 0.08, delay: 0.05, delayTime: 0.2, reverb: 0.08, distortion: 0.28 }
+      },
+      keys: {
+        name: "Lo-Fi Electric Keys",
+        description: "Soft warm electric piano tone with gentle stereo chorus.",
+        oscillator: { type: "fattriangle", spread: 14 },
+        envelope: { attack: 0.015, decay: 0.55, sustain: 0.28, release: 0.75 },
+        filter: { type: "lowpass", frequency: 1850, Q: 1.2, envOctaves: 1.6, envAttack: 0.01, envDecay: 0.38 },
+        effects: { chorus: 0.45, delay: 0.22, delayTime: 0.34, reverb: 0.42, distortion: 0.06 }
+      },
+      pluck: {
+        name: "Crystal Glass Pluck",
+        description: "Sparkling short-decay bell pluck floating in rhythmic delay.",
+        oscillator: { type: "sine", spread: 6 },
+        envelope: { attack: 0.005, decay: 0.32, sustain: 0.05, release: 0.9 },
+        filter: { type: "lowpass", frequency: 3800, Q: 3.0, envOctaves: 2.5, envAttack: 0.005, envDecay: 0.18 },
+        effects: { chorus: 0.35, delay: 0.48, delayTime: 0.28, reverb: 0.65, distortion: 0 }
+      },
+      lead: {
+        name: "Retro 8-Bit Square Lead",
+        description: "Crisp square-wave arcade lead with tight response.",
+        oscillator: { type: "square", spread: 10 },
+        envelope: { attack: 0.008, decay: 0.2, sustain: 0.75, release: 0.18 },
+        filter: { type: "lowpass", frequency: 4800, Q: 1.5, envOctaves: 1.5, envAttack: 0.01, envDecay: 0.2 },
+        effects: { chorus: 0.15, delay: 0.24, delayTime: 0.22, reverb: 0.18, distortion: 0.1 }
+      },
+      brass: {
+        name: "Vintage Poly Brass",
+        description: "Bold swelling analog brass stabs with rich harmonics.",
+        oscillator: { type: "fatsawtooth", spread: 18 },
+        envelope: { attack: 0.09, decay: 0.35, sustain: 0.7, release: 0.45 },
+        filter: { type: "lowpass", frequency: 900, Q: 2.8, envOctaves: 3.1, envAttack: 0.12, envDecay: 0.45 },
+        effects: { chorus: 0.35, delay: 0.15, delayTime: 0.3, reverb: 0.4, distortion: 0.08 }
+      },
+      grandPianoLite: {
+        name: "Grand Piano Lite",
+        description: "Softened grand tone, ambient pop, indie chill, delicate scoring.",
+        oscillator: { type: "fattriangle", spread: 8 },
+        envelope: { attack: 0.008, decay: 1.2, sustain: 0.22, release: 1.3 },
+        filter: { type: "lowpass", frequency: 2400, Q: 0.8, envOctaves: 1.8, envAttack: 0.008, envDecay: 0.65 },
+        effects: { chorus: 0.14, delay: 0.14, delayTime: 0.34, reverb: 0.52, distortion: 0.0 }
+      },
+      pianomix: {
+        name: "Pianomix",
+        description: "Hybrid layered piano textures, cinematic EDM, atmospheric pop, emotional hybrid keys.",
+        oscillator: { type: "fatsawtooth", spread: 18 },
+        envelope: { attack: 0.015, decay: 0.85, sustain: 0.45, release: 1.65 },
+        filter: { type: "lowpass", frequency: 2800, Q: 1.5, envOctaves: 2.3, envAttack: 0.015, envDecay: 0.55 },
+        effects: { chorus: 0.45, delay: 0.34, delayTime: 0.36, reverb: 0.66, distortion: 0.04 }
+      },
+      pianopad: {
+        name: "Pianopad",
+        description: "Piano–pad fusion, dream pop, chillwave ambient beds, soft cinematic layers.",
+        oscillator: { type: "fatsawtooth", spread: 26 },
+        envelope: { attack: 0.28, decay: 0.9, sustain: 0.72, release: 2.4 },
+        filter: { type: "lowpass", frequency: 1600, Q: 1.6, envOctaves: 1.9, envAttack: 0.35, envDecay: 1.1 },
+        effects: { chorus: 0.62, delay: 0.36, delayTime: 0.42, reverb: 0.82, distortion: 0.02 }
+      },
+      rhodesBasic: {
+        name: "Rhodes Basic",
+        description: "Classic Rhodes tone, neo-soul, jazz-hop, smooth lounge keys.",
+        oscillator: { type: "sine", spread: 6 },
+        envelope: { attack: 0.008, decay: 0.75, sustain: 0.32, release: 0.9 },
+        filter: { type: "lowpass", frequency: 2100, Q: 1.1, envOctaves: 1.4, envAttack: 0.006, envDecay: 0.35 },
+        effects: { chorus: 0.38, delay: 0.16, delayTime: 0.32, reverb: 0.38, distortion: 0.03 }
+      },
+      rhodesMk1: {
+        name: "Rhodes MK1",
+        description: "Authentic MK1 character, soul R&B, vintage jazz fusion, warm analog EP.",
+        oscillator: { type: "fattriangle", spread: 12 },
+        envelope: { attack: 0.01, decay: 0.85, sustain: 0.38, release: 1.05 },
+        filter: { type: "lowpass", frequency: 1650, Q: 2.1, envOctaves: 2.1, envAttack: 0.008, envDecay: 0.38 },
+        effects: { chorus: 0.52, delay: 0.18, delayTime: 0.3, reverb: 0.44, distortion: 0.14 }
+      },
+      torusAum: {
+        name: "Torus AUM Drone",
+        description: "Resonant harmonic field tuned for hexagonal symmetry and vocal-like overtone fusion.",
+        oscillator: { type: "fatsawtooth", spread: 22 },
+        envelope: { attack: 0.45, decay: 0.8, sustain: 0.88, release: 2.6 },
+        filter: { type: "lowpass", frequency: 950, Q: 3.4, envOctaves: 1.6, envAttack: 0.5, envDecay: 1.2 },
+        effects: { chorus: 0.68, delay: 0.35, delayTime: 0.36, reverb: 0.88, distortion: 0.05 }
+      }
+    };
+
+    function runOfflineSoundDesigner(promptText) {
+      const p = promptText.toLowerCase();
+      let patch = JSON.parse(JSON.stringify(currentPatch));
+      let matchedBase = false;
+
+      if (/\b(torus|aum|om|sacred|hexagon|mirror)\b/.test(p)) {
+        patch = JSON.parse(JSON.stringify(ARCHETYPES.torusAum));
+        matchedBase = true;
+      } else if (/\b(grand piano lite|grand piano|indie chill|delicate scoring)\b/.test(p)) {
+      } else if (/\b(rhodes basic|rhodes|neo-soul|jazz-hop|lounge keys)\b/.test(p)) {
+        patch = JSON.parse(JSON.stringify(ARCHETYPES.rhodesBasic));
+        matchedBase = true;
+      } else if (/\b(pad|ambient|strings|drone|dream|atmospheric|cinema)\b/.test(p)) {
+        patch = JSON.parse(JSON.stringify(ARCHETYPES.pad));
+        matchedBase = true;
+      } else if (/\b(bass|sub|acid|techno|808|reese)\b/.test(p)) {
+        patch = JSON.parse(JSON.stringify(ARCHETYPES.bass));
+        matchedBase = true;
+      } else if (/\b(piano|keys|ep|wurlitzer|lofi|lo-fi|organ)\b/.test(p)) {
+        patch = JSON.parse(JSON.stringify(ARCHETYPES.keys));
+        matchedBase = true;
+      } else if (/\b(pluck|bell|glass|crystal|harp|marimba|kalimba|mallet)\b/.test(p)) {
+        patch = JSON.parse(JSON.stringify(ARCHETYPES.pluck));
+        matchedBase = true;
+      } else if (/\b(lead|8-bit|chiptune|arcade|retro|solo|synthwave)\b/.test(p)) {
+        patch = JSON.parse(JSON.stringify(ARCHETYPES.lead));
+        matchedBase = true;
+      } else if (/\b(brass|horn|stab|poly)\b/.test(p)) {
+        patch = JSON.parse(JSON.stringify(ARCHETYPES.brass));
+        matchedBase = true;
+      }
+
+      if (/\b(bright|brighter|crisp|sparkl|open|airy|sharp)\b/.test(p)) {
+        patch.filter.frequency = Math.min(11500, Math.round(patch.filter.frequency * 1.9 + 1200));
+      }
+      if (/\b(dark|darker|warm|mellow|muffled|soft|sub)\b/.test(p)) {
+        patch.filter.frequency = Math.max(220, Math.round(patch.filter.frequency * 0.52));
+      }
+      if (/\b(resonan|acid|squelch|bite)\b/.test(p)) {
+        patch.filter.Q = Math.min(12, Number((patch.filter.Q + 3.5).toFixed(1)));
+      }
+      if (/\b(punch|punchy|snappy|short|tight|staccato)\b/.test(p)) {
+        patch.envelope.attack = 0.008;
+        patch.envelope.release = Math.max(0.12, Number((patch.envelope.release * 0.4).toFixed(2)));
+        patch.filter.envDecay = 0.22;
+      }
+      if (/\b(slow|swell|lush|long|ambient|huge)\b/.test(p)) {
+        patch.envelope.attack = Math.min(1.6, Number((patch.envelope.attack + 0.35).toFixed(2)));
+        patch.envelope.release = Math.min(3.5, Number((patch.envelope.release + 0.9).toFixed(2)));
+      }
+      if (/\b(reverb|space|hall|cathedral|dreamy|wet)\b/.test(p)) {
+        patch.effects.reverb = Math.min(0.9, Number((patch.effects.reverb + 0.28).toFixed(2)));
+      }
+      if (/\b(dry|no reverb)\b/.test(p)) {
+        patch.effects.reverb = 0.05;
+        patch.effects.delay = 0.0;
+      }
+      if (/\b(delay|echo|ping)\b/.test(p)) {
+        patch.effects.delay = Math.min(0.7, Number((patch.effects.delay + 0.28).toFixed(2)));
+      }
+      if (/\b(chorus|wide|stereo|detune|80s)\b/.test(p)) {
+        patch.effects.chorus = Math.min(0.9, Number((patch.effects.chorus + 0.3).toFixed(2)));
+      }
+      if (/\b(grit|gritty|dirty|distort|overdrive|crunch|fuzz)\b/.test(p)) {
+        patch.effects.distortion = Math.min(0.65, Number((patch.effects.distortion + 0.25).toFixed(2)));
+      }
+      if (/\b(sine)\b/.test(p)) patch.oscillator.type = "sine";
+      if (/\b(square)\b/.test(p)) patch.oscillator.type = "square";
+      if (/\b(saw|sawtooth)\b/.test(p)) patch.oscillator.type = "fatsawtooth";
+      if (/\b(triangle)\b/.test(p)) patch.oscillator.type = "fattriangle";
+
+      if (!matchedBase) {
+        patch.description = `Refined "${patch.name}" based on: "${promptText}"`;
+      } else {
+        const cleanTitle = promptText.trim().slice(0, 38);
+        patch.name = cleanTitle.charAt(0).toUpperCase() + cleanTitle.slice(1);
+        patch.description = `AI-crafted patch matching "${promptText.trim()}".`;
+      }
+
+      return sanitizePatch(patch);
+    }
+
+    async function runLiveLlmSoundDesigner(promptText, mode) {
+      const endpoint = document.getElementById("llmEndpointInput").value.trim();
+      const model = document.getElementById("llmModelInput").value.trim();
+      const apiKey = document.getElementById("llmApiKeyInput").value.trim();
+
+      const systemPrompt = `You are a professional synthesizer sound designer.
+Given the user's request and the CURRENT JSON patch, output ONLY a valid raw JSON object (no markdown, no explanation) matching this exact schema:
+{
+  "name": "short instrument name",
+  "description": "one short sentence",
+  "oscillator": { "type": "sine|triangle|sawtooth|square|fatsawtooth|fattriangle|fatsquare", "spread": 0-60 },
+  "envelope": { "attack": 0.005-2.0, "decay": 0.05-2.0, "sustain": 0.0-1.0, "release": 0.05-4.0 },
+  "filter": { "type": "lowpass|highpass|bandpass", "frequency": 100-12000, "Q": 0.5-14, "envOctaves": 0-4.5, "envAttack": 0.005-1.5, "envDecay": 0.05-2.0 },
+  "effects": { "chorus": 0-1, "delay": 0-0.8, "delayTime": 0.1-0.7, "reverb": 0-0.95, "distortion": 0-0.7 }
+}`;
+
+      const userContent = `Current patch:\n${JSON.stringify(currentPatch)}\n\nUser request: "${promptText}"\nReturn ONLY the updated JSON object.`;
+
+      const headers = { "Content-Type": "application/json" };
+      if (mode === "openai" && apiKey) {
+        headers["Authorization"] = `Bearer ${apiKey}`;
+      }
+
+      const body = mode === "ollama"
+        ? {
+            model: model || "llama3.2",
+            stream: false,
+            format: "json",
+            messages: [
+              { role: "system", content: systemPrompt },
+              { role: "user", content: userContent }
+            ]
+          }
+        : {
+            model: model || "gpt-4o-mini",
+            temperature: 0.7,
+            messages: [
+              { role: "system", content: systemPrompt },
+              { role: "user", content: userContent }
+            ]
+          };
+
+      const res = await fetch(endpoint, {
+        method: "POST",
+        headers,
+        body: JSON.stringify(body)
+      });
+
+      if (!res.ok) {
+        throw new Error(`LLM HTTP ${res.status}: ${res.statusText}`);
+      }
+
+      const data = await res.json();
+      const rawText = mode === "ollama"
+        ? data?.message?.content
+        : data?.choices?.[0]?.message?.content;
+
+      if (!rawText) throw new Error("Empty response from LLM");
+
+      const jsonMatch = rawText.match(/\{[\s\S]*\}/);
+      if (!jsonMatch) throw new Error("LLM did not return valid JSON");
+      return sanitizePatch(JSON.parse(jsonMatch[0]));
+    }
+
+    async function handlePromptSubmit(promptText) {
+      const cleanPrompt = promptText.trim();
+      if (!cleanPrompt) return;
+
+      const btn = document.getElementById("generateBtn");
+      const originalHtml = btn.innerHTML;
+      btn.disabled = true;
+      btn.innerHTML = `<span class="animate-pulse">Designing...</span>`;
+
+      try {
+        if (!useHtmlAudioFallback) initAudioEngine();
+        const mode = document.getElementById("llmModeSelect").value;
+        let newPatch;
+
+        if (mode === "builtin") {
+          newPatch = runOfflineSoundDesigner(cleanPrompt);
+        } else {
+          newPatch = await runLiveLlmSoundDesigner(cleanPrompt, mode);
+        }
+
+        applyPatchToSynth(newPatch);
+        showToast(`Loaded "${newPatch.name}"`, "success");
+        if (!isLydianLatched) {
+          auditionCurrentPatch();
+        }
+      } catch (err) {
+        console.error("Patch generation error:", err);
+        showToast(`LLM error (${err.message}). Using offline designer.`, "error");
+        const fallbackPatch = runOfflineSoundDesigner(cleanPrompt);
+        applyPatchToSynth(fallbackPatch);
+      } finally {
+        btn.disabled = false;
+        btn.innerHTML = originalHtml;
+      }
+    }
+
+    // -------------------------
+    // 9. UI SYNC & CONTROLS BINDING
+    // -------------------------
+    function syncUiWithPatch(patch) {
+      document.getElementById("patchNameDisplay").textContent = patch.name;
+      document.getElementById("patchDescDisplay").textContent = patch.description;
+
+      document.getElementById("ctrlOscType").value = patch.oscillator.type;
+      document.getElementById("ctrlCutoff").value = patch.filter.frequency;
+      document.getElementById("valCutoff").textContent = `${Math.round(patch.filter.frequency)} Hz`;
+
+      document.getElementById("ctrlResonance").value = patch.filter.Q;
+      document.getElementById("valResonance").textContent = Number(patch.filter.Q).toFixed(1);
+
+      document.getElementById("ctrlAttack").value = patch.envelope.attack;
+      document.getElementById("valAttack").textContent = `${Number(patch.envelope.attack).toFixed(2)} s`;
+
+      document.getElementById("ctrlRelease").value = patch.envelope.release;
+      document.getElementById("valRelease").textContent = `${Number(patch.envelope.release).toFixed(2)} s`;
+
+      document.getElementById("ctrlChorus").value = patch.effects.chorus;
+      document.getElementById("valChorus").textContent = `${Math.round(patch.effects.chorus * 100)}%`;
+
+      document.getElementById("ctrlDelay").value = patch.effects.delay;
+      document.getElementById("valDelay").textContent = `${Math.round(patch.effects.delay * 100)}%`;
+
+      document.getElementById("ctrlReverb").value = patch.effects.reverb;
+      document.getElementById("valReverb").textContent = `${Math.round(patch.effects.reverb * 100)}%`;
+
+      document.getElementById("jsonPatchEditor").value = JSON.stringify(patch, null, 2);
+    }
+
+    function bindUiControls() {
+      document.getElementById("audioToggleBtn").addEventListener("click", () => {
+        playDirectTestTone();
+        const modeLabel = useHtmlAudioFallback
+          ? "Mobile <audio> mode"
+          : `Web Audio: ${audioCtx ? audioCtx.state : "init"}`;
+        showToast(`Test chime played (${modeLabel})`, "success");
+      });
+
+      const audioModeBtn = document.getElementById("audioModeToggleBtn");
+      audioModeBtn.addEventListener("click", () => {
+        useHtmlAudioFallback = !useHtmlAudioFallback;
+        audioModeBtn.textContent = useHtmlAudioFallback ? "Engine: Mobile <audio>" : "Engine: Web Audio";
+        if (useHtmlAudioFallback) {
+          unlockMobileAudioSession();
+          showToast("Switched to Mobile <audio> fallback mode.", "info");
+        } else {
+          initAudioEngine();
+          showToast("Switched to Native Web Audio Synth.", "info");
+        }
+        playDirectTestTone();
+      });
+
+      document.getElementById("lydianLatchBtn").addEventListener("click", toggleLydianLatch);
+      document.getElementById("lydianArpBtn").addEventListener("click", toggleLydianArp);
+      document.getElementById("mirrorToggleBtn").addEventListener("click", cycleMirrorMode);
+
+      document.getElementById("torusViewModeBtn").addEventListener("click", () => {
+        torusViewMode = torusViewMode === "hex" ? "torus3d" : "hex";
+        document.getElementById("torusViewModeBtn").textContent = torusViewMode === "hex" ? "View: Hex Star" : "View: 3D Torus";
+        document.getElementById("torusPhaseBadge").textContent = torusViewMode === "hex" ? "Hex Star" : "3D Torus";
+      });
+
+      document.getElementById("torusOrderBtn").addEventListener("click", () => {
+        torusOrderMode = torusOrderMode === "fifths" ? "chromatic" : "fifths";
+        document.getElementById("torusOrderBtn").textContent = torusOrderMode === "fifths" ? "Order: Fifths" : "Order: Chromatic";
+        showToast(`Star ring layout switched to ${torusOrderMode === "fifths" ? "Circle of Fifths" : "Chromatic"} symmetry.`, "info");
+      });
+
+      document.getElementById("torusAumBtn").addEventListener("click", toggleAumAccelerator);
+
+      document.getElementById("arpBpmSlider").addEventListener("input", (e) => {
+        lydianBpm = Number(e.target.value) || 100;
+        document.getElementById("arpBpmVal").textContent = String(lydianBpm);
+      });
+
+      document.getElementById("previewChordBtn").addEventListener("click", auditionCurrentPatch);
+      document.getElementById("panicBtn").addEventListener("click", () => {
+        stopAllNotes();
+        showToast("All notes stopped.", "info");
+      });
+
+      document.getElementById("octaveDownBtn").addEventListener("click", () => shiftOctave(-1));
+      document.getElementById("octaveUpBtn").addEventListener("click", () => shiftOctave(1));
+
+      document.getElementById("promptForm").addEventListener("submit", (e) => {
+        e.preventDefault();
+        const input = document.getElementById("promptInput");
+        handlePromptSubmit(input.value);
+      });
+
+      document.querySelectorAll(".chip-btn").forEach((btn) => {
+        btn.addEventListener("click", () => {
+          const prompt = btn.dataset.prompt;
+          document.getElementById("promptInput").value = prompt;
+          handlePromptSubmit(prompt);
+        });
+      });
+
+      document.querySelectorAll(".preset-btn").forEach((btn) => {
+        btn.addEventListener("click", () => {
+          const presetKey = btn.dataset.preset;
+          const preset = ARCHETYPES[presetKey];
+          if (!preset) return;
+          if (!useHtmlAudioFallback) initAudioEngine();
+          applyPatchToSynth(JSON.parse(JSON.stringify(preset)));
+          showToast(`Loaded preset: ${preset.name}`, "success");
+        });
+      });
+
+      const settingsPanel = document.getElementById("aiSettingsPanel");
+      document.getElementById("toggleAiSettingsBtn").addEventListener("click", () => {
+        settingsPanel.classList.toggle("hidden");
+      });
+      document.getElementById("closeAiSettingsBtn").addEventListener("click", () => {
+        settingsPanel.classList.add("hidden");
+      });
+
+      document.getElementById("llmModeSelect").addEventListener("change", (e) => {
+        const mode = e.target.value;
+        const pill = document.getElementById("activeModePill");
+        const endpointInput = document.getElementById("llmEndpointInput");
+        const modelInput = document.getElementById("llmModelInput");
+
+        if (mode === "builtin") {
+          pill.textContent = "Mode: Offline AI";
+        } else if (mode === "ollama") {
+          pill.textContent = "Mode: Local Ollama";
+          endpointInput.value = "http://localhost:11434/api/chat";
+          modelInput.value = "llama3.2";
+        } else {
+          pill.textContent = "Mode: Cloud LLM API";
+          endpointInput.value = "https://api.openai.com/v1/chat/completions";
+          modelInput.value = "gpt-4o-mini";
+        }
+      });
+
+      document.getElementById("ctrlOscType").addEventListener("change", (e) => {
+        currentPatch.oscillator.type = e.target.value;
+        applyPatchToSynth(currentPatch);
+      });
+
+      document.getElementById("ctrlCutoff").addEventListener("input", (e) => {
+        currentPatch.filter.frequency = Number(e.target.value);
+        applyPatchToSynth(currentPatch);
+      });
+
+      document.getElementById("ctrlResonance").addEventListener("input", (e) => {
+        currentPatch.filter.Q = Number(e.target.value);
+        applyPatchToSynth(currentPatch);
+      });
+
+      document.getElementById("ctrlAttack").addEventListener("input", (e) => {
+        currentPatch.envelope.attack = Number(e.target.value);
+        applyPatchToSynth(currentPatch);
+      });
+
+      document.getElementById("ctrlRelease").addEventListener("input", (e) => {
+        currentPatch.envelope.release = Number(e.target.value);
+        applyPatchToSynth(currentPatch);
+      });
+
+      document.getElementById("ctrlChorus").addEventListener("input", (e) => {
+        currentPatch.effects.chorus = Number(e.target.value);
+        applyPatchToSynth(currentPatch);
+      });
+
+      document.getElementById("ctrlDelay").addEventListener("input", (e) => {
+        currentPatch.effects.delay = Number(e.target.value);
+        applyPatchToSynth(currentPatch);
+      });
+
+      document.getElementById("ctrlReverb").addEventListener("input", (e) => {
+        currentPatch.effects.reverb = Number(e.target.value);
+        applyPatchToSynth(currentPatch);
+      });
+
+      document.getElementById("applyJsonBtn").addEventListener("click", () => {
+        try {
+          const parsed = JSON.parse(document.getElementById("jsonPatchEditor").value);
+          applyPatchToSynth(parsed);
+          showToast("Custom JSON patch applied to synth!", "success");
+          if (!isLydianLatched) auditionCurrentPatch();
+        } catch (err) {
+          showToast("Invalid JSON syntax. Please check brackets and commas.", "error");
+        }
+      });
+
+      document.getElementById("copyJsonBtn").addEventListener("click", () => {
+        const editor = document.getElementById("jsonPatchEditor");
+        editor.select();
+        editor.setSelectionRange(0, 99999);
+        try {
+          document.execCommand("copy");
+          showToast("Patch JSON copied to clipboard!", "success");
+        } catch (err) {
+          showToast("Could not copy automatically. Press Ctrl/Cmd+C.", "error");
+        }
+      });
+    }
+
+    // -------------------------
+    // 10. 12-RAY "AUM" ACCELERATOR & INTERACTIVE TORUS MATRIX
+    // -------------------------
+    // Both orders keep D at index 0 (top) and Ab/G# at index 6 (bottom) for exact left-right D–Ab symmetry.
+    const TORUS_FIFTHS_ORDER = ["D", "A", "E", "B", "F#", "C#", "G#", "D#", "A#", "F", "C", "G"];
+    const TORUS_CHROMATIC_ORDER = ["D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B", "C", "C#"];
+    const TORUS_DISPLAY_LABELS = {
+      "C#": "D♭", "D#": "E♭", "F#": "F♯", "G#": "A♭", "A#": "B♭"
+    };
+
+    function getCurrentTorusPitchOrder() {
+      return torusOrderMode === "fifths" ? TORUS_FIFTHS_ORDER : TORUS_CHROMATIC_ORDER;
+    }
+
+    function updateAumUi() {
+      const btn = document.getElementById("torusAumBtn");
+      const dot = document.getElementById("torusAumDot");
+      const label = document.getElementById("torusAumLabel");
+      const badge = document.getElementById("torusPhaseBadge");
+      if (!btn || !dot || !label) return;
+
+      btn.setAttribute("aria-pressed", String(isAumRunning));
+      if (!isAumRunning) {
+        btn.className = "px-3.5 py-1.5 rounded-xl bg-amber-500/15 hover:bg-amber-500/25 border border-amber-400/40 text-amber-200 text-xs font-semibold transition flex items-center gap-1.5 cursor-pointer";
+        dot.className = "w-2 h-2 rounded-full bg-amber-300/80";
+        label.textContent = "AUM Pulse";
+        if (badge) badge.textContent = torusViewMode === "hex" ? "Hex Star" : "3D Torus";
+      } else if (aumPhase === "pulse") {
+        btn.className = "px-3.5 py-1.5 rounded-xl bg-amber-500 hover:bg-amber-400 border border-amber-300 text-slate-950 text-xs font-bold shadow-lg shadow-amber-500/30 transition flex items-center gap-1.5 cursor-pointer";
+        dot.className = "w-2 h-2 rounded-full bg-slate-950 animate-ping";
+        label.textContent = "Accelerating...";
+        if (badge) badge.textContent = "12-Ray Wave";
+      } else {
+        btn.className = "px-3.5 py-1.5 rounded-xl bg-gradient-to-r from-amber-500 via-fuchsia-500 to-indigo-500 border border-amber-200/70 text-white text-xs font-bold shadow-lg shadow-fuchsia-500/30 transition flex items-center gap-1.5 cursor-pointer";
+        dot.className = "w-2 h-2 rounded-full bg-white animate-pulse";
+        label.textContent = "AUM: Resonating";
+        if (badge) badge.textContent = "AUM Fusion";
+      }
+    }
+
+    function stopAumDroneBus(immediate = false) {
+      if (!aumDroneNodes || !audioCtx) {
+        aumDroneNodes = null;
+        return;
+      }
+      const nodes = aumDroneNodes;
+      aumDroneNodes = null;
+      try {
+        const now = audioCtx.currentTime;
+        const fade = immediate ? 0.05 : 0.65;
+        nodes.gain.gain.cancelScheduledValues(now);
+        nodes.gain.gain.setValueAtTime(Math.max(0.0001, nodes.gain.gain.value), now);
+        nodes.gain.gain.exponentialRampToValueAtTime(0.0001, now + fade);
+        const stopAt = now + fade + 0.06;
+        nodes.oscs.forEach((o) => {
+          try { o.stop(stopAt); } catch (_) {}
+        });
+        try { nodes.lfo.stop(stopAt); } catch (_) {}
+        setTimeout(() => {
+          try {
+            nodes.filter.disconnect();
+            nodes.gain.disconnect();
+          } catch (_) {}
+        }, Math.ceil((fade + 0.15) * 1000));
+      } catch (_) {}
+    }
+
+    function startAumDroneBus() {
+      if (useHtmlAudioFallback) {
+        // Gentle harmonic chord loop when running in mobile <audio> fallback mode
+        const playFallbackAum = () => {
+          if (!isAumRunning || aumPhase !== "drone") return;
+          ["D2", "A2", "D3", "A3", "D4"].forEach((n, idx) => {
+            setTimeout(() => {
+              if (isAumRunning && aumPhase === "drone") playHtmlAudioNote(n, 0.52, 1.8);
+            }, idx * 70);
+          });
+          aumTimer = setTimeout(playFallbackAum, 1750);
+        };
+        playFallbackAum();
+        return;
+      }
+
+      if (!initAudioEngine() || !audioCtx || !fxInputBus) return;
+      stopAumDroneBus(true);
+
+      const now = audioCtx.currentTime;
+      const filter = audioCtx.createBiquadFilter();
+      filter.type = "lowpass";
+      filter.frequency.setValueAtTime(420, now);
+      filter.Q.setValueAtTime(2.6, now);
+
+      const lfo = audioCtx.createOscillator();
+      lfo.type = "sine";
+      lfo.frequency.setValueAtTime(0.16, now);
+      const lfoDepth = audioCtx.createGain();
+      lfoDepth.gain.setValueAtTime(210, now);
+      lfo.connect(lfoDepth);
+      lfoDepth.connect(filter.frequency);
+      lfo.start(now);
+
+      const gain = audioCtx.createGain();
+      gain.gain.setValueAtTime(0.0001, now);
+      gain.gain.linearRampToValueAtTime(0.32, now + 2.0);
+
+      filter.connect(gain);
+      gain.connect(fxInputBus);
+
+      // Centered on the D mirror pole: D2 (73.42Hz), A2 (110Hz), D3 (146.83Hz), F#3/A3 shimmer, D4 (293.66Hz)
+      const partials = [
+        { freq: 73.42, type: "sawtooth", detune: -5 },
+        { freq: 110.0, type: "triangle", detune: 4 },
+        { freq: 146.83, type: "sawtooth", detune: 6 },
+        { freq: 220.0, type: "sine", detune: -3 },
+        { freq: 293.66, type: "sine", detune: 2 }
+      ];
+
+      const oscs = partials.map((p) => {
+        const osc = audioCtx.createOscillator();
+        osc.type = p.type;
+        osc.frequency.setValueAtTime(p.freq, now);
+        osc.detune.setValueAtTime(p.detune, now);
+        osc.connect(filter);
+        osc.start(now);
+        return osc;
+      });
+
+      aumDroneNodes = { oscs, lfo, filter, gain };
+    }
+
+    function runNextAumStep() {
+      if (!isAumRunning) return;
+
+      const order = getCurrentTorusPitchOrder();
+      const rayA = aumRayIndex % 12;
+      const rayB = (12 - rayA) % 12; // Exact D–Ab mirror partner ray
+      const octave = Math.min(6, baseOctave + (aumRingIndex % 3));
+      const noteA = `${order[rayA]}${octave}`;
+      const noteB = `${order[rayB]}${octave}`;
+
+      aumActiveRayFlash = rayA;
+      aumPulseIntensity = Math.min(1, 0.35 + (340 - aumStepMs) / 340);
+
+      const vel = Math.max(0.35, 0.72 * (aumStepMs / 340) + 0.2);
+      const gateSec = Math.max(0.06, (aumStepMs / 1000) * 0.85);
+
+      triggerNoteOn(noteA, vel, gateSec, true);
+      if (noteB !== noteA) {
+        triggerNoteOn(noteB, vel * 0.85, gateSec, true);
+      }
+
+      setTimeout(() => {
+        triggerNoteOff(noteA);
+        if (noteB !== noteA) triggerNoteOff(noteB);
+      }, Math.max(45, Math.round(aumStepMs * 0.82)));
+
+      aumRayIndex = (aumRayIndex + 1) % 12;
+      if (aumRayIndex === 0) {
+        aumRingIndex = (aumRingIndex + 1) % 3;
+      }
+
+      // Accelerate smoothly until rhythm blurs into harmonic pitch (< 52ms)
+      aumStepMs = aumStepMs * 0.945;
+
+      if (aumStepMs <= 52) {
+        aumPhase = "drone";
+        aumPulseIntensity = 1.0;
+        updateAumUi();
+        startAumDroneBus();
+        showToast("12-Ray pulses fused into the D-axis AUM harmonic hum.", "success");
+        return;
+      }
+
+      aumTimer = setTimeout(runNextAumStep, Math.round(aumStepMs));
+    }
+
+    function startAumAccelerator() {
+      if (!useHtmlAudioFallback) initAudioEngine();
+      else unlockMobileAudioSession();
+
+      if (isLydianLatched) stopLydianLatch(false);
+
+      isAumRunning = true;
+      aumPhase = "pulse";
+      aumStepMs = 340;
+      aumRayIndex = 0;
+      aumRingIndex = 0;
+      aumPulseIntensity = 0.25;
+      updateAumUi();
+      runNextAumStep();
+      showToast("AUM Pulse started — watch all 12 rays accelerate into resonance!", "info");
+    }
+
+    function stopAumAccelerator(notify = true) {
+      isAumRunning = false;
+      aumPhase = "idle";
+      aumActiveRayFlash = -1;
+      aumPulseIntensity = 0;
+      if (aumTimer) {
+        clearTimeout(aumTimer);
+        aumTimer = null;
+      }
+      stopAumDroneBus(false);
+      updateAumUi();
+      if (notify) {
+        showToast("AUM Pulse stopped.", "info");
+      }
+    }
+
+    function toggleAumAccelerator() {
+      if (isAumRunning) {
+        stopAumAccelerator(true);
+      } else {
+        startAumAccelerator();
+      }
+    }
+
+    // -------------------------
+    // 11. RESPONSIVE LIVE WAVEFORM & TORUS CANVAS ENGINE
+    // -------------------------
+    const canvas = document.getElementById("waveformCanvas");
+    const ctx2d = canvas.getContext("2d");
+    const torusCanvas = document.getElementById("torusCanvas");
+    const torusCtx = torusCanvas.getContext("2d");
+
+    function resizeCanvas() {
+      const dpr = window.devicePixelRatio || 1;
+      const container = document.getElementById("visualizerContainer");
+      if (container) {
+        const rect = container.getBoundingClientRect();
+        canvas.width = Math.max(1, Math.floor(rect.width * dpr));
+        canvas.height = Math.max(1, Math.floor(rect.height * dpr));
+        ctx2d.setTransform(dpr, 0, 0, dpr, 0, 0);
+      }
+
+      const torusContainer = document.getElementById("torusCanvasContainer");
+      if (torusContainer) {
+        const tRect = torusContainer.getBoundingClientRect();
+        torusCanvas.width = Math.max(1, Math.floor(tRect.width * dpr));
+        torusCanvas.height = Math.max(1, Math.floor(tRect.height * dpr));
+        torusCtx.setTransform(dpr, 0, 0, dpr, 0, 0);
+      }
+    }
+
+    function drawHexPath(ctx, cx, cy, radius) {
+      ctx.beginPath();
+      for (let i = 0; i < 6; i++) {
+        const angle = (Math.PI / 3) * i - Math.PI / 6;
+        const px = cx + radius * Math.cos(angle);
+        const py = cy + radius * Math.sin(angle);
+        if (i === 0) ctx.moveTo(px, py);
+        else ctx.lineTo(px, py);
+      }
+      ctx.closePath();
+    }
+
+    function drawTorusMatrix(timeMs) {
+      const rect = torusCanvas.getBoundingClientRect();
+      const w = rect.width;
+      const h = rect.height;
+      if (w < 10 || h < 10) return;
+
+      torusCtx.fillStyle = "#020617";
+      torusCtx.fillRect(0, 0, w, h);
+
+      const cx = w / 2;
+      const cy = h / 2;
+      const minDim = Math.min(w, h);
+      const order = getCurrentTorusPitchOrder();
+      const t = timeMs * 0.001;
+
+      // Active pitch classes & exact notes for fast glow checks
+      const activePitchClasses = new Set();
+      activeNotes.forEach((n) => {
+        const m = /^([A-G][#b]?)/.exec(n);
+        if (m) activePitchClasses.add(m[1]);
+      });
+
+      if (torusViewMode === "hex") {
+        torusHexCells = [];
+        const maxR = minDim * 0.43;
+        const ringRadii = [maxR * 0.41, maxR * 0.69, maxR * 0.96];
+        const hexSizes = [minDim * 0.052, minDim * 0.056, minDim * 0.06];
+
+        // 1. Background 6-pointed Star (two interlocking equilateral triangles)
+        const starR = maxR * 1.03;
+        torusCtx.save();
+        torusCtx.strokeStyle = aumPhase === "drone"
+          ? `rgba(245, 158, 11, ${0.28 + 0.14 * Math.sin(t * 2.2)})`
+          : "rgba(139, 92, 246, 0.22)";
+        torusCtx.lineWidth = 1.4;
+        for (let tri = 0; tri < 2; tri++) {
+          torusCtx.beginPath();
+          for (let i = 0; i < 3; i++) {
+            const ang = -Math.PI / 2 + (tri * Math.PI / 3) + (i * 2 * Math.PI / 3);
+            const sx = cx + starR * Math.cos(ang);
+            const sy = cy + starR * Math.sin(ang);
+            if (i === 0) torusCtx.moveTo(sx, sy);
+            else torusCtx.lineTo(sx, sy);
+          }
+          torusCtx.closePath();
+          torusCtx.stroke();
+        }
+        torusCtx.restore();
+
+        // 2. 12 Radial Rays from the Empty Center
+        for (let i = 0; i < 12; i++) {
+          const ang = -Math.PI / 2 + (i * Math.PI * 2) / 12;
+          const isAxis = i === 0 || i === 6;
+          const isFlashing = isAumRunning && (aumPhase === "drone" || i === aumActiveRayFlash || i === (12 - aumActiveRayFlash) % 12);
+
+          torusCtx.beginPath();
+          torusCtx.moveTo(cx, cy);
+          torusCtx.lineTo(cx + maxR * 1.08 * Math.cos(ang), cy + maxR * 1.08 * Math.sin(ang));
+          torusCtx.strokeStyle = isFlashing
+            ? "rgba(251, 191, 36, 0.55)"
+            : isAxis
+              ? "rgba(232, 121, 249, 0.45)"
+              : "rgba(148, 163, 184, 0.12)";
+          torusCtx.lineWidth = isFlashing ? 2.2 : isAxis ? 1.8 : 1;
+          if (isAxis && !isFlashing) torusCtx.setLineDash([4, 4]);
+          else torusCtx.setLineDash([]);
+          torusCtx.stroke();
+        }
+        torusCtx.setLineDash([]);
+
+        // 3. Draw 36 Playable Hexagons (3 octaves x 12 pitch classes)
+        const cellLookup = new Map();
+        for (let ring = 0; ring < 3; ring++) {
+          const r = ringRadii[ring];
+          const hexR = hexSizes[ring];
+          const oct = Math.min(6, baseOctave + ring);
+
+          for (let i = 0; i < 12; i++) {
+            const ang = -Math.PI / 2 + (i * Math.PI * 2) / 12;
+            const x = cx + r * Math.cos(ang);
+            const y = cy + r * Math.sin(ang);
+            const pc = order[i];
+            const noteName = `${pc}${oct}`;
+            const isExactActive = activeNotes.has(noteName);
+            const isPcActive = activePitchClasses.has(pc);
+            const isAxisNode = i === 0 || i === 6;
+            const isAumGlow = aumPhase === "drone";
+
+            torusHexCells.push({ x, y, r: hexR * 1.05, noteName, pc, rayIndex: i, ring });
+            cellLookup.set(noteName, { x, y, rayIndex: i, ring });
+
+            drawHexPath(torusCtx, x, y, hexR);
+            if (isExactActive) {
+              torusCtx.fillStyle = "rgba(99, 102, 241, 0.92)";
+              torusCtx.strokeStyle = "#38bdf8";
+              torusCtx.lineWidth = 2.2;
+            } else if (isAumGlow) {
+              const pulse = 0.22 + 0.15 * Math.sin(t * 3 + ring * 0.9 + i * 0.5);
+              torusCtx.fillStyle = `rgba(217, 70, 239, ${pulse})`;
+              torusCtx.strokeStyle = "rgba(251, 191, 36, 0.7)";
+              torusCtx.lineWidth = 1.4;
+            } else if (isPcActive) {
+              torusCtx.fillStyle = "rgba(56, 189, 248, 0.25)";
+              torusCtx.strokeStyle = "rgba(56, 189, 248, 0.7)";
+              torusCtx.lineWidth = 1.4;
+            } else {
+              torusCtx.fillStyle = isAxisNode ? "rgba(192, 38, 211, 0.18)" : "rgba(15, 23, 42, 0.88)";
+              torusCtx.strokeStyle = isAxisNode ? "rgba(232, 121, 249, 0.55)" : "rgba(71, 85, 105, 0.55)";
+              torusCtx.lineWidth = 1.1;
+            }
+            torusCtx.fill();
+            torusCtx.stroke();
+
+            // Label outer ring clearly, inner rings softly
+            const labelText = TORUS_DISPLAY_LABELS[pc] || pc;
+            torusCtx.fillStyle = isExactActive ? "#ffffff" : ring === 2 ? "#e2e8f0" : "#94a3b8";
+            torusCtx.font = `${ring === 2 ? "600 11px" : "500 9px"} Inter, sans-serif`;
+            torusCtx.textAlign = "center";
+            torusCtx.textBaseline = "middle";
+            torusCtx.fillText(ring === 2 ? labelText : `${labelText}${oct}`, x, y);
+          }
+        }
+
+        // 4. Mirror Reflection Beams across the D–Ab vertical axis for active notes
+        activeNotes.forEach((n) => {
+          const pos = cellLookup.get(n);
+          const mirrorN = mirrorNoteDAFlat(n);
+          const mPos = cellLookup.get(mirrorN);
+          if (pos && mPos && n !== mirrorN) {
+            torusCtx.beginPath();
+            torusCtx.moveTo(pos.x, pos.y);
+            torusCtx.quadraticCurveTo(cx, (pos.y + mPos.y) / 2 - 10, mPos.x, mPos.y);
+            torusCtx.strokeStyle = mirrorMode !== "off" ? "rgba(244, 114, 182, 0.82)" : "rgba(232, 121, 249, 0.35)";
+            torusCtx.lineWidth = mirrorMode !== "off" ? 2.2 : 1.2;
+            torusCtx.stroke();
+          }
+        });
+
+        // 5. Empty Center Cell / Pulsing AUM Core
+        const coreR = minDim * (aumPhase === "drone" ? 0.088 + 0.015 * Math.sin(t * 3.2) : 0.072);
+        drawHexPath(torusCtx, cx, cy, coreR);
+        torusCtx.fillStyle = aumPhase === "drone"
+          ? "rgba(245, 158, 11, 0.32)"
+          : isAumRunning
+            ? "rgba(232, 121, 249, 0.25)"
+            : "rgba(2, 6, 23, 0.95)";
+        torusCtx.strokeStyle = aumPhase === "drone" ? "#fbbf24" : "rgba(232, 121, 249, 0.6)";
+        torusCtx.lineWidth = aumPhase === "drone" ? 2.4 : 1.4;
+        torusCtx.fill();
+        torusCtx.stroke();
+
+        torusCtx.fillStyle = aumPhase === "drone" ? "#fde68a" : "#e879f9";
+        torusCtx.font = "700 11px Inter, sans-serif";
+        torusCtx.textAlign = "center";
+        torusCtx.textBaseline = "middle";
+        torusCtx.fillText(aumPhase === "drone" ? "AUM" : "0", cx, cy);
+
+      } else {
+        // 3D TORUS PROJECTION VIEW
+        torusHexCells = [];
+        if (!torusDragLast) {
+          torusRotY += aumPhase === "drone" ? 0.018 : 0.006;
+        }
+
+        const R = minDim * 0.28;
+        const rTube = minDim * 0.135;
+        const cosY = Math.cos(torusRotY), sinY = Math.sin(torusRotY);
+        const cosX = Math.cos(torusRotX), sinX = Math.sin(torusRotX);
+        const fov = minDim * 1.65;
+
+        const project = (x, y, z) => {
+          const x1 = x * cosY - z * sinY;
+          const z1 = x * sinY + z * cosY;
+          const y2 = y * cosX - z1 * sinX;
+          const z2 = y * sinX + z1 * cosX;
+          const scale = fov / (fov + z2 + minDim * 0.6);
+          return { sx: cx + x1 * scale, sy: cy + y2 * scale, depth: z2, scale };
+        };
+
+        // Subtle wireframe rings on the torus
+        torusCtx.strokeStyle = aumPhase === "drone" ? "rgba(251, 191, 36, 0.22)" : "rgba(99, 102, 241, 0.18)";
+        torusCtx.lineWidth = 1;
+        for (let i = 0; i < 12; i++) {
+          const theta = (i * Math.PI * 2) / 12;
+          torusCtx.beginPath();
+          for (let j = 0; j <= 18; j++) {
+            const phi = (j * Math.PI * 2) / 18;
+            const px = (R + rTube * Math.cos(phi)) * Math.cos(theta);
+            const py = (R + rTube * Math.cos(phi)) * Math.sin(theta);
+            const pz = rTube * Math.sin(phi);
+            const pt = project(px, py, pz);
+            if (j === 0) torusCtx.moveTo(pt.sx, pt.sy);
+            else torusCtx.lineTo(pt.sx, pt.sy);
+          }
+          torusCtx.stroke();
+        }
+
+        // Compute & depth-sort the 36 musical nodes around the torus surface
+        const nodes = [];
+        for (let ring = 0; ring < 3; ring++) {
+          const phi = (ring * Math.PI * 2) / 3 + t * (aumPhase === "drone" ? 1.4 : 0.2);
+          const oct = Math.min(6, baseOctave + ring);
+          for (let i = 0; i < 12; i++) {
+            const theta = -Math.PI / 2 + (i * Math.PI * 2) / 12;
+            const pc = order[i];
+            const noteName = `${pc}${oct}`;
+            const px = (R + rTube * Math.cos(phi)) * Math.cos(theta);
+            const py = (R + rTube * Math.cos(phi)) * Math.sin(theta);
+            const pz = rTube * Math.sin(phi);
+            const pt = project(px, py, pz);
+            nodes.push({
+              ...pt,
+              noteName,
+              pc,
+              isAxis: i === 0 || i === 6,
+              isActive: activeNotes.has(noteName),
+              isPcActive: activePitchClasses.has(pc)
+            });
+          }
+        }
+
+        nodes.sort((a, b) => b.depth - a.depth);
+        nodes.forEach((n) => {
+          const radius = (n.isActive ? 13 : 9.5) * n.scale;
+          torusHexCells.push({ x: n.sx, y: n.sy, r: Math.max(11, radius + 3), noteName: n.noteName });
+
+          torusCtx.beginPath();
+          torusCtx.arc(n.sx, n.sy, radius, 0, Math.PI * 2);
+          if (n.isActive) {
+            torusCtx.fillStyle = "#6366f1";
+            torusCtx.strokeStyle = "#38bdf8";
+            torusCtx.lineWidth = 2.2;
+          } else if (aumPhase === "drone") {
+            torusCtx.fillStyle = "rgba(245, 158, 11, 0.55)";
+            torusCtx.strokeStyle = "#fde68a";
+            torusCtx.lineWidth = 1.3;
+          } else if (n.isPcActive) {
+            torusCtx.fillStyle = "rgba(56, 189, 248, 0.45)";
+            torusCtx.strokeStyle = "#7dd3fc";
+            torusCtx.lineWidth = 1.2;
+          } else {
+            torusCtx.fillStyle = n.isAxis ? "rgba(217, 70, 239, 0.45)" : "rgba(30, 41, 59, 0.85)";
+            torusCtx.strokeStyle = n.isAxis ? "#e879f9" : "rgba(100, 116, 139, 0.65)";
+            torusCtx.lineWidth = 1;
+          }
+          torusCtx.fill();
+          torusCtx.stroke();
+
+          if (n.scale > 0.72) {
+            torusCtx.fillStyle = "#f8fafc";
+            torusCtx.font = `600 ${Math.round(9 * n.scale)}px Inter, sans-serif`;
+            torusCtx.textAlign = "center";
+            torusCtx.textBaseline = "middle";
+            torusCtx.fillText(TORUS_DISPLAY_LABELS[n.pc] || n.pc, n.sx, n.sy);
+          }
+        });
+      }
+    }
+
+    function hitTestTorusCell(clientX, clientY) {
+      const rect = torusCanvas.getBoundingClientRect();
+      const x = clientX - rect.left;
+      const y = clientY - rect.top;
+      let closest = null;
+      let bestDist = Infinity;
+      for (const cell of torusHexCells) {
+        const d = Math.hypot(x - cell.x, y - cell.y);
+        if (d <= cell.r && d < bestDist) {
+          bestDist = d;
+          closest = cell;
+        }
+      }
+      return closest;
+    }
+
+    function bindTorusCanvasInteractions() {
+      torusCanvas.addEventListener("pointerdown", (e) => {
+        e.preventDefault();
+        if (!useHtmlAudioFallback) initAudioEngine();
+        torusPointerDown = true;
+
+        const hit = hitTestTorusCell(e.clientX, e.clientY);
+        if (hit) {
+          torusPointerNote = hit.noteName;
+          triggerNoteOn(hit.noteName, 0.82);
+        } else if (torusViewMode === "torus3d") {
+          torusDragLast = { x: e.clientX, y: e.clientY };
+        }
+      });
+
+      torusCanvas.addEventListener("pointermove", (e) => {
+        if (!torusPointerDown) return;
+
+        if (torusDragLast && torusViewMode === "torus3d") {
+          const dx = e.clientX - torusDragLast.x;
+          const dy = e.clientY - torusDragLast.y;
+          torusRotY += dx * 0.012;
+          torusRotX = Math.max(-1.4, Math.min(1.4, torusRotX + dy * 0.012));
+          torusDragLast = { x: e.clientX, y: e.clientY };
+          return;
+        }
+
+        const hit = hitTestTorusCell(e.clientX, e.clientY);
+        if (hit && hit.noteName !== torusPointerNote) {
+          if (torusPointerNote) triggerNoteOff(torusPointerNote);
+          torusPointerNote = hit.noteName;
+          triggerNoteOn(hit.noteName, 0.76);
+        }
+      });
+
+      const releaseTorusPointer = () => {
+        torusPointerDown = false;
+        torusDragLast = null;
+        if (torusPointerNote) {
+          triggerNoteOff(torusPointerNote);
+          torusPointerNote = null;
+        }
+      };
+
+      torusCanvas.addEventListener("pointerup", releaseTorusPointer);
+      torusCanvas.addEventListener("pointercancel", releaseTorusPointer);
+      window.addEventListener("pointerup", releaseTorusPointer);
+    }
+
+    function drawWaveformLoop(timestamp = 0) {
+      const rect = canvas.getBoundingClientRect();
+      const width = rect.width;
+      const height = rect.height;
+
+      ctx2d.fillStyle = "#020617";
+      ctx2d.fillRect(0, 0, width, height);
+
+      // Subtle center reference grid line
+      ctx2d.strokeStyle = "rgba(148, 163, 184, 0.14)";
+      ctx2d.lineWidth = 1;
+      ctx2d.beginPath();
+      ctx2d.moveTo(0, height / 2);
+      ctx2d.lineTo(width, height / 2);
+      ctx2d.stroke();
+
+      if (analyserNode && waveformBuffer && audioCtx && audioCtx.state === "running") {
+        analyserNode.getFloatTimeDomainData(waveformBuffer);
+
+        const gradient = ctx2d.createLinearGradient(0, 0, width, 0);
+        gradient.addColorStop(0, "#818cf8");
+        gradient.addColorStop(0.5, "#38bdf8");
+        gradient.addColorStop(1, "#a78bfa");
+
+        ctx2d.strokeStyle = gradient;
+        ctx2d.lineWidth = 2.2;
+        ctx2d.beginPath();
+
+        const sliceWidth = width / waveformBuffer.length;
+        for (let i = 0; i < waveformBuffer.length; i++) {
+          const x = i * sliceWidth;
+          const y = (0.5 - waveformBuffer[i] * 0.44) * height;
+          if (i === 0) ctx2d.moveTo(x, y);
+          else ctx2d.lineTo(x, y);
+        }
+        ctx2d.stroke();
+      }
+
+      drawTorusMatrix(timestamp);
+      requestAnimationFrame(drawWaveformLoop);
+    }
+
+    window.addEventListener("resize", resizeCanvas);
+
+    // -------------------------
+    // 12. BOOTSTRAP APPLICATION
+    // -------------------------
+    window.onload = function () {
+      renderPianoKeyboard();
+      bindUiControls();
+      bindTorusCanvasInteractions();
+      updateMirrorUi();
+      updateAumUi();
+      syncUiWithPatch(currentPatch);
+      setupWebMidi();
+      resizeCanvas();
+      drawWaveformLoop();
+    };
+  </script>
+</body>
+</html>

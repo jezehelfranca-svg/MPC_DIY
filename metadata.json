@@ -1,0 +1,6 @@
+{
+  "name": "MPC Key Studio",
+  "description": "Akai MPC-inspired key sampler, 16-pad drum machine, step sequencer, and AI MIDI synthesizer workstation with Torus harmony matrix.",
+  "requestFramePermissions": ["microphone"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

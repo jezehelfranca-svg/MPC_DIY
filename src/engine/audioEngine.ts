@@ -1,0 +1,1054 @@
+import { noteNameToFreq, noteNameToMidi, semitonesToPlaybackRate } from './musicTheory';
+import { DEFAULT_PATCH, sanitizePatch, type SynthPatch } from './patchDesigner';
+import { getPreviewPadBuffer, synthesizePadBuffer } from './sampleFactory';
+import type { PadConfig } from './sequencerLogic';
+
+const SILENT_WAV_URI =
+  'data:audio/wav;base64,UklGRigAAABXQVZFZm10IBIAAAABAAEARKwAAIhYAQACABAAAABkYXRhAgAAAAEA';
+
+export function encodePcmToWavDataUri(samples: Float32Array, sampleRate: number): string {
+  const numSamples = samples.length;
+  const buffer = new ArrayBuffer(44 + numSamples * 2);
+  const view = new DataView(buffer);
+
+  const writeStr = (offset: number, str: string) => {
+    for (let i = 0; i < str.length; i++) {
+      view.setUint8(offset + i, str.charCodeAt(i));
+    }
+  };
+
+  writeStr(0, 'RIFF');
+  view.setUint32(4, 36 + numSamples * 2, true);
+  writeStr(8, 'WAVE');
+  writeStr(12, 'fmt ');
+  view.setUint32(16, 16, true);
+  view.setUint16(20, 1, true);
+  view.setUint16(22, 1, true);
+  view.setUint32(24, sampleRate, true);
+  view.setUint32(28, sampleRate * 2, true);
+  view.setUint16(32, 2, true);
+  view.setUint16(34, 16, true);
+  writeStr(36, 'data');
+  view.setUint32(40, numSamples * 2, true);
+
+  let offset = 44;
+  for (let i = 0; i < numSamples; i++) {
+    const s = Math.max(-1, Math.min(1, samples[i]));
+    view.setInt16(offset, s < 0 ? s * 0x8000 : s * 0x7fff, true);
+    offset += 2;
+  }
+
+  const bytes = new Uint8Array(buffer);
+  let binary = '';
+  const chunk = 0x8000;
+  for (let i = 0; i < bytes.length; i += chunk) {
+    binary += String.fromCharCode(...bytes.subarray(i, Math.min(bytes.length, i + chunk)));
+  }
+  return `data:audio/wav;base64,${btoa(binary)}`;
+}
+
+interface ActiveSynthVoice {
+  oscillators: OscillatorNode[];
+  filter: BiquadFilterNode;
+  ampGain: GainNode;
+  baseFreq: number;
+}
+
+interface ActivePadVoice {
+  source: AudioBufferSourceNode;
+  gain: GainNode;
+  filter: BiquadFilterNode;
+  chokeGroup: number;
+  padId: string;
+}
+
+interface AumDroneNodes {
+  oscs: OscillatorNode[];
+  lfo: OscillatorNode;
+  filter: BiquadFilterNode;
+  gain: GainNode;
+}
+
+function makeDistortionCurve(amount: number): Float32Array<ArrayBuffer> {
+  const k = Math.max(0, amount) * 80;
+  const samples = 1024;
+  const buffer = new ArrayBuffer(samples * 4);
+  const curve = new Float32Array(buffer);
+  for (let i = 0; i < samples; i++) {
+    const x = (i * 2) / samples - 1;
+    curve[i] =
+      k === 0 ? x : ((3 + k) * x * 20 * (Math.PI / 180)) / (Math.PI + k * Math.abs(x));
+  }
+  return curve;
+}
+
+function createReverbImpulse(ctx: AudioContext, duration = 2.2, decay = 2.4): AudioBuffer {
+  const length = Math.floor(ctx.sampleRate * duration);
+  const impulse = ctx.createBuffer(2, length, ctx.sampleRate);
+  for (let ch = 0; ch < 2; ch++) {
+    const data = impulse.getChannelData(ch);
+    for (let i = 0; i < length; i++) {
+      const env = Math.pow(1 - i / length, decay);
+      data[i] = (Math.random() * 2 - 1) * env;
+    }
+  }
+  return impulse;
+}
+
+export class MpcAudioEngine {
+  public ctx: AudioContext | null = null;
+  public analyser: AnalyserNode | null = null;
+  public waveformData: Float32Array<ArrayBuffer> | null = null;
+
+  private masterGain: GainNode | null = null;
+  private compressor: DynamicsCompressorNode | null = null;
+  private drumBus: GainNode | null = null;
+  private synthBus: GainNode | null = null;
+  private fxInputBus: GainNode | null = null;
+
+  private distDryGain: GainNode | null = null;
+  private distWetGain: GainNode | null = null;
+  private distShaper: WaveShaperNode | null = null;
+  private chorusWetGain: GainNode | null = null;
+  private delayNode: DelayNode | null = null;
+  private delayWetGain: GainNode | null = null;
+  private reverbWetGain: GainNode | null = null;
+
+  private patch: SynthPatch = JSON.parse(JSON.stringify(DEFAULT_PATCH));
+  private synthVoices = new Map<string, ActiveSynthVoice>();
+  private keygroupVoices = new Map<string, ActivePadVoice>();
+  private activePadVoices = new Set<ActivePadVoice>();
+  private padBuffers = new Map<string, AudioBuffer>();
+  private reversedBufferCache = new WeakMap<AudioBuffer, AudioBuffer>();
+  private aumDrone: AumDroneNodes | null = null;
+  private pitchBendSemitones = 0;
+
+  // Mixer levels
+  private drumVolume = 0.92;
+  private synthVolume = 0.85;
+  private masterVolume = 0.92;
+  private drumMuted = false;
+  private synthMuted = false;
+
+  // Resampling / Mic Recording
+  private resampleDest: MediaStreamAudioDestinationNode | null = null;
+  private mediaRecorder: MediaRecorder | null = null;
+  private recordedChunks: Blob[] = [];
+
+  // Mobile / Safari / iFrame audio unlock & HTML5 <audio> fallback
+  private unlockAudioEl: HTMLAudioElement | null = null;
+  private htmlAudioFallback = false;
+  private stateListeners = new Set<(state: AudioContextState | 'uninitialized') => void>();
+  private htmlPadUriCache = new Map<string, string>();
+  private activeHtmlMeterUntil = 0;
+
+  public onStateChange(listener: (state: AudioContextState | 'uninitialized') => void): () => void {
+    this.stateListeners.add(listener);
+    listener(this.getState());
+    return () => {
+      this.stateListeners.delete(listener);
+    };
+  }
+
+  private emitState(): void {
+    const st = this.getState();
+    this.stateListeners.forEach((fn) => {
+      try {
+        fn(st);
+      } catch (_) {}
+    });
+  }
+
+  public setHtmlAudioFallback(enabled: boolean): void {
+    this.htmlAudioFallback = enabled;
+    if (enabled) {
+      this.unlockMobileAudioSession();
+    }
+    this.emitState();
+  }
+
+  public isHtmlAudioFallback(): boolean {
+    return this.htmlAudioFallback;
+  }
+
+  public unlockMobileAudioSession(): void {
+    if (typeof window === 'undefined') return;
+    try {
+      const nav = navigator as Navigator & { audioSession?: { type: string } };
+      if (nav.audioSession && nav.audioSession.type !== 'playback') {
+        nav.audioSession.type = 'playback';
+      }
+    } catch (_) {}
+
+    try {
+      if (!this.unlockAudioEl) {
+        this.unlockAudioEl = new Audio(SILENT_WAV_URI);
+        this.unlockAudioEl.setAttribute('playsinline', '');
+        this.unlockAudioEl.preload = 'auto';
+      }
+      const p = this.unlockAudioEl.play();
+      if (p && typeof p.catch === 'function') {
+        p.catch(() => {});
+      }
+    } catch (_) {}
+  }
+
+  public unlockFromGesture(): void {
+    this.unlockMobileAudioSession();
+    this.init();
+  }
+
+  public init(): boolean {
+    if (typeof window === 'undefined') return false;
+    this.unlockMobileAudioSession();
+
+    const AudioCtx =
+      window.AudioContext || (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
+    if (!AudioCtx) return false;
+
+    if (!this.ctx) {
+      const ctx = new AudioCtx();
+      this.ctx = ctx;
+
+      this.masterGain = ctx.createGain();
+      this.masterGain.gain.value = this.masterVolume;
+
+      this.compressor = ctx.createDynamicsCompressor();
+      this.compressor.threshold.value = -6;
+      this.compressor.knee.value = 10;
+      this.compressor.ratio.value = 8;
+      this.compressor.attack.value = 0.003;
+      this.compressor.release.value = 0.12;
+
+      this.analyser = ctx.createAnalyser();
+      this.analyser.fftSize = 512;
+      this.waveformData = new Float32Array(new ArrayBuffer(this.analyser.fftSize * 4));
+
+      this.masterGain.connect(this.compressor);
+      this.compressor.connect(this.analyser);
+      this.analyser.connect(ctx.destination);
+
+      // Drum bus (direct to master)
+      this.drumBus = ctx.createGain();
+      this.drumBus.gain.value = this.drumVolume;
+      this.drumBus.connect(this.masterGain);
+
+      // Synth bus -> FX chain
+      this.synthBus = ctx.createGain();
+      this.synthBus.gain.value = this.synthVolume;
+
+      this.fxInputBus = ctx.createGain();
+      this.fxInputBus.gain.value = 1.0;
+
+      this.distDryGain = ctx.createGain();
+      this.distWetGain = ctx.createGain();
+      this.distShaper = ctx.createWaveShaper();
+      this.distShaper.oversample = '2x';
+
+      this.synthBus.connect(this.distDryGain);
+      this.distDryGain.connect(this.fxInputBus);
+      this.synthBus.connect(this.distShaper);
+      this.distShaper.connect(this.distWetGain);
+      this.distWetGain.connect(this.fxInputBus);
+
+      // Dry pass
+      const dryPass = ctx.createGain();
+      dryPass.gain.value = 1.0;
+      this.fxInputBus.connect(dryPass);
+      dryPass.connect(this.masterGain);
+
+      // Chorus send
+      const chorusDelay = ctx.createDelay(0.1);
+      chorusDelay.delayTime.value = 0.018;
+      const chorusLfo = ctx.createOscillator();
+      chorusLfo.type = 'sine';
+      chorusLfo.frequency.value = 1.6;
+      const chorusDepth = ctx.createGain();
+      chorusDepth.gain.value = 0.004;
+      chorusLfo.connect(chorusDepth);
+      chorusDepth.connect(chorusDelay.delayTime);
+      chorusLfo.start();
+
+      this.chorusWetGain = ctx.createGain();
+      this.fxInputBus.connect(chorusDelay);
+      chorusDelay.connect(this.chorusWetGain);
+      this.chorusWetGain.connect(this.masterGain);
+
+      // Feedback Delay send
+      this.delayNode = ctx.createDelay(1.5);
+      const delayFeedback = ctx.createGain();
+      delayFeedback.gain.value = 0.35;
+      this.delayWetGain = ctx.createGain();
+
+      this.fxInputBus.connect(this.delayNode);
+      this.delayNode.connect(delayFeedback);
+      delayFeedback.connect(this.delayNode);
+      this.delayNode.connect(this.delayWetGain);
+      this.delayWetGain.connect(this.masterGain);
+
+      // Procedural Reverb send
+      const reverbNode = ctx.createConvolver();
+      reverbNode.buffer = createReverbImpulse(ctx, 2.2, 2.5);
+      this.reverbWetGain = ctx.createGain();
+
+      this.fxInputBus.connect(reverbNode);
+      reverbNode.connect(this.reverbWetGain);
+      this.reverbWetGain.connect(this.masterGain);
+
+      ctx.onstatechange = () => {
+        this.emitState();
+      };
+
+      this.applyPatch(this.patch);
+    }
+
+    // Wake up WebKit / iOS / Chromium audio hardware with a 1-sample silent trigger
+    try {
+      const silentBuf = this.ctx.createBuffer(1, 1, 22050);
+      const silentSrc = this.ctx.createBufferSource();
+      silentSrc.buffer = silentBuf;
+      silentSrc.connect(this.ctx.destination);
+      silentSrc.start(0);
+    } catch (_) {}
+
+    if (this.ctx.state !== 'running') {
+      this.ctx
+        .resume()
+        .then(() => this.emitState())
+        .catch(() => this.emitState());
+    }
+
+    this.emitState();
+    return true;
+  }
+
+  public getState(): AudioContextState | 'uninitialized' {
+    return this.ctx ? this.ctx.state : 'uninitialized';
+  }
+
+  private runWhenRunning(playWebAudio: () => void, fallbackHtmlAudio?: () => void): void {
+    if (this.htmlAudioFallback) {
+      this.unlockMobileAudioSession();
+      fallbackHtmlAudio?.();
+      return;
+    }
+
+    if (!this.init() || !this.ctx) {
+      fallbackHtmlAudio?.();
+      return;
+    }
+
+    if (this.ctx.state === 'running') {
+      playWebAudio();
+      return;
+    }
+
+    let settled = false;
+    const resumePromise = this.ctx.resume();
+    // If resume takes too long (e.g., locked autoplay policy), play HTML5 fallback immediately
+    const safetyTimer = window.setTimeout(() => {
+      if (!settled && this.ctx?.state !== 'running') {
+        settled = true;
+        fallbackHtmlAudio?.();
+      }
+    }, 180);
+
+    resumePromise
+      .then(() => {
+        window.clearTimeout(safetyTimer);
+        this.emitState();
+        if (!settled) {
+          settled = true;
+          if (this.ctx?.state === 'running') {
+            playWebAudio();
+          } else {
+            fallbackHtmlAudio?.();
+          }
+        }
+      })
+      .catch(() => {
+        window.clearTimeout(safetyTimer);
+        if (!settled) {
+          settled = true;
+          fallbackHtmlAudio?.();
+        }
+      });
+  }
+
+  private playWavUri(uri: string, volume = 0.85): void {
+    try {
+      const el = new Audio(uri);
+      el.setAttribute('playsinline', '');
+      el.volume = Math.max(0.05, Math.min(1, volume * this.masterVolume));
+      this.activeHtmlMeterUntil = performance.now() + 260;
+      const p = el.play();
+      if (p && typeof p.catch === 'function') {
+        p.catch(() => {});
+      }
+    } catch (_) {}
+  }
+
+  private playHtmlAudioPad(pad: PadConfig, velocity = 0.9): void {
+    if (pad.muted || this.drumMuted) return;
+    const buf = this.padBuffers.get(pad.id) || getPreviewPadBuffer(pad.recipeId);
+    if (!buf) return;
+
+    const cacheKey = `${pad.id}:${pad.recipeId}:${pad.startNorm.toFixed(2)}:${pad.endNorm.toFixed(2)}:${pad.reverse ? 1 : 0}`;
+    let uri = this.htmlPadUriCache.get(cacheKey);
+    if (!uri) {
+      const srcData = buf.getChannelData(0);
+      const startIdx = Math.max(0, Math.floor(pad.startNorm * srcData.length));
+      const endIdx = Math.min(srcData.length, Math.max(startIdx + 128, Math.floor(pad.endNorm * srcData.length)));
+      const sliceLen = endIdx - startIdx;
+      // Downsample by 2 for lightweight instant Data URI encoding
+      const step = buf.sampleRate >= 44100 ? 2 : 1;
+      const outLen = Math.max(128, Math.floor(sliceLen / step));
+      const out = new Float32Array(outLen);
+      for (let i = 0; i < outLen; i++) {
+        const srcPos = pad.reverse ? endIdx - 1 - i * step : startIdx + i * step;
+        out[i] = srcData[Math.max(0, Math.min(srcData.length - 1, srcPos))];
+      }
+      uri = encodePcmToWavDataUri(out, Math.round(buf.sampleRate / step));
+      if (this.htmlPadUriCache.size > 64) this.htmlPadUriCache.clear();
+      this.htmlPadUriCache.set(cacheKey, uri);
+    }
+
+    this.playWavUri(uri, Math.min(1, pad.gain * velocity * this.drumVolume));
+  }
+
+  private playHtmlAudioSynthNote(noteName: string, velocity = 0.82, durationSec = 0.7): void {
+    if (this.synthMuted) return;
+    const sampleRate = 22050;
+    const totalSamples = Math.floor(sampleRate * durationSec);
+    const samples = new Float32Array(totalSamples);
+    const freq = noteNameToFreq(noteName);
+    const baseWave = this.patch.oscillator.type.replace('fat', '');
+    const attackSamples = Math.max(80, Math.floor(sampleRate * Math.min(0.2, this.patch.envelope.attack)));
+
+    for (let i = 0; i < totalSamples; i++) {
+      const t = i / sampleRate;
+      const phase = (t * freq) % 1;
+      let raw = 0;
+      if (baseWave === 'sawtooth') raw = 2 * phase - 1;
+      else if (baseWave === 'square') raw = phase < 0.5 ? 1 : -1;
+      else if (baseWave === 'triangle') raw = 1 - 4 * Math.abs(phase - 0.5);
+      else raw = Math.sin(2 * Math.PI * freq * t);
+
+      const envAttack = i < attackSamples ? i / attackSamples : 1;
+      const envDecay = Math.pow(1 - i / totalSamples, 1.5);
+      samples[i] = raw * envAttack * envDecay * velocity * 0.48;
+    }
+
+    this.playWavUri(encodePcmToWavDataUri(samples, sampleRate), this.synthVolume);
+  }
+
+  public getMeterLevel(): number {
+    if (this.htmlAudioFallback) {
+      return performance.now() < this.activeHtmlMeterUntil ? 0.58 : 0;
+    }
+    if (!this.analyser || !this.waveformData || !this.ctx || this.ctx.state !== 'running') {
+      return performance.now() < this.activeHtmlMeterUntil ? 0.45 : 0;
+    }
+    this.analyser.getFloatTimeDomainData(this.waveformData);
+    let sumSq = 0;
+    for (let i = 0; i < this.waveformData.length; i++) {
+      sumSq += this.waveformData[i] * this.waveformData[i];
+    }
+    const rms = Math.sqrt(sumSq / this.waveformData.length);
+    return Math.min(1, rms * 3.2);
+  }
+
+  public ensurePadBuffer(pad: PadConfig): AudioBuffer | null {
+    if (!this.init() || !this.ctx) return null;
+    if (this.padBuffers.has(pad.id)) {
+      return this.padBuffers.get(pad.id) || null;
+    }
+    if (pad.sourcePadId && this.padBuffers.has(pad.sourcePadId)) {
+      const src = this.padBuffers.get(pad.sourcePadId)!;
+      this.padBuffers.set(pad.id, src);
+      return src;
+    }
+    const buf = synthesizePadBuffer(this.ctx, pad.recipeId);
+    if (buf) {
+      this.padBuffers.set(pad.id, buf);
+    }
+    return buf;
+  }
+
+  public setPadBuffer(padId: string, buffer: AudioBuffer): void {
+    this.padBuffers.set(padId, buffer);
+  }
+
+  public getPadBuffer(padId: string): AudioBuffer | null {
+    return this.padBuffers.get(padId) || null;
+  }
+
+  public async decodeAudioFileToPad(padId: string, file: File): Promise<AudioBuffer> {
+    this.init();
+    if (!this.ctx) throw new Error('Web Audio context unavailable');
+    const arrayBuffer = await file.arrayBuffer();
+    const decoded = await this.ctx.decodeAudioData(arrayBuffer);
+    this.padBuffers.set(padId, decoded);
+    return decoded;
+  }
+
+  public normalizePadBuffer(padId: string): AudioBuffer | null {
+    const buf = this.padBuffers.get(padId);
+    if (!buf || !this.ctx) return null;
+    let peak = 0;
+    for (let ch = 0; ch < buf.numberOfChannels; ch++) {
+      const data = buf.getChannelData(ch);
+      for (let i = 0; i < data.length; i++) {
+        const a = Math.abs(data[i]);
+        if (a > peak) peak = a;
+      }
+    }
+    if (peak < 0.0001) return buf;
+    const scale = 0.95 / peak;
+    const next = this.ctx.createBuffer(buf.numberOfChannels, buf.length, buf.sampleRate);
+    for (let ch = 0; ch < buf.numberOfChannels; ch++) {
+      const src = buf.getChannelData(ch);
+      const dst = next.getChannelData(ch);
+      for (let i = 0; i < src.length; i++) {
+        dst[i] = src[i] * scale;
+      }
+    }
+    this.padBuffers.set(padId, next);
+    return next;
+  }
+
+  private getReversedBuffer(original: AudioBuffer): AudioBuffer {
+    const cached = this.reversedBufferCache.get(original);
+    if (cached) return cached;
+    if (!this.ctx) return original;
+    const rev = this.ctx.createBuffer(original.numberOfChannels, original.length, original.sampleRate);
+    for (let ch = 0; ch < original.numberOfChannels; ch++) {
+      const src = original.getChannelData(ch);
+      const dst = rev.getChannelData(ch);
+      const len = src.length;
+      for (let i = 0; i < len; i++) {
+        dst[i] = src[len - 1 - i];
+      }
+    }
+    this.reversedBufferCache.set(original, rev);
+    return rev;
+  }
+
+  public triggerPad(
+    pad: PadConfig,
+    velocity = 0.9,
+    overrides?: {
+      tuneSemitones?: number;
+      filterCutoff?: number;
+      startNorm?: number;
+      endNorm?: number;
+      keygroupNote?: string;
+      reverse?: boolean;
+      chokeGroupOverride?: number;
+    }
+  ): void {
+    if (pad.muted) return;
+    this.runWhenRunning(
+      () => this.triggerPadImmediate(pad, velocity, overrides),
+      () => this.playHtmlAudioPad(pad, velocity)
+    );
+  }
+
+  private triggerPadImmediate(
+    pad: PadConfig,
+    velocity = 0.9,
+    overrides?: {
+      tuneSemitones?: number;
+      filterCutoff?: number;
+      startNorm?: number;
+      endNorm?: number;
+      keygroupNote?: string;
+      reverse?: boolean;
+      chokeGroupOverride?: number;
+    }
+  ): void {
+    if (pad.muted || !this.ctx || !this.drumBus) return;
+    const rawBuffer = this.ensurePadBuffer(pad);
+    if (!rawBuffer) return;
+
+    const effectiveChokeGroup = overrides?.chokeGroupOverride ?? pad.chokeGroup;
+
+    // Enforce choke group (e.g., Closed Hat chokes Open Hat, Slices choke each other)
+    if (effectiveChokeGroup > 0) {
+      const now = this.ctx.currentTime;
+      for (const active of Array.from(this.activePadVoices)) {
+        if (active.chokeGroup === effectiveChokeGroup) {
+          try {
+            active.gain.gain.cancelScheduledValues(now);
+            active.gain.gain.setValueAtTime(Math.max(0.0001, active.gain.gain.value), now);
+            active.gain.gain.exponentialRampToValueAtTime(0.0001, now + 0.018);
+            active.source.stop(now + 0.025);
+          } catch (_) {}
+          this.activePadVoices.delete(active);
+        }
+      }
+    }
+
+    const useReverse = overrides?.reverse !== undefined ? overrides.reverse : pad.reverse;
+    const buffer = useReverse ? this.getReversedBuffer(rawBuffer) : rawBuffer;
+    const now = this.ctx.currentTime;
+
+    const source = this.ctx.createBufferSource();
+    source.buffer = buffer;
+
+    const tuneSt = overrides?.tuneSemitones ?? pad.tune;
+    source.playbackRate.setValueAtTime(semitonesToPlaybackRate(tuneSt, pad.fineTune), now);
+
+    const filter = this.ctx.createBiquadFilter();
+    filter.type = 'lowpass';
+    filter.frequency.setValueAtTime(Math.max(80, Math.min(18000, overrides?.filterCutoff ?? pad.filterCutoff)), now);
+    filter.Q.setValueAtTime(pad.filterQ, now);
+
+    const gain = this.ctx.createGain();
+    const targetGain = Math.max(0.01, Math.min(1.8, pad.gain * velocity));
+    const attack = Math.max(0.001, pad.attack);
+    gain.gain.setValueAtTime(0.0001, now);
+    gain.gain.linearRampToValueAtTime(targetGain, now + attack);
+
+    const rawStartNorm = overrides?.startNorm ?? pad.startNorm;
+    const rawEndNorm = overrides?.endNorm ?? pad.endNorm;
+    const startNorm = useReverse && overrides?.startNorm !== undefined ? 1 - rawEndNorm : rawStartNorm;
+    const endNorm = useReverse && overrides?.endNorm !== undefined ? 1 - rawStartNorm : rawEndNorm;
+    const offsetSec = Math.max(0, Math.min(buffer.duration - 0.01, startNorm * buffer.duration));
+    const playDurSec = Math.max(0.02, (endNorm - startNorm) * buffer.duration);
+
+    // Optional stereo panner
+    if (typeof this.ctx.createStereoPanner === 'function') {
+      const panner = this.ctx.createStereoPanner();
+      panner.pan.setValueAtTime(pad.pan, now);
+      source.connect(filter);
+      filter.connect(gain);
+      gain.connect(panner);
+      panner.connect(this.drumBus);
+    } else {
+      source.connect(filter);
+      filter.connect(gain);
+      gain.connect(this.drumBus);
+    }
+
+    const voiceRecord: ActivePadVoice = {
+      source,
+      gain,
+      filter,
+      chokeGroup: effectiveChokeGroup,
+      padId: pad.id,
+    };
+    this.activePadVoices.add(voiceRecord);
+
+    if (overrides?.keygroupNote) {
+      const existing = this.keygroupVoices.get(overrides.keygroupNote);
+      if (existing) {
+        this.releaseKeygroupNote(overrides.keygroupNote);
+      }
+      this.keygroupVoices.set(overrides.keygroupNote, voiceRecord);
+    }
+
+    source.onended = () => {
+      this.activePadVoices.delete(voiceRecord);
+      if (overrides?.keygroupNote && this.keygroupVoices.get(overrides.keygroupNote) === voiceRecord) {
+        this.keygroupVoices.delete(overrides.keygroupNote);
+      }
+      try {
+        filter.disconnect();
+        gain.disconnect();
+      } catch (_) {}
+    };
+
+    const effectiveRate = source.playbackRate.value;
+    const realDuration = playDurSec / Math.max(0.15, effectiveRate);
+    if (pad.triggerMode === 'oneshot' && !overrides?.keygroupNote) {
+      const decayTime = Math.min(realDuration, Math.max(0.05, pad.decay));
+      if (decayTime < realDuration) {
+        gain.gain.setValueAtTime(targetGain, now + attack);
+        gain.gain.exponentialRampToValueAtTime(0.0001, now + attack + decayTime);
+      }
+      source.start(now, offsetSec, playDurSec);
+    } else {
+      source.start(now, offsetSec, playDurSec);
+    }
+  }
+
+  public triggerKeygroupNote(pad: PadConfig, noteName: string, velocity = 0.85): void {
+    const semitoneOffset = noteNameToMidi(noteName) - 60; // C4 = root pitch
+    this.triggerPad(pad, velocity, {
+      tuneSemitones: pad.tune + semitoneOffset,
+      keygroupNote: noteName,
+    });
+  }
+
+  public releaseKeygroupNote(noteName: string): void {
+    const voice = this.keygroupVoices.get(noteName);
+    if (!voice || !this.ctx) return;
+    this.keygroupVoices.delete(noteName);
+    const now = this.ctx.currentTime;
+    try {
+      voice.gain.gain.cancelScheduledValues(now);
+      voice.gain.gain.setValueAtTime(Math.max(0.0001, voice.gain.gain.value), now);
+      voice.gain.gain.exponentialRampToValueAtTime(0.0001, now + 0.09);
+      voice.source.stop(now + 0.11);
+    } catch (_) {}
+  }
+
+  public triggerMetronomeClick(accent = false): void {
+    this.runWhenRunning(() => {
+      if (!this.ctx || !this.masterGain) return;
+      const now = this.ctx.currentTime;
+      const osc = this.ctx.createOscillator();
+      const gain = this.ctx.createGain();
+      osc.type = 'triangle';
+      osc.frequency.setValueAtTime(accent ? 1480 : 980, now);
+      gain.gain.setValueAtTime(0.001, now);
+      gain.gain.linearRampToValueAtTime(accent ? 0.24 : 0.14, now + 0.003);
+      gain.gain.exponentialRampToValueAtTime(0.0001, now + 0.045);
+      osc.connect(gain);
+      gain.connect(this.masterGain);
+      osc.start(now);
+      osc.stop(now + 0.055);
+    });
+  }
+
+  public playTestChime(): void {
+    const playFallbackChime = () => {
+      this.playHtmlAudioSynthNote('C5', 0.9, 0.28);
+      window.setTimeout(() => this.playHtmlAudioSynthNote('E5', 0.9, 0.36), 110);
+    };
+
+    this.runWhenRunning(() => {
+      if (!this.ctx || !this.masterGain) return;
+      const now = this.ctx.currentTime;
+      const osc = this.ctx.createOscillator();
+      const gain = this.ctx.createGain();
+      osc.type = 'triangle';
+      osc.frequency.setValueAtTime(523.25, now);
+      osc.frequency.setValueAtTime(659.25, now + 0.1);
+      gain.gain.setValueAtTime(0.001, now);
+      gain.gain.linearRampToValueAtTime(0.42, now + 0.015);
+      gain.gain.exponentialRampToValueAtTime(0.0001, now + 0.34);
+      osc.connect(gain);
+      gain.connect(this.masterGain);
+      osc.start(now);
+      osc.stop(now + 0.38);
+    }, playFallbackChime);
+  }
+
+  // -------------------------
+  // SYNTH ENGINE
+  // -------------------------
+  public applyPatch(nextPatch: SynthPatch): void {
+    const clean = sanitizePatch(nextPatch);
+    this.patch = clean;
+    if (!this.ctx || !this.chorusWetGain || !this.delayWetGain || !this.delayNode || !this.reverbWetGain || !this.distShaper || !this.distDryGain || !this.distWetGain) {
+      return;
+    }
+
+    const now = this.ctx.currentTime;
+    this.chorusWetGain.gain.setTargetAtTime(clean.effects.chorus * 0.65, now, 0.04);
+    this.delayWetGain.gain.setTargetAtTime(clean.effects.delay * 0.6, now, 0.04);
+    this.delayNode.delayTime.setTargetAtTime(clean.effects.delayTime, now, 0.06);
+    this.reverbWetGain.gain.setTargetAtTime(clean.effects.reverb * 0.75, now, 0.04);
+
+    const distAmt = clean.effects.distortion;
+    this.distShaper.curve = makeDistortionCurve(distAmt);
+    this.distDryGain.gain.setTargetAtTime(1.0, now, 0.04);
+    this.distWetGain.gain.setTargetAtTime(distAmt > 0.01 ? 0.55 : 0.0, now, 0.04);
+
+    for (const voice of this.synthVoices.values()) {
+      voice.filter.type = clean.filter.type;
+      voice.filter.frequency.setTargetAtTime(clean.filter.frequency, now, 0.03);
+      voice.filter.Q.setTargetAtTime(clean.filter.Q, now, 0.03);
+    }
+  }
+
+  public setPitchBend(semitones: number): void {
+    this.pitchBendSemitones = Math.max(-2, Math.min(2, semitones));
+    if (!this.ctx) return;
+    const now = this.ctx.currentTime;
+    const ratio = semitonesToPlaybackRate(this.pitchBendSemitones);
+    for (const voice of this.synthVoices.values()) {
+      for (const osc of voice.oscillators) {
+        osc.frequency.setTargetAtTime(voice.baseFreq * ratio, now, 0.015);
+      }
+    }
+  }
+
+  public triggerSynthNoteOn(noteName: string, velocity = 0.82): void {
+    this.runWhenRunning(
+      () => this.triggerSynthNoteOnImmediate(noteName, velocity),
+      () => this.playHtmlAudioSynthNote(noteName, velocity, 0.75)
+    );
+  }
+
+  private triggerSynthNoteOnImmediate(noteName: string, velocity = 0.82): void {
+    if (!this.ctx || !this.synthBus) return;
+    if (this.synthVoices.has(noteName)) {
+      this.releaseSynthNote(noteName, true);
+    }
+    if (this.synthVoices.size >= 10) {
+      const oldest = this.synthVoices.keys().next().value;
+      if (oldest) this.releaseSynthNote(oldest, true);
+    }
+
+    const now = this.ctx.currentTime;
+    const baseFreq = noteNameToFreq(noteName);
+    const bentFreq = baseFreq * semitonesToPlaybackRate(this.pitchBendSemitones);
+    const oscType = this.patch.oscillator.type;
+    const isFat = oscType.startsWith('fat');
+    const baseWave = (isFat ? oscType.replace('fat', '') : oscType) as OscillatorType;
+    const spread = this.patch.oscillator.spread || 18;
+    const detunes = isFat ? [-spread, 0, spread] : [0];
+
+    const filter = this.ctx.createBiquadFilter();
+    filter.type = this.patch.filter.type;
+    filter.Q.setValueAtTime(this.patch.filter.Q, now);
+
+    const baseCutoff = Math.max(80, Math.min(16000, this.patch.filter.frequency));
+    const peakCutoff = Math.min(18000, baseCutoff * Math.pow(2, this.patch.filter.envOctaves || 1.5));
+    filter.frequency.setValueAtTime(baseCutoff, now);
+    filter.frequency.exponentialRampToValueAtTime(
+      Math.max(baseCutoff + 1, peakCutoff),
+      now + Math.max(0.005, this.patch.filter.envAttack)
+    );
+    filter.frequency.exponentialRampToValueAtTime(
+      baseCutoff,
+      now + Math.max(0.01, this.patch.filter.envAttack) + Math.max(0.02, this.patch.filter.envDecay)
+    );
+
+    const ampGain = this.ctx.createGain();
+    const peakGain = (0.42 * velocity) / Math.sqrt(detunes.length);
+    const sustainGain = Math.max(0.0005, peakGain * Math.max(0.05, this.patch.envelope.sustain));
+    const attack = Math.max(0.005, this.patch.envelope.attack);
+    const decay = Math.max(0.02, this.patch.envelope.decay);
+
+    ampGain.gain.setValueAtTime(0.0001, now);
+    ampGain.gain.linearRampToValueAtTime(peakGain, now + attack);
+    ampGain.gain.exponentialRampToValueAtTime(sustainGain, now + attack + decay);
+
+    filter.connect(ampGain);
+    ampGain.connect(this.synthBus);
+
+    const oscillators = detunes.map((cents) => {
+      const osc = this.ctx!.createOscillator();
+      osc.type = baseWave;
+      osc.frequency.setValueAtTime(bentFreq, now);
+      if (cents !== 0) osc.detune.setValueAtTime(cents, now);
+      osc.connect(filter);
+      osc.start(now);
+      return osc;
+    });
+
+    this.synthVoices.set(noteName, { oscillators, filter, ampGain, baseFreq });
+  }
+
+  public releaseSynthNote(noteName: string, immediate = false): void {
+    const voice = this.synthVoices.get(noteName);
+    if (!voice || !this.ctx) return;
+    this.synthVoices.delete(noteName);
+
+    const now = this.ctx.currentTime;
+    const releaseSec = immediate ? 0.025 : Math.max(0.04, this.patch.envelope.release);
+    try {
+      voice.ampGain.gain.cancelScheduledValues(now);
+      voice.ampGain.gain.setValueAtTime(Math.max(0.0001, voice.ampGain.gain.value), now);
+      voice.ampGain.gain.exponentialRampToValueAtTime(0.0001, now + releaseSec);
+      const stopAt = now + releaseSec + 0.04;
+      voice.oscillators.forEach((osc) => {
+        try {
+          osc.stop(stopAt);
+        } catch (_) {}
+      });
+      setTimeout(() => {
+        try {
+          voice.filter.disconnect();
+          voice.ampGain.disconnect();
+        } catch (_) {}
+      }, Math.ceil((releaseSec + 0.1) * 1000));
+    } catch (_) {}
+  }
+
+  public startAumDrone(): void {
+    if (!this.init() || !this.ctx || !this.fxInputBus) return;
+    this.stopAumDrone(true);
+
+    const now = this.ctx.currentTime;
+    const filter = this.ctx.createBiquadFilter();
+    filter.type = 'lowpass';
+    filter.frequency.setValueAtTime(420, now);
+    filter.Q.setValueAtTime(2.6, now);
+
+    const lfo = this.ctx.createOscillator();
+    lfo.type = 'sine';
+    lfo.frequency.setValueAtTime(0.16, now);
+    const lfoDepth = this.ctx.createGain();
+    lfoDepth.gain.setValueAtTime(210, now);
+    lfo.connect(lfoDepth);
+    lfoDepth.connect(filter.frequency);
+    lfo.start(now);
+
+    const gain = this.ctx.createGain();
+    gain.gain.setValueAtTime(0.0001, now);
+    gain.gain.linearRampToValueAtTime(0.3, now + 1.8);
+
+    filter.connect(gain);
+    gain.connect(this.fxInputBus);
+
+    const partials: { freq: number; type: OscillatorType; detune: number }[] = [
+      { freq: 73.42, type: 'sawtooth', detune: -5 },
+      { freq: 110.0, type: 'triangle', detune: 4 },
+      { freq: 146.83, type: 'sawtooth', detune: 6 },
+      { freq: 220.0, type: 'sine', detune: -3 },
+      { freq: 293.66, type: 'sine', detune: 2 },
+    ];
+
+    const oscs = partials.map((p) => {
+      const osc = this.ctx!.createOscillator();
+      osc.type = p.type;
+      osc.frequency.setValueAtTime(p.freq, now);
+      osc.detune.setValueAtTime(p.detune, now);
+      osc.connect(filter);
+      osc.start(now);
+      return osc;
+    });
+
+    this.aumDrone = { oscs, lfo, filter, gain };
+  }
+
+  public stopAumDrone(immediate = false): void {
+    if (!this.aumDrone || !this.ctx) {
+      this.aumDrone = null;
+      return;
+    }
+    const nodes = this.aumDrone;
+    this.aumDrone = null;
+    const now = this.ctx.currentTime;
+    const fade = immediate ? 0.05 : 0.6;
+    try {
+      nodes.gain.gain.cancelScheduledValues(now);
+      nodes.gain.gain.setValueAtTime(Math.max(0.0001, nodes.gain.gain.value), now);
+      nodes.gain.gain.exponentialRampToValueAtTime(0.0001, now + fade);
+      const stopAt = now + fade + 0.05;
+      nodes.oscs.forEach((o) => {
+        try {
+          o.stop(stopAt);
+        } catch (_) {}
+      });
+      try {
+        nodes.lfo.stop(stopAt);
+      } catch (_) {}
+    } catch (_) {}
+  }
+
+  public stopAll(): void {
+    for (const note of Array.from(this.synthVoices.keys())) {
+      this.releaseSynthNote(note, true);
+    }
+    for (const note of Array.from(this.keygroupVoices.keys())) {
+      this.releaseKeygroupNote(note);
+    }
+    if (this.ctx) {
+      const now = this.ctx.currentTime;
+      for (const active of Array.from(this.activePadVoices)) {
+        try {
+          active.source.stop(now + 0.01);
+        } catch (_) {}
+      }
+      this.activePadVoices.clear();
+    }
+    this.stopAumDrone(true);
+  }
+
+  // -------------------------
+  // MIXER LEVELS
+  // -------------------------
+  public setBusMix(params: {
+    drumVolume?: number;
+    synthVolume?: number;
+    masterVolume?: number;
+    drumMuted?: boolean;
+    synthMuted?: boolean;
+  }): void {
+    if (params.drumVolume !== undefined) this.drumVolume = params.drumVolume;
+    if (params.synthVolume !== undefined) this.synthVolume = params.synthVolume;
+    if (params.masterVolume !== undefined) this.masterVolume = params.masterVolume;
+    if (params.drumMuted !== undefined) this.drumMuted = params.drumMuted;
+    if (params.synthMuted !== undefined) this.synthMuted = params.synthMuted;
+
+    if (!this.ctx) return;
+    const now = this.ctx.currentTime;
+    if (this.drumBus) {
+      this.drumBus.gain.setTargetAtTime(this.drumMuted ? 0 : this.drumVolume, now, 0.02);
+    }
+    if (this.synthBus) {
+      this.synthBus.gain.setTargetAtTime(this.synthMuted ? 0 : this.synthVolume, now, 0.02);
+    }
+    if (this.masterGain) {
+      this.masterGain.gain.setTargetAtTime(this.masterVolume, now, 0.02);
+    }
+  }
+
+  // -------------------------
+  // MIC RECORDING & RESAMPLING INTO A PAD
+  // -------------------------
+  public async startRecordingToPad(source: 'mic' | 'resample'): Promise<void> {
+    this.init();
+    if (!this.ctx) throw new Error('Audio engine not initialized');
+
+    let stream: MediaStream;
+    if (source === 'mic') {
+      if (!navigator.mediaDevices?.getUserMedia) {
+        throw new Error('Microphone recording is not supported in this browser.');
+      }
+      stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+    } else {
+      if (typeof this.ctx.createMediaStreamDestination !== 'function' || !this.compressor) {
+        throw new Error('Internal resampling is not supported in this browser.');
+      }
+      if (!this.resampleDest) {
+        this.resampleDest = this.ctx.createMediaStreamDestination();
+        this.compressor.connect(this.resampleDest);
+      }
+      stream = this.resampleDest.stream;
+    }
+
+    this.recordedChunks = [];
+    this.mediaRecorder = new MediaRecorder(stream);
+    this.mediaRecorder.ondataavailable = (ev) => {
+      if (ev.data.size > 0) this.recordedChunks.push(ev.data);
+    };
+    this.mediaRecorder.start();
+  }
+
+  public async stopRecordingToPad(padId: string): Promise<AudioBuffer> {
+    if (!this.mediaRecorder || !this.ctx) {
+      throw new Error('No active recording session');
+    }
+    const recorder = this.mediaRecorder;
+    this.mediaRecorder = null;
+
+    const blob = await new Promise<Blob>((resolve) => {
+      recorder.onstop = () => {
+        const mimeType = recorder.mimeType || 'audio/webm';
+        resolve(new Blob(this.recordedChunks, { type: mimeType }));
+      };
+      recorder.stop();
+    });
+
+    // Release mic tracks if any
+    recorder.stream.getTracks().forEach((t) => {
+      if (t.kind === 'audio' && this.resampleDest?.stream !== recorder.stream) {
+        t.stop();
+      }
+    });
+
+    const arrayBuffer = await blob.arrayBuffer();
+    const decoded = await this.ctx.decodeAudioData(arrayBuffer);
+    this.padBuffers.set(padId, decoded);
+    return decoded;
+  }
+}
+
+export const mpcAudio = new MpcAudioEngine();

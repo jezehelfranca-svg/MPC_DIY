@@ -1,0 +1,726 @@
+import React, { useEffect, useState } from 'react';
+import {
+  ArrowDown,
+  ArrowUp,
+  Circle,
+  CopyPlus,
+  Download,
+  ListMusic,
+  Play,
+  Plus,
+  Square,
+  Trash2,
+  Volume2,
+  VolumeX,
+} from 'lucide-react';
+import {
+  computeSongTotalBars,
+  getStepDurationMs,
+  type PadAccentColor,
+  type SequencePattern,
+  type SongBlock,
+} from '../engine/sequencerLogic';
+
+interface SequencerScreenProps {
+  sequences: SequencePattern[];
+  activeSeqIndex: number;
+  currentStep: number;
+  isPlaying: boolean;
+  isRecording: boolean;
+  selectedPadLabel: string;
+  chordStepRec: boolean;
+  chordStepCursor: number;
+  chordStepAdvance: 1 | 2 | 4;
+  exportBars: 1 | 2 | 4;
+  isExportingWav: boolean;
+  songBlocks: SongBlock[];
+  songModePlaying: boolean;
+  activeSongBlockIndex: number;
+  activeSongRepeat: number;
+  bpm: number;
+  onToggleChordStepRec: () => void;
+  onChordStepAdvanceChange: (advance: 1 | 2 | 4) => void;
+  onSelectChordStepCursor: (stepIdx: number) => void;
+  onExportBarsChange: (bars: 1 | 2 | 4) => void;
+  onExportWav: () => void;
+  onExportSongWav: () => void;
+  onSelectSequence: (idx: number) => void;
+  onCreateBlankSequence: () => void;
+  onSetSequenceBars: (bars: 1 | 2 | 4) => void;
+  onDoubleSequenceLength: () => void;
+  onToggleStep: (trackId: string, stepIdx: number) => void;
+  onToggleTrackMute: (trackId: string) => void;
+  onAddSelectedPadTrack: () => void;
+  onClearPattern: () => void;
+  onAuditionTrack: (trackId: string) => void;
+  onToggleSongPlay: () => void;
+  onAddSongBlock: (seqId: string) => void;
+  onUpdateSongBlock: (blockId: string, patch: Partial<Pick<SongBlock, 'seqId' | 'repeats'>>) => void;
+  onMoveSongBlock: (blockId: string, dir: -1 | 1) => void;
+  onRemoveSongBlock: (blockId: string) => void;
+}
+
+const STEP_COLOR: Record<PadAccentColor, string> = {
+  rose: 'bg-rose-500 border-rose-400',
+  amber: 'bg-amber-500 border-amber-400',
+  sky: 'bg-sky-500 border-sky-400',
+  emerald: 'bg-emerald-500 border-emerald-400',
+  violet: 'bg-violet-500 border-violet-400',
+};
+
+export const SequencerScreen: React.FC<SequencerScreenProps> = ({
+  sequences,
+  activeSeqIndex,
+  currentStep,
+  isPlaying,
+  isRecording,
+  selectedPadLabel,
+  chordStepRec,
+  chordStepCursor,
+  chordStepAdvance,
+  exportBars,
+  isExportingWav,
+  songBlocks,
+  songModePlaying,
+  activeSongBlockIndex,
+  activeSongRepeat,
+  bpm,
+  onToggleChordStepRec,
+  onChordStepAdvanceChange,
+  onSelectChordStepCursor,
+  onExportBarsChange,
+  onExportWav,
+  onExportSongWav,
+  onSelectSequence,
+  onCreateBlankSequence,
+  onSetSequenceBars,
+  onDoubleSequenceLength,
+  onToggleStep,
+  onToggleTrackMute,
+  onAddSelectedPadTrack,
+  onClearPattern,
+  onAuditionTrack,
+  onToggleSongPlay,
+  onAddSongBlock,
+  onUpdateSongBlock,
+  onMoveSongBlock,
+  onRemoveSongBlock,
+}) => {
+  const [subView, setSubView] = useState<'grid' | 'song'>('grid');
+  const [viewedBar, setViewedBar] = useState<number>(0);
+
+  const seq = sequences[activeSeqIndex] ?? sequences[0];
+  const seqSteps = Math.max(16, seq.stepsCount || 16);
+  const seqBars = Math.max(1, Math.round(seqSteps / 16)) as 1 | 2 | 4;
+
+  // Clamp viewedBar when switching to a shorter sequence
+  useEffect(() => {
+    if (viewedBar >= seqBars) {
+      setViewedBar(0);
+    }
+  }, [seqBars, viewedBar]);
+
+  // Follow playhead bar automatically when playing multi-bar sequences
+  useEffect(() => {
+    if (isPlaying && seqBars > 1) {
+      const playBar = Math.floor((currentStep % seqSteps) / 16);
+      if (playBar !== viewedBar && playBar < seqBars) {
+        setViewedBar(playBar);
+      }
+    }
+  }, [currentStep, isPlaying, seqBars, seqSteps, viewedBar]);
+
+  const barOffset = viewedBar * 16;
+
+  const activeStepTotal = seq.tracks.reduce(
+    (sum, t) => sum + t.steps.filter((v) => v > 0).length,
+    0
+  );
+  const chordProgTrack = seq.tracks.find((t) => t.type === 'chordProg');
+  const recordedChordsSummary = chordProgTrack
+    ? chordProgTrack.steps
+        .map((vel, idx) =>
+          vel > 0 && chordProgTrack.stepChords?.[idx]
+            ? `${idx + 1}:${chordProgTrack.stepChords[idx]!.symbol}`
+            : null
+        )
+        .filter(Boolean)
+    : [];
+
+  const totalSongBars = computeSongTotalBars(songBlocks, sequences);
+  const songEstSeconds = Number(
+    ((totalSongBars * 16 * getStepDurationMs(bpm, 4)) / 1000).toFixed(1)
+  );
+
+  return (
+    <div className="flex flex-col gap-2.5 h-full">
+      {/* Sequencer Header: Grid / Song Switcher + Core Actions */}
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div className="flex flex-wrap items-center gap-2.5">
+          <div>
+            <h2 className="font-display text-sm font-semibold text-[#f1f5f9]">
+              {subView === 'song'
+                ? 'MPC Song Mode · Arranger'
+                : `MPC Grid Sequencer · ${seq.name}`}
+            </h2>
+            <div className="flex flex-wrap items-center gap-2 text-xs text-[#8894aa] font-mono mt-0.5">
+              {subView === 'song' ? (
+                <>
+                  <span>{songBlocks.length} Blocks</span>
+                  <span aria-hidden="true">·</span>
+                  <span data-testid="song-total-bars">{totalSongBars} Total Bars</span>
+                  <span aria-hidden="true">·</span>
+                  <span>~{songEstSeconds}s @ {bpm} BPM</span>
+                </>
+              ) : (
+                <>
+                  <span>{seq.tracks.length} Tracks</span>
+                  <span aria-hidden="true">·</span>
+                  <span data-testid="sequencer-active-steps">{activeStepTotal} Active Steps</span>
+                  <span aria-hidden="true">·</span>
+                  <span data-testid="sequencer-length-label">
+                    {seqBars} {seqBars === 1 ? 'Bar' : 'Bars'} ({seqSteps})
+                  </span>
+                </>
+              )}
+            </div>
+          </div>
+
+          <div
+            role="group"
+            aria-label="Sequencer Mode"
+            className="flex items-center bg-[#0c0f16] border border-[#222836] rounded p-0.5 text-[11px]"
+          >
+            <button
+              type="button"
+              onClick={() => setSubView('grid')}
+              aria-pressed={subView === 'grid'}
+              className={`px-2 py-1 rounded font-semibold cursor-pointer transition-colors ${
+                subView === 'grid'
+                  ? 'bg-amber-500 text-slate-950'
+                  : 'text-[#9aa5ba] hover:text-white'
+              }`}
+            >
+              Grid
+            </button>
+            <button
+              type="button"
+              onClick={() => setSubView('song')}
+              aria-pressed={subView === 'song'}
+              className={`px-2 py-1 rounded font-semibold flex items-center gap-1 cursor-pointer transition-colors ${
+                subView === 'song'
+                  ? 'bg-sky-500 text-slate-950'
+                  : 'text-[#9aa5ba] hover:text-white'
+              }`}
+            >
+              <ListMusic className="w-3 h-3" />
+              <span>Song</span>
+            </button>
+          </div>
+        </div>
+
+        {subView === 'grid' ? (
+          <div className="flex flex-wrap items-center gap-1.5">
+            <button
+              type="button"
+              onClick={onToggleChordStepRec}
+              aria-pressed={chordStepRec}
+              className={`px-2.5 py-1.5 rounded text-xs font-semibold flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer transition-colors ${
+                chordStepRec
+                  ? 'bg-rose-600 text-white'
+                  : 'bg-[#1b202e] hover:bg-[#2a1f36] border border-violet-500/45 text-violet-200'
+              }`}
+            >
+              <Circle className="w-3 h-3 fill-current" />
+              <span>{chordStepRec ? `Rec Chords · S${chordStepCursor + 1}` : 'Rec Chords'}</span>
+            </button>
+
+            <div className="flex items-center bg-[#0d1018] border border-emerald-500/40 rounded overflow-hidden">
+              <select
+                aria-label="WAV Export Length"
+                value={exportBars}
+                onChange={(e) => onExportBarsChange(Number(e.target.value) as 1 | 2 | 4)}
+                className="bg-transparent pl-2 pr-2.5 py-1.5 font-mono text-[11px] text-emerald-300 focus:outline-none cursor-pointer"
+              >
+                <option value={1} className="bg-[#0d1018] text-white">1 Bar</option>
+                <option value={2} className="bg-[#0d1018] text-white">2 Bars</option>
+                <option value={4} className="bg-[#0d1018] text-white">4 Bars</option>
+              </select>
+              <button
+                type="button"
+                onClick={onExportWav}
+                disabled={isExportingWav}
+                className="px-2.5 py-1.5 bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 text-white text-xs font-semibold flex items-center gap-1 whitespace-nowrap shrink-0 cursor-pointer transition-colors"
+              >
+                <Download className="w-3.5 h-3.5" />
+                <span>{isExportingWav ? 'Rendering...' : 'Export WAV'}</span>
+              </button>
+            </div>
+
+            <button
+              type="button"
+              onClick={onAddSelectedPadTrack}
+              className="px-2.5 py-1.5 rounded bg-[#1b202e] hover:bg-[#252d40] border border-[#2d3548] text-xs font-medium text-[#d4dceb] flex items-center gap-1 whitespace-nowrap shrink-0 cursor-pointer"
+            >
+              <Plus className="w-3.5 h-3.5 text-amber-400" />
+              <span>Add {selectedPadLabel}</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={onClearPattern}
+              className="px-2.5 py-1.5 rounded bg-[#1b202e] hover:bg-rose-950/60 border border-[#2d3548] hover:border-rose-600/50 text-xs font-medium text-[#c3cde0] hover:text-rose-200 flex items-center gap-1 whitespace-nowrap shrink-0 cursor-pointer"
+            >
+              <Trash2 className="w-3.5 h-3.5" />
+              <span>Clear</span>
+            </button>
+          </div>
+        ) : (
+          <div className="flex flex-wrap items-center gap-1.5">
+            <button
+              type="button"
+              onClick={onToggleSongPlay}
+              disabled={songBlocks.length === 0}
+              className={`px-3 py-1.5 rounded text-xs font-semibold flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-45 transition-colors ${
+                songModePlaying
+                  ? 'bg-rose-600 hover:bg-rose-500 text-white'
+                  : 'bg-sky-600 hover:bg-sky-500 text-white'
+              }`}
+            >
+              {songModePlaying ? (
+                <>
+                  <Square className="w-3 h-3 fill-current" />
+                  <span>Stop Song</span>
+                </>
+              ) : (
+                <>
+                  <Play className="w-3 h-3 fill-current" />
+                  <span>Play Song</span>
+                </>
+              )}
+            </button>
+
+            <button
+              type="button"
+              onClick={onExportSongWav}
+              disabled={isExportingWav || songBlocks.length === 0}
+              className="px-3 py-1.5 rounded bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 text-white text-xs font-semibold flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer transition-colors"
+            >
+              <Download className="w-3.5 h-3.5" />
+              <span>{isExportingWav ? 'Rendering Song...' : 'Export Song WAV'}</span>
+            </button>
+          </div>
+        )}
+      </div>
+
+      {subView === 'song' ? (
+        /* MPC Song Mode Arranger View */
+        <div className="flex-1 flex flex-col gap-2.5 rounded-md border border-[#212736] bg-[#0a0d14] p-3 overflow-y-auto">
+          <div className="flex flex-wrap items-center justify-between gap-2 pb-2 border-b border-[#1c2230]">
+            <p className="text-xs text-[#9aa5ba]">
+              Chain your sequences into a full beat arrangement (Intro → Verse → Hook) and bounce the whole Song to WAV.
+            </p>
+            <button
+              type="button"
+              onClick={() => onAddSongBlock(seq.id)}
+              className="px-2.5 py-1 rounded bg-sky-600/20 hover:bg-sky-600/35 border border-sky-500/45 text-sky-200 text-xs font-semibold flex items-center gap-1 whitespace-nowrap shrink-0 cursor-pointer"
+            >
+              <Plus className="w-3.5 h-3.5" />
+              <span>Add Block</span>
+            </button>
+          </div>
+
+          {songBlocks.length === 0 ? (
+            <div className="flex-1 flex items-center justify-center text-xs text-[#7c88a1] py-8">
+              No sequence blocks yet. Click “Add Block” to start building your Song arrangement.
+            </div>
+          ) : (
+            <div className="flex flex-col gap-1.5">
+              {songBlocks.map((blk, idx) => {
+                const matchedSeq = sequences.find((s) => s.id === blk.seqId) ?? sequences[0];
+                const seqBarsCount = Math.max(1, Math.round((matchedSeq.stepsCount || 16) / 16));
+                const isActiveBlock = songModePlaying && activeSongBlockIndex === idx;
+
+                return (
+                  <div
+                    key={blk.id}
+                    data-testid={`song-block-${idx}`}
+                    className={`flex flex-wrap items-center justify-between gap-2 px-2.5 py-2 rounded border transition-colors ${
+                      isActiveBlock
+                        ? 'bg-sky-950/50 border-sky-400/70'
+                        : 'bg-[#121622] border-[#21283a]'
+                    }`}
+                  >
+                    <div className="flex items-center gap-2 min-w-0">
+                      <span
+                        className={`font-mono text-[11px] font-bold px-1.5 py-0.5 rounded ${
+                          isActiveBlock
+                            ? 'bg-sky-500 text-slate-950'
+                            : 'bg-[#1c2233] text-[#9aa5ba]'
+                        }`}
+                      >
+                        {String(idx + 1).padStart(2, '0')}
+                      </span>
+
+                      <select
+                        aria-label={`Song Block ${idx + 1} Sequence`}
+                        value={blk.seqId}
+                        onChange={(e) => onUpdateSongBlock(blk.id, { seqId: e.target.value })}
+                        className="bg-[#0b0e15] border border-[#2a3348] rounded px-2 py-1 text-xs text-[#e5ebf5] focus:outline-none focus:border-sky-400 cursor-pointer"
+                      >
+                        {sequences.map((s, sIdx) => (
+                          <option key={s.id} value={s.id}>
+                            Seq {sIdx + 1}: {s.name} ({Math.round((s.stepsCount || 16) / 16)}B)
+                          </option>
+                        ))}
+                      </select>
+
+                      <label className="flex items-center gap-1 text-xs font-mono text-[#a6b2c7]">
+                        <span>×</span>
+                        <select
+                          aria-label={`Song Block ${idx + 1} Repeats`}
+                          value={blk.repeats}
+                          onChange={(e) =>
+                            onUpdateSongBlock(blk.id, { repeats: Number(e.target.value) })
+                          }
+                          className="bg-[#0b0e15] border border-[#2a3348] rounded px-1.5 py-1 text-xs text-amber-300 focus:outline-none cursor-pointer"
+                        >
+                          {[1, 2, 3, 4, 6, 8].map((r) => (
+                            <option key={r} value={r}>
+                              {r}
+                            </option>
+                          ))}
+                        </select>
+                      </label>
+
+                      <span className="font-mono text-[11px] text-[#7f8ba3] hidden sm:inline">
+                        {seqBarsCount * blk.repeats} {seqBarsCount * blk.repeats === 1 ? 'bar' : 'bars'}
+                        {isActiveBlock ? ` · Pass ${activeSongRepeat + 1}/${blk.repeats}` : ''}
+                      </span>
+                    </div>
+
+                    <div className="flex items-center gap-1">
+                      <button
+                        type="button"
+                        aria-label={`Move block ${idx + 1} up`}
+                        disabled={idx === 0}
+                        onClick={() => onMoveSongBlock(blk.id, -1)}
+                        className="p-1 rounded bg-[#1a2030] hover:bg-[#252e44] disabled:opacity-35 text-[#b8c3d8] cursor-pointer"
+                      >
+                        <ArrowUp className="w-3.5 h-3.5" />
+                      </button>
+                      <button
+                        type="button"
+                        aria-label={`Move block ${idx + 1} down`}
+                        disabled={idx === songBlocks.length - 1}
+                        onClick={() => onMoveSongBlock(blk.id, 1)}
+                        className="p-1 rounded bg-[#1a2030] hover:bg-[#252e44] disabled:opacity-35 text-[#b8c3d8] cursor-pointer"
+                      >
+                        <ArrowDown className="w-3.5 h-3.5" />
+                      </button>
+                      <button
+                        type="button"
+                        aria-label={`Remove block ${idx + 1}`}
+                        onClick={() => onRemoveSongBlock(blk.id)}
+                        className="p-1 rounded bg-[#1a2030] hover:bg-rose-950/70 text-[#b8c3d8] hover:text-rose-300 cursor-pointer"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                      </button>
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          )}
+        </div>
+      ) : (
+        /* MPC Multi-Bar Grid Sequencer View */
+        <>
+          {/* Sequence Tabs + Multi-Bar Length & Double x2 Controls */}
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex flex-wrap items-center gap-1.5">
+              {sequences.map((s, idx) => (
+                <button
+                  key={s.id}
+                  type="button"
+                  onClick={() => onSelectSequence(idx)}
+                  aria-pressed={idx === activeSeqIndex}
+                  className={`px-2.5 py-1 rounded text-xs font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                    idx === activeSeqIndex
+                      ? 'bg-amber-500 text-slate-950 font-semibold'
+                      : 'bg-[#0e1119] hover:bg-[#191f2d] text-[#9aa5ba] border border-[#222836]'
+                  }`}
+                >
+                  Seq {idx + 1}: {s.name}
+                </button>
+              ))}
+              <button
+                type="button"
+                onClick={onCreateBlankSequence}
+                title="Create a fresh blank Hip-Hop beat sequence"
+                className="px-2 py-1 rounded text-xs font-medium bg-[#141926] hover:bg-[#1f273a] border border-dashed border-[#34405a] text-[#a7b3c9] hover:text-white flex items-center gap-1 whitespace-nowrap shrink-0 cursor-pointer"
+              >
+                <Plus className="w-3 h-3" />
+                <span>New Seq</span>
+              </button>
+            </div>
+
+            {/* Bar Length Selector + MPC Double Length (x2) */}
+            <div className="flex flex-wrap items-center gap-1.5">
+              <div
+                role="group"
+                aria-label="Sequence Bar Length"
+                className="flex items-center bg-[#0d1018] border border-[#232a3b] rounded p-0.5 text-[11px] font-mono"
+              >
+                {([1, 2, 4] as const).map((b) => (
+                  <button
+                    key={b}
+                    type="button"
+                    onClick={() => onSetSequenceBars(b)}
+                    aria-pressed={seqBars === b}
+                    className={`px-1.5 py-0.5 rounded cursor-pointer transition-colors ${
+                      seqBars === b
+                        ? 'bg-sky-500 text-slate-950 font-bold'
+                        : 'text-[#8e9ab0] hover:text-white'
+                    }`}
+                  >
+                    {b}B
+                  </button>
+                ))}
+              </div>
+
+              <button
+                type="button"
+                onClick={onDoubleSequenceLength}
+                disabled={seqBars >= 4}
+                title="Duplicate current bars to double sequence length (1→2→4 bars)"
+                className="px-2 py-1 rounded bg-[#182030] hover:bg-[#232e44] disabled:opacity-40 border border-sky-500/40 text-sky-200 font-mono text-[11px] font-semibold flex items-center gap-1 whitespace-nowrap shrink-0 cursor-pointer"
+              >
+                <CopyPlus className="w-3 h-3" />
+                <span>×2 Double</span>
+              </button>
+            </div>
+          </div>
+
+          {/* Multi-Bar Pager + Chord Step-Rec Jump Strip */}
+          {(seqBars > 1 || chordStepRec) && (
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              {seqBars > 1 && (
+                <div className="flex items-center gap-1" role="group" aria-label="Edit Sequence Bar">
+                  {Array.from({ length: seqBars }, (_, bIdx) => {
+                    const isPlayingBar =
+                      isPlaying && Math.floor((currentStep % seqSteps) / 16) === bIdx;
+                    return (
+                      <button
+                        key={bIdx}
+                        type="button"
+                        onClick={() => setViewedBar(bIdx)}
+                        aria-pressed={viewedBar === bIdx}
+                        className={`px-2.5 py-1 rounded font-mono text-[11px] font-semibold cursor-pointer transition-colors ${
+                          viewedBar === bIdx
+                            ? 'bg-rose-600 text-white'
+                            : isPlayingBar
+                              ? 'bg-amber-500/25 border border-amber-400/60 text-amber-200'
+                              : 'bg-[#121622] border border-[#232a3b] text-[#9aa5ba] hover:text-white'
+                        }`}
+                      >
+                        Bar {bIdx + 1}
+                      </button>
+                    );
+                  })}
+                </div>
+              )}
+
+              {chordStepRec && (
+                <div className="flex items-center gap-1.5 text-[11px] bg-[#191224] border border-violet-500/40 rounded px-2 py-1 ml-auto">
+                  <span className="text-violet-200 font-medium">Step Jump:</span>
+                  {(
+                    [
+                      { v: 4, label: 'Beat (4)' },
+                      { v: 2, label: '1/8 (2)' },
+                      { v: 1, label: '1/16 (1)' },
+                    ] as { v: 1 | 2 | 4; label: string }[]
+                  ).map((opt) => (
+                    <button
+                      key={opt.v}
+                      type="button"
+                      onClick={() => onChordStepAdvanceChange(opt.v)}
+                      aria-pressed={chordStepAdvance === opt.v}
+                      className={`px-1.5 py-0.5 rounded font-mono cursor-pointer ${
+                        chordStepAdvance === opt.v
+                          ? 'bg-violet-500 text-white font-semibold'
+                          : 'text-[#a8b3c7] hover:text-white'
+                      }`}
+                    >
+                      {opt.label}
+                    </button>
+                  ))}
+                </div>
+              )}
+            </div>
+          )}
+
+          {/* Recorded Chord Progression Readout */}
+          {(chordStepRec || recordedChordsSummary.length > 0) && (
+            <div
+              data-testid="chord-prog-readout"
+              className="flex flex-wrap items-center justify-between gap-2 px-2.5 py-1.5 rounded bg-[#111322] border border-violet-500/30 text-[11px]"
+            >
+              <span className="font-mono text-violet-200 truncate">
+                {recordedChordsSummary.length > 0
+                  ? `Progression: ${recordedChordsSummary.join(' → ')}`
+                  : 'Tap any Chord pad on the left to stamp chords onto the sequencer grid (or press Play + Rec for live recording).'}
+              </span>
+              {chordStepRec && (
+                <span className="font-mono text-rose-300 shrink-0">
+                  Next Step: {chordStepCursor + 1}
+                </span>
+              )}
+            </div>
+          )}
+
+          {/* 16-Step Multi-Track Grid (Displays Active Bar of 1, 2, or 4 Bars) */}
+          <div className="flex-1 overflow-x-auto rounded-md border border-[#212736] bg-[#0a0d14] p-2.5">
+            <div className="min-w-[540px] flex flex-col gap-1.5">
+              {/* Beat Header Row */}
+              <div className="grid grid-cols-[140px_repeat(16,minmax(0,1fr))] gap-1 items-center pb-1 border-b border-[#1c2230]">
+                <span className="text-[10px] font-mono text-[#6d7890] pl-1">
+                  {seqBars > 1 ? `Bar ${viewedBar + 1} / Track` : 'Track / Pad'}
+                </span>
+                {Array.from({ length: 16 }, (_, localIdx) => {
+                  const globalStepIdx = barOffset + localIdx;
+                  const isDownbeat = localIdx % 4 === 0;
+                  const isPlayhead = isPlaying && currentStep % seqSteps === globalStepIdx;
+                  const isChordTarget = chordStepRec && chordStepCursor === globalStepIdx;
+                  return (
+                    <button
+                      key={globalStepIdx}
+                      type="button"
+                      onClick={() => onSelectChordStepCursor(globalStepIdx)}
+                      title={`Set chord step cursor to Step ${globalStepIdx + 1}`}
+                      className={`text-center font-mono text-[10px] py-0.5 rounded-sm cursor-pointer ${
+                        isPlayhead
+                          ? 'bg-rose-600 text-white font-bold'
+                          : isChordTarget
+                            ? 'bg-violet-600 text-white font-bold'
+                            : isDownbeat
+                              ? 'text-amber-300 font-semibold hover:bg-[#192030]'
+                              : 'text-[#667289] hover:bg-[#192030]'
+                      }`}
+                    >
+                      {globalStepIdx + 1}
+                    </button>
+                  );
+                })}
+              </div>
+
+              {/* Track Rows */}
+              {seq.tracks.map((track) => (
+                <div
+                  key={track.id}
+                  className={`grid grid-cols-[140px_repeat(16,minmax(0,1fr))] gap-1 items-center ${
+                    track.muted ? 'opacity-45' : ''
+                  }`}
+                >
+                  <div className="flex items-center gap-1 pr-1 min-w-0">
+                    <button
+                      type="button"
+                      onClick={() => onToggleTrackMute(track.id)}
+                      aria-label={`${track.muted ? 'Unmute' : 'Mute'} ${track.label}`}
+                      className="p-1 rounded text-[#8c97ad] hover:text-white hover:bg-[#1a2030] shrink-0 cursor-pointer"
+                    >
+                      {track.muted ? (
+                        <VolumeX className="w-3.5 h-3.5 text-rose-400" />
+                      ) : (
+                        <Volume2 className="w-3.5 h-3.5" />
+                      )}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => onAuditionTrack(track.id)}
+                      className={`text-left text-xs font-medium truncate cursor-pointer ${
+                        track.type === 'chordProg'
+                          ? 'text-violet-300 hover:text-violet-200 font-semibold'
+                          : 'text-[#d6deec] hover:text-amber-300'
+                      }`}
+                      title={`Audition ${track.label}`}
+                    >
+                      {track.label}
+                    </button>
+                  </div>
+
+                  {Array.from({ length: 16 }, (_, localIdx) => {
+                    const globalStepIdx = barOffset + localIdx;
+                    const vel = track.steps[globalStepIdx] || 0;
+                    const isActive = vel > 0;
+                    const isPlayhead = isPlaying && currentStep % seqSteps === globalStepIdx;
+                    const isBeatStart = localIdx % 4 === 0;
+                    const stepChord =
+                      track.type === 'chordProg' ? track.stepChords?.[globalStepIdx] : null;
+                    const stepTune =
+                      track.type === 'pad' ? track.stepTunes?.[globalStepIdx] : null;
+                    const hasTuneBadge = isActive && typeof stepTune === 'number';
+                    const isChordTarget =
+                      track.type === 'chordProg' &&
+                      chordStepRec &&
+                      chordStepCursor === globalStepIdx;
+
+                    return (
+                      <button
+                        key={globalStepIdx}
+                        type="button"
+                        aria-label={
+                          stepChord
+                            ? `${track.label} step ${globalStepIdx + 1} ${stepChord.symbol}`
+                            : hasTuneBadge
+                              ? `${track.label} step ${globalStepIdx + 1} ${stepTune! >= 0 ? `+${stepTune}` : stepTune}st`
+                              : `${track.label} step ${globalStepIdx + 1}`
+                        }
+                        title={
+                          stepChord
+                            ? `Step ${globalStepIdx + 1}: ${stepChord.symbol}`
+                            : hasTuneBadge
+                              ? `Step ${globalStepIdx + 1}: 16-Levels Pitch ${stepTune! >= 0 ? `+${stepTune}` : stepTune} st`
+                              : `Step ${globalStepIdx + 1}`
+                        }
+                        aria-pressed={isActive}
+                        onClick={() => onToggleStep(track.id, globalStepIdx)}
+                        className={`h-7 rounded-[3px] border transition-colors cursor-pointer relative overflow-hidden flex items-center justify-center ${
+                          isActive
+                            ? STEP_COLOR[track.color]
+                            : isBeatStart
+                              ? 'bg-[#171c29] border-[#293145] hover:border-[#3f4b66]'
+                              : 'bg-[#111520] border-[#1e2433] hover:border-[#343f57]'
+                        } ${isPlayhead ? 'ring-1 ring-white/90' : isChordTarget ? 'ring-2 ring-rose-400' : ''}`}
+                      >
+                        {isActive && !stepChord && !hasTuneBadge && (
+                          <span
+                            className="absolute inset-x-0 bottom-0 bg-black/25 pointer-events-none"
+                            style={{ height: `${Math.round((1 - vel) * 100)}%` }}
+                          />
+                        )}
+                        {stepChord && (
+                          <span className="font-mono text-[8px] font-bold text-white leading-none truncate px-0.5 z-10">
+                            {stepChord.symbol
+                              .replace(/maj7#11/i, 'M#11')
+                              .replace(/maj/i, 'M')
+                              .slice(0, 4)}
+                          </span>
+                        )}
+                        {hasTuneBadge && (
+                          <span className="font-mono text-[8px] font-bold text-slate-950 leading-none z-10">
+                            {stepTune! >= 0 ? `+${stepTune}` : stepTune}
+                          </span>
+                        )}
+                      </button>
+                    );
+                  })}
+                </div>
+              ))}
+            </div>
+          </div>
+        </>
+      )}
+    </div>
+  );
+};

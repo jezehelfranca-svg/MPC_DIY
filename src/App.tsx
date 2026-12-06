@@ -1,0 +1,2425 @@
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { Volume2 } from 'lucide-react';
+import { TransportBar } from './components/TransportBar';
+import { MpcPadMatrix, type PadPerformMode } from './components/MpcPadMatrix';
+import { QLinkPanel, type QLinkBank, type QLinkParam } from './components/QLinkPanel';
+import { SampleEditorScreen } from './components/SampleEditorScreen';
+import { SequencerScreen } from './components/SequencerScreen';
+import { SynthAiScreen } from './components/SynthAiScreen';
+import { TorusMatrixScreen } from './components/TorusMatrixScreen';
+import { MixerScreen } from './components/MixerScreen';
+import { MpcKeybed, type KeybedTarget } from './components/MpcKeybed';
+import { mpcAudio } from './engine/audioEngine';
+import {
+  CHORD_PAD_BANK,
+  getArpPoolForChord,
+  getArpTiming,
+  getSixteenLevelsOverride,
+  LYDIAN_PROGRESSION,
+  midiNumberToNoteName,
+  pickArpNote,
+  resolveMirroredNotes,
+  TORUS_FIFTHS_ORDER,
+  type ArpPattern,
+  type ArpRate,
+  type MirrorMode,
+  type SixteenLevelsMode,
+} from './engine/musicTheory';
+import {
+  DEFAULT_PATCH,
+  PRESET_PATCHES,
+  runOfflineSoundDesigner,
+  sanitizePatch,
+  type SynthPatch,
+} from './engine/patchDesigner';
+import {
+  createBlankSequence,
+  createDefaultPadConfigs,
+  createDefaultSongBlocks,
+  DEMO_SEQUENCES,
+  doubleSequenceLength,
+  getChordGateSteps,
+  getNextChordStepCursor,
+  getNoteRepeatIntervalMs,
+  getStepDurationMs,
+  getSwingOffsetMs,
+  PAD_KEYBOARD_SHORTCUTS,
+  recordChordToSequence,
+  recordPadStepToSequence,
+  setSequenceBarLength,
+  toggleChordProgStep,
+  toggleTrackStep,
+  type ChordStepEvent,
+  type NoteRepeatDivision,
+  type PadBankId,
+  type PadConfig,
+  type SampleSlice,
+  type SequencePattern,
+  type SongBlock,
+} from './engine/sequencerLogic';
+import {
+  renderChopFlipToWav,
+  renderSequenceToWavBlob,
+  renderSongToWavBlob,
+} from './engine/wavExporter';
+import { applyChopArrangementToSequence, type ChopSlot } from './engine/chopArranger';
+
+type ActiveScreen = 'sampler' | 'sequencer' | 'synth' | 'torus' | 'mixer';
+
+interface ToastMessage {
+  id: number;
+  text: string;
+  tone: 'info' | 'success' | 'error';
+}
+
+const PIANO_KEY_MAP_OFFSETS: Record<string, { note: string; octaveAdd: number }> = {
+  a: { note: 'C', octaveAdd: 0 },
+  w: { note: 'C#', octaveAdd: 0 },
+  s: { note: 'D', octaveAdd: 0 },
+  e: { note: 'D#', octaveAdd: 0 },
+  d: { note: 'E', octaveAdd: 0 },
+  f: { note: 'F', octaveAdd: 0 },
+  t: { note: 'F#', octaveAdd: 0 },
+  g: { note: 'G', octaveAdd: 0 },
+  y: { note: 'G#', octaveAdd: 0 },
+  h: { note: 'A', octaveAdd: 0 },
+  u: { note: 'A#', octaveAdd: 0 },
+  j: { note: 'B', octaveAdd: 0 },
+  k: { note: 'C', octaveAdd: 1 },
+  o: { note: 'C#', octaveAdd: 1 },
+  l: { note: 'D', octaveAdd: 1 },
+  p: { note: 'D#', octaveAdd: 1 },
+  ';': { note: 'E', octaveAdd: 1 },
+};
+
+export default function App() {
+  // Navigation & Audio State
+  const [activeScreen, setActiveScreen] = useState<ActiveScreen>('sampler');
+  const [audioState, setAudioState] = useState<AudioContextState | 'uninitialized'>(() => mpcAudio.getState());
+  const [htmlAudioFallback, setHtmlAudioFallback] = useState(false);
+  const audioReady = audioState === 'running' || htmlAudioFallback;
+  const [midiStatus, setMidiStatus] = useState('MIDI: Ready');
+  const [meterLevel, setMeterLevel] = useState(0);
+  const [toasts, setToasts] = useState<ToastMessage[]>([]);
+
+  // MPC Pad Banks & Selection
+  const [padBanks, setPadBanks] = useState<Record<PadBankId, PadConfig[]>>(() => createDefaultPadConfigs());
+  const [activeBank, setActiveBank] = useState<PadBankId>('A');
+  const [selectedPadId, setSelectedPadId] = useState<string>('A01');
+  const [flashingPads, setFlashingPads] = useState<Set<string>>(() => new Set());
+  const [bufferRevision, setBufferRevision] = useState(0);
+
+  // MPC Pad Performance Modifiers
+  const [performMode, setPerformMode] = useState<PadPerformMode>('drums');
+  const [sixteenLevelsMode, setSixteenLevelsMode] = useState<SixteenLevelsMode>('tune');
+  const [fullLevel, setFullLevel] = useState(false);
+  const [halfLevel, setHalfLevel] = useState(false);
+  const [noteRepeatOn, setNoteRepeatOn] = useState(false);
+  const [noteRepeatDiv, setNoteRepeatDiv] = useState<NoteRepeatDivision>('16n');
+  const [keyFocus, setKeyFocus] = useState<'pads' | 'piano'>('pads');
+  const [qLinkBank, setQLinkBank] = useState<QLinkBank>('pad');
+
+  // Sequencer & Transport State
+  const [sequences, setSequences] = useState<SequencePattern[]>(() =>
+    JSON.parse(JSON.stringify(DEMO_SEQUENCES))
+  );
+  const [activeSeqIndex, setActiveSeqIndex] = useState(0);
+  const [bpm, setBpm] = useState(DEMO_SEQUENCES[0].bpm);
+  const [swing, setSwing] = useState(DEMO_SEQUENCES[0].swing);
+  const [isPlaying, setIsPlaying] = useState(false);
+  const [isRecording, setIsRecording] = useState(false);
+  const [isOverdub, setIsOverdub] = useState(false);
+  const [metronomeOn, setMetronomeOn] = useState(false);
+  const [currentStep, setCurrentStep] = useState(0);
+  const [chordStepRec, setChordStepRec] = useState(false);
+  const [chordStepCursor, setChordStepCursor] = useState(0);
+  const [chordStepAdvance, setChordStepAdvance] = useState<1 | 2 | 4>(4);
+  const [exportBars, setExportBars] = useState<1 | 2 | 4>(2);
+  const [isExportingWav, setIsExportingWav] = useState(false);
+  const [songBlocks, setSongBlocks] = useState<SongBlock[]>(() => createDefaultSongBlocks());
+  const [songModePlaying, setSongModePlaying] = useState(false);
+  const [activeSongBlockIndex, setActiveSongBlockIndex] = useState(0);
+  const [activeSongRepeat, setActiveSongRepeat] = useState(0);
+
+  // Synth, AI, Mirror, Lydian, Torus & Keybed State
+  const [patch, setPatch] = useState<SynthPatch>(() => JSON.parse(JSON.stringify(DEFAULT_PATCH)));
+  const [aiEngineMode, setAiEngineMode] = useState<'builtin' | 'gemini'>('builtin');
+  const [isDesigning, setIsDesigning] = useState(false);
+  const [mirrorMode, setMirrorMode] = useState<MirrorMode>('off');
+  const [baseOctave, setBaseOctave] = useState(3);
+  const [keybedTarget, setKeybedTarget] = useState<KeybedTarget>('synth');
+  const [pitchBend, setPitchBend] = useState(0);
+  const [modWheel, setModWheel] = useState(0.35);
+  const [activeNotes, setActiveNotes] = useState<Set<string>>(() => new Set());
+
+  // Lydian Latch & Arpeggiator State
+  const [isLydianLatched, setIsLydianLatched] = useState(false);
+  const [isLydianArpOn, setIsLydianArpOn] = useState(false);
+  const [lydianChordName, setLydianChordName] = useState(LYDIAN_PROGRESSION[0].name);
+  const [arpPattern, setArpPattern] = useState<ArpPattern>('up');
+  const [arpRate, setArpRate] = useState<ArpRate>('8n');
+  const [arpOctaves, setArpOctaves] = useState<1 | 2>(1);
+
+  // AUM Accelerator State
+  const [aumPhase, setAumPhase] = useState<'idle' | 'pulse' | 'drone'>('idle');
+  const [aumActiveRay, setAumActiveRay] = useState(-1);
+
+  // Mixer State
+  const [drumVolume, setDrumVolume] = useState(0.92);
+  const [synthVolume, setSynthVolume] = useState(0.85);
+  const [masterVolume, setMasterVolume] = useState(0.92);
+  const [drumMuted, setDrumMuted] = useState(false);
+  const [synthMuted, setSynthMuted] = useState(false);
+
+  // Sampling Recording & Chop Flip State
+  const [isMicRecording, setIsMicRecording] = useState(false);
+  const [isResampling, setIsResampling] = useState(false);
+  const [isFlipPlaying, setIsFlipPlaying] = useState(false);
+  const [playingFlipSlotIndex, setPlayingFlipSlotIndex] = useState(-1);
+  const [isBouncingFlip, setIsBouncingFlip] = useState(false);
+
+  // Refs for accurate timer loops without stale closures
+  const padBanksRef = useRef(padBanks);
+  padBanksRef.current = padBanks;
+  const sequencesRef = useRef(sequences);
+  sequencesRef.current = sequences;
+  const activeSeqIndexRef = useRef(activeSeqIndex);
+  activeSeqIndexRef.current = activeSeqIndex;
+  const bpmRef = useRef(bpm);
+  bpmRef.current = bpm;
+  const swingRef = useRef(swing);
+  swingRef.current = swing;
+  const metronomeRef = useRef(metronomeOn);
+  metronomeRef.current = metronomeOn;
+  const mirrorModeRef = useRef(mirrorMode);
+  mirrorModeRef.current = mirrorMode;
+  const keybedTargetRef = useRef(keybedTarget);
+  keybedTargetRef.current = keybedTarget;
+  const selectedPadIdRef = useRef(selectedPadId);
+  selectedPadIdRef.current = selectedPadId;
+  const isPlayingRef = useRef(isPlaying);
+  isPlayingRef.current = isPlaying;
+  const isRecordingRef = useRef(isRecording);
+  isRecordingRef.current = isRecording;
+  const isOverdubRef = useRef(isOverdub);
+  isOverdubRef.current = isOverdub;
+  const currentStepRef = useRef(currentStep);
+  currentStepRef.current = currentStep;
+  const chordStepRecRef = useRef(chordStepRec);
+  chordStepRecRef.current = chordStepRec;
+  const chordStepCursorRef = useRef(chordStepCursor);
+  chordStepCursorRef.current = chordStepCursor;
+  const chordStepAdvanceRef = useRef(chordStepAdvance);
+  chordStepAdvanceRef.current = chordStepAdvance;
+  const songBlocksRef = useRef(songBlocks);
+  songBlocksRef.current = songBlocks;
+  const songModePlayingRef = useRef(songModePlaying);
+  songModePlayingRef.current = songModePlaying;
+  const activeSongBlockIndexRef = useRef(activeSongBlockIndex);
+  activeSongBlockIndexRef.current = activeSongBlockIndex;
+  const activeSongRepeatRef = useRef(activeSongRepeat);
+  activeSongRepeatRef.current = activeSongRepeat;
+  const lastChordRef = useRef<ChordStepEvent>({
+    symbol: CHORD_PAD_BANK[0].symbol,
+    notes: CHORD_PAD_BANK[0].notes.slice(),
+    padIndex: 0,
+  });
+  const activeSeqChordNotesRef = useRef<string[]>([]);
+  const seqChordReleaseTimerRef = useRef<number | null>(null);
+  const noteRepeatTimersRef = useRef<Map<number, number>>(new Map());
+  const sourceNoteMapRef = useRef<Map<string, string[]>>(new Map());
+  const activeChordPadRef = useRef<Map<number, string[]>>(new Map());
+  const tapTimesRef = useRef<number[]>([]);
+  const seqTimerRef = useRef<number | null>(null);
+  const lydianStepTimerRef = useRef<number | null>(null);
+  const lydianReleaseTimerRef = useRef<number | null>(null);
+  const lydianNotesRef = useRef<string[]>([]);
+  const lydianStateRef = useRef({
+    latched: false,
+    arpOn: false,
+    pattern: 'up' as ArpPattern,
+    rate: '8n' as ArpRate,
+    octaves: 1 as 1 | 2,
+    chordIdx: 0,
+    arpBarStep: 0,
+    arpCursor: 0,
+  });
+  lydianStateRef.current.latched = isLydianLatched;
+  lydianStateRef.current.arpOn = isLydianArpOn;
+  lydianStateRef.current.pattern = arpPattern;
+  lydianStateRef.current.rate = arpRate;
+  lydianStateRef.current.octaves = arpOctaves;
+
+  const aumTimerRef = useRef<number | null>(null);
+  const aumRunningRef = useRef(false);
+  const aumStepMsRef = useRef(340);
+  const aumRayRef = useRef(0);
+  const aumRingRef = useRef(0);
+  const chopFlipSlicesRef = useRef<SampleSlice[]>([]);
+  const chopFlipSlotsRef = useRef<ChopSlot[]>([]);
+  const chopFlipTimerRef = useRef<number | null>(null);
+
+  const notify = useCallback((text: string, tone: 'info' | 'success' | 'error' = 'info') => {
+    const id = Date.now() + Math.floor(Math.random() * 1000);
+    setToasts((prev) => [...prev.slice(-2), { id, text, tone }]);
+    window.setTimeout(() => {
+      setToasts((prev) => prev.filter((t) => t.id !== id));
+    }, 2800);
+  }, []);
+
+  const findPadById = useCallback((padId: string): PadConfig => {
+    const banks = padBanksRef.current;
+    for (const b of ['A', 'B', 'C', 'D'] as PadBankId[]) {
+      const found = banks[b].find((p) => p.id === padId);
+      if (found) return found;
+    }
+    return banks.A[0];
+  }, []);
+
+  const selectedPadConfig = useMemo(() => {
+    for (const b of ['A', 'B', 'C', 'D'] as PadBankId[]) {
+      const found = padBanks[b].find((p) => p.id === selectedPadId);
+      if (found) return found;
+    }
+    return padBanks.A[0];
+  }, [padBanks, selectedPadId]);
+
+  const ensureAudioReady = useCallback(() => {
+    const ok = mpcAudio.init();
+    setAudioState(mpcAudio.getState());
+    if (ok) {
+      // Pre-ensure selected pad waveform buffer exists for immediate LCD inspection
+      const pad = findPadById(selectedPadIdRef.current);
+      if (!mpcAudio.getPadBuffer(pad.id)) {
+        mpcAudio.ensurePadBuffer(pad);
+        setBufferRevision((r) => r + 1);
+      }
+    }
+    return ok;
+  }, [findPadById]);
+
+  // Subscribe to real AudioContext state and unlock audio on the first trusted browser gesture
+  useEffect(() => {
+    const unsub = mpcAudio.onStateChange((st) => {
+      setAudioState(st);
+    });
+
+    const handleGlobalUnlock = () => {
+      if (mpcAudio.getState() !== 'running') {
+        mpcAudio.unlockFromGesture();
+      } else {
+        mpcAudio.unlockMobileAudioSession();
+      }
+    };
+
+    window.addEventListener('touchstart', handleGlobalUnlock, { passive: true, capture: true });
+    window.addEventListener('touchend', handleGlobalUnlock, { passive: true, capture: true });
+    window.addEventListener('mousedown', handleGlobalUnlock, { passive: true, capture: true });
+    window.addEventListener('click', handleGlobalUnlock, { passive: true, capture: true });
+    window.addEventListener('keydown', handleGlobalUnlock, { passive: true, capture: true });
+
+    return () => {
+      unsub();
+      window.removeEventListener('touchstart', handleGlobalUnlock, { capture: true });
+      window.removeEventListener('touchend', handleGlobalUnlock, { capture: true });
+      window.removeEventListener('mousedown', handleGlobalUnlock, { capture: true });
+      window.removeEventListener('click', handleGlobalUnlock, { capture: true });
+      window.removeEventListener('keydown', handleGlobalUnlock, { capture: true });
+    };
+  }, []);
+
+  // Pre-synthesize selected pad buffer as soon as Web Audio is available or pad changes
+  useEffect(() => {
+    if (audioReady) {
+      const pad = findPadById(selectedPadId);
+      if (!mpcAudio.getPadBuffer(pad.id) && pad.recipeId !== 'empty') {
+        mpcAudio.ensurePadBuffer(pad);
+        setBufferRevision((r) => r + 1);
+      }
+    }
+  }, [audioReady, selectedPadId, findPadById]);
+
+  // Output level meter animation
+  useEffect(() => {
+    let rafId = 0;
+    let lastUpdate = 0;
+    const tick = (now: number) => {
+      if (now - lastUpdate > 65) {
+        setMeterLevel(mpcAudio.getMeterLevel());
+        lastUpdate = now;
+      }
+      rafId = requestAnimationFrame(tick);
+    };
+    rafId = requestAnimationFrame(tick);
+    return () => cancelAnimationFrame(rafId);
+  }, []);
+
+  const flashPadVisual = useCallback((flashKey: string) => {
+    setFlashingPads((prev) => {
+      const next = new Set(prev);
+      next.add(flashKey);
+      return next;
+    });
+    window.setTimeout(() => {
+      setFlashingPads((prev) => {
+        const next = new Set(prev);
+        next.delete(flashKey);
+        return next;
+      });
+    }, 130);
+  }, []);
+
+  // -------------------------
+  // SYNTH & KEYGROUP NOTE ROUTING
+  // -------------------------
+  const triggerNoteOn = useCallback(
+    (noteName: string, velocity = 0.84, bypassMirror = false) => {
+      ensureAudioReady();
+      if (keybedTargetRef.current === 'keygroup' && !bypassMirror) {
+        const pad = findPadById(selectedPadIdRef.current);
+        mpcAudio.triggerKeygroupNote(pad, noteName, velocity);
+        sourceNoteMapRef.current.set(noteName, [noteName]);
+        setActiveNotes((prev) => {
+          const next = new Set(prev);
+          next.add(noteName);
+          return next;
+        });
+        return;
+      }
+
+      const targets = bypassMirror ? [noteName] : resolveMirroredNotes(noteName, mirrorModeRef.current);
+      sourceNoteMapRef.current.set(noteName, targets);
+      const gainScale = targets.length > 1 ? 0.78 : 1.0;
+
+      targets.forEach((n) => mpcAudio.triggerSynthNoteOn(n, velocity * gainScale));
+      setActiveNotes((prev) => {
+        const next = new Set(prev);
+        targets.forEach((n) => next.add(n));
+        return next;
+      });
+    },
+    [ensureAudioReady, findPadById]
+  );
+
+  const triggerNoteOff = useCallback((noteName: string) => {
+    const targets = sourceNoteMapRef.current.get(noteName) || [noteName];
+    sourceNoteMapRef.current.delete(noteName);
+
+    const stillHeld = new Set<string>();
+    for (const list of sourceNoteMapRef.current.values()) {
+      list.forEach((n) => stillHeld.add(n));
+    }
+
+    targets.forEach((n) => {
+      if (!stillHeld.has(n)) {
+        mpcAudio.releaseSynthNote(n);
+        mpcAudio.releaseKeygroupNote(n);
+      }
+    });
+
+    setActiveNotes((prev) => {
+      const next = new Set(prev);
+      targets.forEach((n) => {
+        if (!stillHeld.has(n)) next.delete(n);
+      });
+      return next;
+    });
+  }, []);
+
+  // -------------------------
+  // MPC PAD TRIGGERING & LIVE RECORDING
+  // -------------------------
+  const recordPadHitToSequence = useCallback(
+    (
+      pad: PadConfig,
+      velocity: number,
+      override?: { tuneSemitones?: number; filterCutoff?: number }
+    ) => {
+      if (!isPlayingRef.current || (!isRecordingRef.current && !isOverdubRef.current)) return;
+      const step = currentStepRef.current;
+      const seqIdx = activeSeqIndexRef.current;
+
+      setSequences((prev) =>
+        prev.map((seq, idx) =>
+          idx === seqIdx ? recordPadStepToSequence(seq, pad, step, velocity, override) : seq
+        )
+      );
+    },
+    []
+  );
+
+  const recordChordHitToSequence = useCallback(
+    (chord: ChordStepEvent, stepIndex: number, velocity: number) => {
+      const seqIdx = activeSeqIndexRef.current;
+      setSequences((prev) =>
+        prev.map((seq, idx) =>
+          idx === seqIdx ? recordChordToSequence(seq, stepIndex, chord, velocity) : seq
+        )
+      );
+    },
+    []
+  );
+
+  const handleToggleChordStepRec = useCallback(() => {
+    ensureAudioReady();
+    setChordStepRec((prev) => {
+      const next = !prev;
+      if (next) {
+        setPerformMode('chords');
+        setActiveScreen('sequencer');
+        setChordStepCursor(0);
+        notify('Chord Step-Rec armed at Step 1 — tap Chord pads to record your progression.', 'info');
+      } else {
+        notify('Chord Step-Rec stopped.', 'info');
+      }
+      return next;
+    });
+  }, [ensureAudioReady, notify]);
+
+  const handleExportSequenceWav = useCallback(async () => {
+    if (isExportingWav) return;
+    setIsExportingWav(true);
+    try {
+      const seq = sequencesRef.current[activeSeqIndexRef.current];
+      const result = await renderSequenceToWavBlob({
+        sequence: seq,
+        bpm: bpmRef.current,
+        swing: swingRef.current,
+        bars: exportBars,
+        patch,
+        mirrorMode: mirrorModeRef.current,
+        drumVolume,
+        synthVolume,
+        masterVolume,
+        drumMuted,
+        synthMuted,
+        findPadById,
+        getLivePadBuffer: (padId) => mpcAudio.getPadBuffer(padId),
+      });
+
+      const url = URL.createObjectURL(result.blob);
+      const link = document.createElement('a');
+      link.href = url;
+      link.download = result.filename;
+      link.style.display = 'none';
+      document.body.appendChild(link);
+      link.click();
+      document.body.removeChild(link);
+      window.setTimeout(() => URL.revokeObjectURL(url), 4000);
+
+      const kb = Math.round(result.byteLength / 1024);
+      notify(`Downloaded ${result.filename} (${result.durationSec}s · ${kb} KB)`, 'success');
+    } catch (err: any) {
+      notify(err?.message || 'Failed to render WAV export.', 'error');
+    } finally {
+      setIsExportingWav(false);
+    }
+  }, [
+    drumMuted,
+    drumVolume,
+    exportBars,
+    findPadById,
+    isExportingWav,
+    masterVolume,
+    notify,
+    patch,
+    synthMuted,
+    synthVolume,
+  ]);
+
+  const handleExportSongWav = useCallback(async () => {
+    if (isExportingWav) return;
+    setIsExportingWav(true);
+    try {
+      const result = await renderSongToWavBlob({
+        blocks: songBlocksRef.current,
+        sequences: sequencesRef.current,
+        bpm: bpmRef.current,
+        swing: swingRef.current,
+        patch,
+        mirrorMode: mirrorModeRef.current,
+        drumVolume,
+        synthVolume,
+        masterVolume,
+        drumMuted,
+        synthMuted,
+        findPadById,
+        getLivePadBuffer: (padId) => mpcAudio.getPadBuffer(padId),
+      });
+
+      const url = URL.createObjectURL(result.blob);
+      const link = document.createElement('a');
+      link.href = url;
+      link.download = result.filename;
+      link.style.display = 'none';
+      document.body.appendChild(link);
+      link.click();
+      document.body.removeChild(link);
+      window.setTimeout(() => URL.revokeObjectURL(url), 4000);
+
+      const kb = Math.round(result.byteLength / 1024);
+      notify(`Downloaded Song WAV: ${result.filename} (${result.durationSec}s · ${kb} KB)`, 'success');
+    } catch (err: any) {
+      notify(err?.message || 'Failed to render Song WAV export.', 'error');
+    } finally {
+      setIsExportingWav(false);
+    }
+  }, [
+    drumMuted,
+    drumVolume,
+    findPadById,
+    isExportingWav,
+    masterVolume,
+    notify,
+    patch,
+    synthMuted,
+    synthVolume,
+  ]);
+
+  const firePadOnce = useCallback(
+    (padIndex: number, velocity: number) => {
+      ensureAudioReady();
+
+      if (performMode === 'chords') {
+        const chord = CHORD_PAD_BANK[padIndex];
+        if (!chord) return;
+        flashPadVisual(`chords-${padIndex}`);
+        activeChordPadRef.current.set(padIndex, chord.notes);
+        chord.notes.forEach((n) => triggerNoteOn(n, velocity * 0.85));
+
+        const chordEvent: ChordStepEvent = {
+          symbol: chord.symbol,
+          notes: chord.notes.slice(),
+          padIndex,
+        };
+        lastChordRef.current = chordEvent;
+
+        if (chordStepRecRef.current) {
+          const seqSteps = sequencesRef.current[activeSeqIndexRef.current]?.stepsCount || 16;
+          const targetStep = chordStepCursorRef.current % seqSteps;
+          recordChordHitToSequence(chordEvent, targetStep, velocity);
+          const nextStep = getNextChordStepCursor(targetStep, chordStepAdvanceRef.current, seqSteps);
+          chordStepCursorRef.current = nextStep;
+          setChordStepCursor(nextStep);
+          notify(`Recorded ${chord.symbol} at Step ${targetStep + 1} → Next: Step ${nextStep + 1}`, 'success');
+        } else if (isPlayingRef.current && (isRecordingRef.current || isOverdubRef.current)) {
+          recordChordHitToSequence(chordEvent, currentStepRef.current, velocity);
+        }
+        return;
+      }
+
+      if (performMode === '16levels') {
+        const basePad = findPadById(selectedPadIdRef.current);
+        const ov = getSixteenLevelsOverride(
+          padIndex,
+          sixteenLevelsMode,
+          basePad.tune,
+          velocity,
+          basePad.filterCutoff
+        );
+        flashPadVisual(`16levels-${padIndex}`);
+        mpcAudio.triggerPad(basePad, ov.velocity, {
+          tuneSemitones: ov.tuneSemitones,
+          filterCutoff: ov.filterCutoff,
+        });
+        recordPadHitToSequence(basePad, ov.velocity, {
+          tuneSemitones: ov.tuneSemitones,
+          filterCutoff: ov.filterCutoff,
+        });
+        return;
+      }
+
+      // Standard Drum / Sample Pad Mode
+      const bankPads = padBanksRef.current[activeBank];
+      const pad = bankPads[padIndex];
+      if (!pad) return;
+      setSelectedPadId(pad.id);
+      flashPadVisual(pad.id);
+      mpcAudio.triggerPad(pad, velocity);
+      setBufferRevision((r) => r + 1);
+      recordPadHitToSequence(pad, velocity);
+    },
+    [
+      activeBank,
+      ensureAudioReady,
+      findPadById,
+      flashPadVisual,
+      notify,
+      performMode,
+      recordChordHitToSequence,
+      recordPadHitToSequence,
+      sixteenLevelsMode,
+      triggerNoteOn,
+    ]
+  );
+
+  const handlePadDown = useCallback(
+    (padIndex: number, velocity: number) => {
+      firePadOnce(padIndex, velocity);
+      if (noteRepeatOn && performMode !== 'chords') {
+        const existing = noteRepeatTimersRef.current.get(padIndex);
+        if (existing) window.clearInterval(existing);
+        const intervalMs = Math.max(45, Math.round(getNoteRepeatIntervalMs(bpmRef.current, noteRepeatDiv)));
+        const id = window.setInterval(() => {
+          firePadOnce(padIndex, velocity);
+        }, intervalMs);
+        noteRepeatTimersRef.current.set(padIndex, id);
+      }
+    },
+    [firePadOnce, noteRepeatDiv, noteRepeatOn, performMode]
+  );
+
+  const handlePadUp = useCallback(
+    (padIndex: number) => {
+      const existing = noteRepeatTimersRef.current.get(padIndex);
+      if (existing) {
+        window.clearInterval(existing);
+        noteRepeatTimersRef.current.delete(padIndex);
+      }
+      const heldChord = activeChordPadRef.current.get(padIndex);
+      if (heldChord) {
+        heldChord.forEach((n) => triggerNoteOff(n));
+        activeChordPadRef.current.delete(padIndex);
+      }
+    },
+    [triggerNoteOff]
+  );
+
+  // -------------------------
+  // STEP SEQUENCER CLOCK (WITH MPC SWING)
+  // -------------------------
+  const releaseActiveSeqChord = useCallback(() => {
+    if (seqChordReleaseTimerRef.current !== null) {
+      window.clearTimeout(seqChordReleaseTimerRef.current);
+      seqChordReleaseTimerRef.current = null;
+    }
+    if (activeSeqChordNotesRef.current.length > 0) {
+      activeSeqChordNotesRef.current.forEach((n) => mpcAudio.releaseSynthNote(n));
+      activeSeqChordNotesRef.current = [];
+    }
+  }, []);
+
+  const stopSequencer = useCallback(() => {
+    setIsPlaying(false);
+    setIsRecording(false);
+    setSongModePlaying(false);
+    songModePlayingRef.current = false;
+    if (seqTimerRef.current !== null) {
+      window.clearTimeout(seqTimerRef.current);
+      seqTimerRef.current = null;
+    }
+    releaseActiveSeqChord();
+    setCurrentStep(0);
+  }, [releaseActiveSeqChord]);
+
+  const handleToggleSongPlay = useCallback(() => {
+    ensureAudioReady();
+    if (songModePlayingRef.current) {
+      stopSequencer();
+      return;
+    }
+    const blocks = songBlocksRef.current;
+    if (blocks.length === 0) {
+      notify('Add at least one sequence block in Song Mode first.', 'info');
+      return;
+    }
+    const firstSeqIdx = sequencesRef.current.findIndex((s) => s.id === blocks[0].seqId);
+    const resolvedIdx = firstSeqIdx >= 0 ? firstSeqIdx : 0;
+    activeSeqIndexRef.current = resolvedIdx;
+    setActiveSeqIndex(resolvedIdx);
+    activeSongBlockIndexRef.current = 0;
+    setActiveSongBlockIndex(0);
+    activeSongRepeatRef.current = 0;
+    setActiveSongRepeat(0);
+    currentStepRef.current = 0;
+    setCurrentStep(0);
+    songModePlayingRef.current = true;
+    setSongModePlaying(true);
+    setIsPlaying(true);
+  }, [ensureAudioReady, notify, stopSequencer]);
+
+  useEffect(() => {
+    if (!isPlaying) {
+      if (seqTimerRef.current !== null) {
+        window.clearTimeout(seqTimerRef.current);
+        seqTimerRef.current = null;
+      }
+      releaseActiveSeqChord();
+      return;
+    }
+
+    let cancelled = false;
+    let stepIdx = currentStepRef.current;
+
+    const runStep = () => {
+      if (cancelled) return;
+      const seq = sequencesRef.current[activeSeqIndexRef.current];
+      const seqSteps = Math.max(16, seq?.stepsCount || 16);
+      if (stepIdx >= seqSteps) stepIdx = 0;
+
+      setCurrentStep(stepIdx);
+      currentStepRef.current = stepIdx;
+
+      if (metronomeRef.current && stepIdx % 4 === 0) {
+        mpcAudio.triggerMetronomeClick(stepIdx % 16 === 0);
+      }
+
+      if (seq) {
+        for (const track of seq.tracks) {
+          if (track.muted) continue;
+          const vel = track.steps[stepIdx] || 0;
+          if (vel <= 0) continue;
+
+          if (track.type === 'pad' && track.padId) {
+            const pad = findPadById(track.padId);
+            const stepTune = track.stepTunes?.[stepIdx];
+            const stepCutoff = track.stepCutoffs?.[stepIdx];
+            mpcAudio.triggerPad(
+              pad,
+              vel,
+              typeof stepTune === 'number' || typeof stepCutoff === 'number'
+                ? {
+                    tuneSemitones: typeof stepTune === 'number' ? stepTune : undefined,
+                    filterCutoff: typeof stepCutoff === 'number' ? stepCutoff : undefined,
+                  }
+                : undefined
+            );
+            flashPadVisual(pad.id);
+          } else if (track.type === 'chordProg') {
+            const stepChord = track.stepChords?.[stepIdx];
+            if (stepChord && stepChord.notes.length > 0) {
+              releaseActiveSeqChord();
+              const gateSteps = getChordGateSteps(track, stepIdx);
+              const gateMs = Math.max(120, Math.round(getStepDurationMs(bpmRef.current, 4) * gateSteps * 0.92));
+              const resolvedNotes = Array.from(
+                new Set(stepChord.notes.flatMap((n) => resolveMirroredNotes(n, mirrorModeRef.current)))
+              );
+              const gainScale = resolvedNotes.length > stepChord.notes.length ? 0.56 : 0.72;
+              resolvedNotes.forEach((note) => {
+                mpcAudio.triggerSynthNoteOn(note, vel * gainScale);
+              });
+              activeSeqChordNotesRef.current = resolvedNotes;
+              flashPadVisual(`chords-${stepChord.padIndex}`);
+              seqChordReleaseTimerRef.current = window.setTimeout(() => {
+                resolvedNotes.forEach((note) => mpcAudio.releaseSynthNote(note));
+                if (activeSeqChordNotesRef.current === resolvedNotes) {
+                  activeSeqChordNotesRef.current = [];
+                }
+              }, gateMs);
+            }
+          } else if (track.type === 'synth' && track.synthNotes?.length) {
+            const gateMs = Math.max(90, getStepDurationMs(bpmRef.current, 4) * 1.6);
+            track.synthNotes.forEach((note) => {
+              mpcAudio.triggerSynthNoteOn(note, vel * 0.72);
+              window.setTimeout(() => mpcAudio.releaseSynthNote(note), gateMs);
+            });
+          }
+        }
+      }
+
+      let nextStep = stepIdx + 1;
+      if (nextStep >= seqSteps) {
+        nextStep = 0;
+        if (songModePlayingRef.current && songBlocksRef.current.length > 0) {
+          const blocks = songBlocksRef.current;
+          const curBlockIdx = activeSongBlockIndexRef.current % blocks.length;
+          const curBlock = blocks[curBlockIdx];
+          const nextRep = activeSongRepeatRef.current + 1;
+          if (nextRep < Math.max(1, curBlock.repeats)) {
+            activeSongRepeatRef.current = nextRep;
+            setActiveSongRepeat(nextRep);
+          } else {
+            const nextBlockIdx = (curBlockIdx + 1) % blocks.length;
+            activeSongBlockIndexRef.current = nextBlockIdx;
+            setActiveSongBlockIndex(nextBlockIdx);
+            activeSongRepeatRef.current = 0;
+            setActiveSongRepeat(0);
+            const targetSeqIdx = sequencesRef.current.findIndex(
+              (s) => s.id === blocks[nextBlockIdx].seqId
+            );
+            if (targetSeqIdx >= 0) {
+              activeSeqIndexRef.current = targetSeqIdx;
+              setActiveSeqIndex(targetSeqIdx);
+            }
+          }
+        }
+      }
+
+      const baseMs = getStepDurationMs(bpmRef.current, 4);
+      const currSwing = getSwingOffsetMs(stepIdx, bpmRef.current, swingRef.current);
+      const nextSwing = getSwingOffsetMs(nextStep, bpmRef.current, swingRef.current);
+      const delayMs = Math.max(35, baseMs + nextSwing - currSwing);
+
+      stepIdx = nextStep;
+      seqTimerRef.current = window.setTimeout(runStep, delayMs);
+    };
+
+    ensureAudioReady();
+    runStep();
+
+    return () => {
+      cancelled = true;
+      if (seqTimerRef.current !== null) {
+        window.clearTimeout(seqTimerRef.current);
+        seqTimerRef.current = null;
+      }
+      releaseActiveSeqChord();
+    };
+  }, [isPlaying, ensureAudioReady, findPadById, flashPadVisual, releaseActiveSeqChord]);
+
+  // -------------------------
+  // CHOP FLIP LIVE ARRANGER LOOP
+  // -------------------------
+  const stopChopFlip = useCallback(() => {
+    setIsFlipPlaying(false);
+    setPlayingFlipSlotIndex(-1);
+    if (chopFlipTimerRef.current !== null) {
+      window.clearTimeout(chopFlipTimerRef.current);
+      chopFlipTimerRef.current = null;
+    }
+  }, []);
+
+  useEffect(() => {
+    if (!isFlipPlaying) {
+      if (chopFlipTimerRef.current !== null) {
+        window.clearTimeout(chopFlipTimerRef.current);
+        chopFlipTimerRef.current = null;
+      }
+      setPlayingFlipSlotIndex(-1);
+      return;
+    }
+
+    let cancelled = false;
+    let slotIdx = 0;
+
+    const runFlipSlot = () => {
+      if (cancelled) return;
+      const slots = chopFlipSlotsRef.current;
+      const slices = chopFlipSlicesRef.current;
+      if (!slots.length || !slices.length) {
+        setIsFlipPlaying(false);
+        return;
+      }
+
+      const safeIdx = slotIdx % slots.length;
+      setPlayingFlipSlotIndex(safeIdx);
+
+      const slot = slots[safeIdx];
+      const pad = findPadById(selectedPadIdRef.current);
+      if (slot && !slot.muted && pad) {
+        const slice = slices[slot.sliceIndex % slices.length];
+        if (slice) {
+          const velocity = safeIdx % 4 === 0 ? 0.95 : 0.85;
+          mpcAudio.triggerPad(pad, velocity, {
+            startNorm: slice.startNorm,
+            endNorm: slice.endNorm,
+            reverse: slot.reverse !== pad.reverse,
+            tuneSemitones: pad.tune + slot.pitch,
+            chokeGroupOverride: 9,
+          });
+          flashPadVisual(pad.id);
+        }
+      }
+
+      const stepsPerSlot = Math.max(1, Math.floor(16 / slots.length));
+      const currStepIndex = safeIdx * stepsPerSlot;
+      const nextSlotIdx = (safeIdx + 1) % slots.length;
+      const nextStepIndex = nextSlotIdx * stepsPerSlot;
+
+      const baseMs = getStepDurationMs(bpmRef.current, 4) * stepsPerSlot;
+      const currSwing = getSwingOffsetMs(currStepIndex, bpmRef.current, swingRef.current);
+      const nextSwing = getSwingOffsetMs(nextStepIndex, bpmRef.current, swingRef.current);
+      const delayMs = Math.max(55, Math.round(baseMs + nextSwing - currSwing));
+
+      slotIdx = nextSlotIdx;
+      chopFlipTimerRef.current = window.setTimeout(runFlipSlot, delayMs);
+    };
+
+    ensureAudioReady();
+    runFlipSlot();
+
+    return () => {
+      cancelled = true;
+      if (chopFlipTimerRef.current !== null) {
+        window.clearTimeout(chopFlipTimerRef.current);
+        chopFlipTimerRef.current = null;
+      }
+      setPlayingFlipSlotIndex(-1);
+    };
+  }, [isFlipPlaying, ensureAudioReady, findPadById, flashPadVisual]);
+
+  // -------------------------
+  // LYDIAN LATCH & ARPEGGIATOR ENGINE
+  // -------------------------
+  const clearLydian = useCallback(() => {
+    if (lydianStepTimerRef.current !== null) {
+      window.clearTimeout(lydianStepTimerRef.current);
+      lydianStepTimerRef.current = null;
+    }
+    if (lydianReleaseTimerRef.current !== null) {
+      window.clearTimeout(lydianReleaseTimerRef.current);
+      lydianReleaseTimerRef.current = null;
+    }
+    lydianNotesRef.current.forEach((n) => triggerNoteOff(n));
+    lydianNotesRef.current = [];
+  }, [triggerNoteOff]);
+
+  const scheduleLydianTick = useCallback(() => {
+    const st = lydianStateRef.current;
+    if (!st.latched) return;
+
+    clearLydian();
+
+    if (st.arpOn) {
+      const { stepMs, stepsPerBar } = getArpTiming(bpmRef.current, st.rate);
+      if (st.arpBarStep === 0) {
+        const chord = LYDIAN_PROGRESSION[st.chordIdx % LYDIAN_PROGRESSION.length];
+        setLydianChordName(chord.name);
+        st.chordIdx = (st.chordIdx + 1) % LYDIAN_PROGRESSION.length;
+        st.arpCursor = 0;
+      }
+      const activeChord =
+        LYDIAN_PROGRESSION[(st.chordIdx - 1 + LYDIAN_PROGRESSION.length) % LYDIAN_PROGRESSION.length];
+      const pool = getArpPoolForChord(activeChord.notes, st.octaves);
+      const note = pickArpNote(pool, st.arpCursor, st.pattern);
+      const gateMs = Math.max(70, Math.round(stepMs * 0.78));
+
+      lydianNotesRef.current = [note];
+      triggerNoteOn(note, st.arpBarStep % 4 === 0 ? 0.84 : 0.66);
+
+      lydianReleaseTimerRef.current = window.setTimeout(() => {
+        lydianNotesRef.current.forEach((n) => triggerNoteOff(n));
+        lydianNotesRef.current = [];
+      }, gateMs);
+
+      st.arpCursor += 1;
+      st.arpBarStep = (st.arpBarStep + 1) % stepsPerBar;
+      lydianStepTimerRef.current = window.setTimeout(scheduleLydianTick, stepMs);
+    } else {
+      const chord = LYDIAN_PROGRESSION[st.chordIdx % LYDIAN_PROGRESSION.length];
+      setLydianChordName(chord.name);
+      st.chordIdx = (st.chordIdx + 1) % LYDIAN_PROGRESSION.length;
+
+      const barMs = Math.round((60000 / Math.max(50, bpmRef.current)) * 4);
+      const holdMs = Math.max(300, barMs - 200);
+
+      lydianNotesRef.current = chord.notes.slice();
+      chord.notes.forEach((n, idx) => {
+        window.setTimeout(() => {
+          if (lydianStateRef.current.latched && !lydianStateRef.current.arpOn) {
+            triggerNoteOn(n, 0.72);
+          }
+        }, idx * 32);
+      });
+
+      lydianReleaseTimerRef.current = window.setTimeout(() => {
+        lydianNotesRef.current.forEach((n) => triggerNoteOff(n));
+        lydianNotesRef.current = [];
+      }, holdMs);
+
+      lydianStepTimerRef.current = window.setTimeout(scheduleLydianTick, barMs);
+    }
+  }, [clearLydian, triggerNoteOff, triggerNoteOn]);
+
+  const handleToggleLydianLatch = useCallback(() => {
+    ensureAudioReady();
+    if (isLydianLatched) {
+      lydianStateRef.current.latched = false;
+      setIsLydianLatched(false);
+      clearLydian();
+      notify('Lydian latch stopped.', 'info');
+    } else {
+      lydianStateRef.current.latched = true;
+      lydianStateRef.current.chordIdx = 0;
+      lydianStateRef.current.arpBarStep = 0;
+      lydianStateRef.current.arpCursor = 0;
+      setIsLydianLatched(true);
+      scheduleLydianTick();
+      notify('C Lydian chord latch started.', 'success');
+    }
+  }, [clearLydian, ensureAudioReady, isLydianLatched, notify, scheduleLydianTick]);
+
+  const handleToggleLydianArp = useCallback(() => {
+    ensureAudioReady();
+    const nextArp = !isLydianArpOn;
+    lydianStateRef.current.arpOn = nextArp;
+    setIsLydianArpOn(nextArp);
+
+    if (!isLydianLatched && nextArp) {
+      lydianStateRef.current.latched = true;
+      lydianStateRef.current.chordIdx = 0;
+      lydianStateRef.current.arpBarStep = 0;
+      lydianStateRef.current.arpCursor = 0;
+      setIsLydianLatched(true);
+      scheduleLydianTick();
+      notify('Lydian arpeggiator started.', 'success');
+    } else if (isLydianLatched) {
+      lydianStateRef.current.arpBarStep = 0;
+      lydianStateRef.current.arpCursor = 0;
+      scheduleLydianTick();
+      notify(nextArp ? 'Switched to Lydian arpeggiator.' : 'Switched to sustained chords.', 'info');
+    }
+  }, [ensureAudioReady, isLydianArpOn, isLydianLatched, notify, scheduleLydianTick]);
+
+  // -------------------------
+  // 12-RAY AUM PULSE ACCELERATOR
+  // -------------------------
+  const stopAum = useCallback((silent = false) => {
+    aumRunningRef.current = false;
+    if (aumTimerRef.current !== null) {
+      window.clearTimeout(aumTimerRef.current);
+      aumTimerRef.current = null;
+    }
+    mpcAudio.stopAumDrone(false);
+    setAumPhase('idle');
+    setAumActiveRay(-1);
+    if (!silent) notify('AUM harmonic drone stopped.', 'info');
+  }, [notify]);
+
+  const handleToggleAum = useCallback(() => {
+    ensureAudioReady();
+    if (aumRunningRef.current) {
+      stopAum(false);
+      return;
+    }
+
+    aumRunningRef.current = true;
+    aumStepMsRef.current = 320;
+    aumRayRef.current = 0;
+    aumRingRef.current = 0;
+    setAumPhase('pulse');
+    notify('12-Ray AUM pulse accelerating into D-axis fusion.', 'info');
+
+    const step = () => {
+      if (!aumRunningRef.current) return;
+      const rayA = aumRayRef.current % 12;
+      const rayB = (12 - rayA) % 12;
+      const oct = Math.min(6, baseOctave + (aumRingRef.current % 3));
+      const noteA = `${TORUS_FIFTHS_ORDER[rayA]}${oct}`;
+      const noteB = `${TORUS_FIFTHS_ORDER[rayB]}${oct}`;
+
+      setAumActiveRay(rayA);
+      const ms = aumStepMsRef.current;
+      triggerNoteOn(noteA, 0.62, true);
+      if (noteB !== noteA) triggerNoteOn(noteB, 0.52, true);
+
+      window.setTimeout(() => {
+        triggerNoteOff(noteA);
+        if (noteB !== noteA) triggerNoteOff(noteB);
+      }, Math.max(45, Math.round(ms * 0.8)));
+
+      aumRayRef.current = (aumRayRef.current + 1) % 12;
+      if (aumRayRef.current === 0) aumRingRef.current = (aumRingRef.current + 1) % 3;
+
+      aumStepMsRef.current = ms * 0.935;
+      if (aumStepMsRef.current <= 52) {
+        setAumPhase('drone');
+        mpcAudio.startAumDrone();
+        notify('12 rays fused into D-axis AUM harmonic drone.', 'success');
+        return;
+      }
+
+      aumTimerRef.current = window.setTimeout(step, Math.round(aumStepMsRef.current));
+    };
+
+    step();
+  }, [baseOctave, ensureAudioReady, notify, stopAum, triggerNoteOff, triggerNoteOn]);
+
+  // -------------------------
+  // PANIC / ALL NOTES OFF
+  // -------------------------
+  const handlePanic = useCallback(() => {
+    stopSequencer();
+    stopChopFlip();
+    lydianStateRef.current.latched = false;
+    setIsLydianLatched(false);
+    clearLydian();
+    stopAum(true);
+    for (const id of noteRepeatTimersRef.current.values()) {
+      window.clearInterval(id);
+    }
+    noteRepeatTimersRef.current.clear();
+    sourceNoteMapRef.current.clear();
+    activeChordPadRef.current.clear();
+    mpcAudio.stopAll();
+    setActiveNotes(new Set());
+    notify('All voices and transport stopped.', 'info');
+  }, [clearLydian, notify, stopAum, stopChopFlip, stopSequencer]);
+
+  // -------------------------
+  // SYNTH PATCH UPDATE & AI DESIGNER
+  // -------------------------
+  const applyNewPatch = useCallback((nextPatch: SynthPatch) => {
+    const clean = sanitizePatch(nextPatch);
+    setPatch(clean);
+    mpcAudio.applyPatch(clean);
+  }, []);
+
+  const handleAuditionChord = useCallback(() => {
+    ensureAudioReady();
+    const isBass = patch.name.toLowerCase().includes('bass');
+    const notes = isBass ? ['C2', 'G2', 'Bb2', 'C3'] : ['C3', 'G3', 'B3', 'D4', 'E4'];
+    if (isBass) {
+      notes.forEach((n, idx) => {
+        window.setTimeout(() => {
+          triggerNoteOn(n, 0.88);
+          window.setTimeout(() => triggerNoteOff(n), 260);
+        }, idx * 280);
+      });
+    } else {
+      notes.forEach((n, idx) => {
+        window.setTimeout(() => triggerNoteOn(n, 0.74), idx * 55);
+      });
+      window.setTimeout(() => {
+        notes.forEach((n) => triggerNoteOff(n));
+      }, 1150);
+    }
+  }, [ensureAudioReady, patch.name, triggerNoteOff, triggerNoteOn]);
+
+  const handlePromptDesign = useCallback(
+    async (promptText: string) => {
+      ensureAudioReady();
+      setIsDesigning(true);
+      try {
+        if (aiEngineMode === 'builtin') {
+          const designed = runOfflineSoundDesigner(promptText, patch);
+          applyNewPatch(designed);
+          notify(`Loaded patch "${designed.name}".`, 'success');
+          if (!isLydianLatched && !isPlaying) handleAuditionChord();
+        } else {
+          const res = await fetch('/api/ai/design-patch', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ prompt: promptText, currentPatch: patch }),
+          });
+          const data = await res.json();
+          if (!res.ok) {
+            throw new Error(data.error || `Request failed (${res.status})`);
+          }
+          const designed = sanitizePatch(data.patch);
+          applyNewPatch(designed);
+          notify(`Gemini designed "${designed.name}".`, 'success');
+          if (!isLydianLatched && !isPlaying) handleAuditionChord();
+        }
+      } catch (err: any) {
+        notify(err?.message || 'Patch design failed.', 'error');
+      } finally {
+        setIsDesigning(false);
+      }
+    },
+    [aiEngineMode, applyNewPatch, ensureAudioReady, handleAuditionChord, isLydianLatched, isPlaying, notify, patch]
+  );
+
+  // -------------------------
+  // PAD SAMPLE EDITING, SLICING, UPLOAD & RECORDING
+  // -------------------------
+  const handleUpdatePad = useCallback((padId: string, changes: Partial<PadConfig>) => {
+    setPadBanks((prev) => {
+      const next = { ...prev };
+      for (const b of ['A', 'B', 'C', 'D'] as PadBankId[]) {
+        if (prev[b].some((p) => p.id === padId)) {
+          next[b] = prev[b].map((p) => (p.id === padId ? { ...p, ...changes } : p));
+          break;
+        }
+      }
+      return next;
+    });
+  }, []);
+
+  const handleUploadFile = useCallback(
+    async (file: File) => {
+      try {
+        ensureAudioReady();
+        const padId = selectedPadIdRef.current;
+        await mpcAudio.decodeAudioFileToPad(padId, file);
+        const cleanName = file.name.replace(/\.[^.]+$/, '').slice(0, 20);
+        handleUpdatePad(padId, {
+          name: cleanName,
+          shortLabel: cleanName.toUpperCase().slice(0, 8),
+          recipeId: 'custom',
+          startNorm: 0,
+          endNorm: 1,
+          hasCustomSample: true,
+        });
+        setBufferRevision((r) => r + 1);
+        notify(`Loaded "${cleanName}" onto ${padId}.`, 'success');
+      } catch {
+        notify('Could not decode audio file. Try WAV, MP3, or OGG.', 'error');
+      }
+    },
+    [ensureAudioReady, handleUpdatePad, notify]
+  );
+
+  const handleToggleMicRecord = useCallback(async () => {
+    const padId = selectedPadIdRef.current;
+    if (isMicRecording) {
+      try {
+        await mpcAudio.stopRecordingToPad(padId);
+        handleUpdatePad(padId, {
+          name: `Mic Sample ${padId}`,
+          shortLabel: 'MIC REC',
+          recipeId: 'custom',
+          startNorm: 0,
+          endNorm: 1,
+          hasCustomSample: true,
+        });
+        setBufferRevision((r) => r + 1);
+        notify(`Captured microphone sample into ${padId}.`, 'success');
+      } catch (err: any) {
+        notify(err?.message || 'Could not save microphone recording.', 'error');
+      } finally {
+        setIsMicRecording(false);
+      }
+      return;
+    }
+
+    try {
+      ensureAudioReady();
+      await mpcAudio.startRecordingToPad('mic');
+      setIsMicRecording(true);
+      notify(`Recording microphone to ${padId}... Click Stop Mic when done.`, 'info');
+    } catch (err: any) {
+      notify(err?.message || 'Microphone access denied or unavailable.', 'error');
+    }
+  }, [ensureAudioReady, handleUpdatePad, isMicRecording, notify]);
+
+  const handleToggleResample = useCallback(async () => {
+    const padId = selectedPadIdRef.current;
+    if (isResampling) {
+      try {
+        await mpcAudio.stopRecordingToPad(padId);
+        handleUpdatePad(padId, {
+          name: `Resample ${padId}`,
+          shortLabel: 'RESAMPLE',
+          recipeId: 'custom',
+          startNorm: 0,
+          endNorm: 1,
+          hasCustomSample: true,
+        });
+        setBufferRevision((r) => r + 1);
+        notify(`Resampled live audio output onto ${padId}.`, 'success');
+      } catch (err: any) {
+        notify(err?.message || 'Resampling failed.', 'error');
+      } finally {
+        setIsResampling(false);
+      }
+      return;
+    }
+
+    try {
+      ensureAudioReady();
+      await mpcAudio.startRecordingToPad('resample');
+      setIsResampling(true);
+      notify(`Resampling master output into ${padId}... Play keys or pads, then stop.`, 'info');
+    } catch (err: any) {
+      notify(err?.message || 'Resampling unavailable in this browser.', 'error');
+    }
+  }, [ensureAudioReady, handleUpdatePad, isResampling, notify]);
+
+  const handleSliceToBankC = useCallback(
+    (slices: SampleSlice[], modeLabel: string) => {
+      ensureAudioReady();
+      const sourcePad = findPadById(selectedPadIdRef.current);
+      const sourceBuf = mpcAudio.ensurePadBuffer(sourcePad);
+      if (!sourceBuf) {
+        notify('Select a non-empty pad before slicing.', 'error');
+        return;
+      }
+
+      setPadBanks((prev) => {
+        const nextC = prev.C.map((p, idx) => {
+          const sl = slices[idx];
+          if (!sl) return p;
+          mpcAudio.setPadBuffer(p.id, sourceBuf);
+          return {
+            ...p,
+            name: `${sourcePad.shortLabel} Slice ${idx + 1}`,
+            shortLabel: `SLC ${String(idx + 1).padStart(2, '0')}`,
+            recipeId: sourcePad.recipeId,
+            sourcePadId: sourcePad.id,
+            startNorm: sl.startNorm,
+            endNorm: sl.endNorm,
+            chokeGroup: 3,
+            color: 'violet' as const,
+          };
+        });
+        return { ...prev, C: nextC };
+      });
+      setActiveBank('C');
+      setSelectedPadId('C01');
+      setBufferRevision((r) => r + 1);
+      notify(`${modeLabel}: assigned ${slices.length} slices of ${sourcePad.name} to Bank C.`, 'success');
+    },
+    [ensureAudioReady, findPadById, notify]
+  );
+
+  const handleAuditionSlice = useCallback(
+    (slice: SampleSlice, opts?: { reverse?: boolean; pitch?: number }) => {
+      ensureAudioReady();
+      const pad = findPadById(selectedPadIdRef.current);
+      mpcAudio.ensurePadBuffer(pad);
+      mpcAudio.triggerPad(pad, 0.92, {
+        startNorm: slice.startNorm,
+        endNorm: slice.endNorm,
+        reverse: opts?.reverse ? !pad.reverse : pad.reverse,
+        tuneSemitones: pad.tune + (opts?.pitch ?? 0),
+        chokeGroupOverride: 9,
+      });
+      flashPadVisual(pad.id);
+      setBufferRevision((r) => r + 1);
+    },
+    [ensureAudioReady, findPadById, flashPadVisual]
+  );
+
+  const handleChopFlipStateSync = useCallback((slices: SampleSlice[], slots: ChopSlot[]) => {
+    chopFlipSlicesRef.current = slices;
+    chopFlipSlotsRef.current = slots;
+  }, []);
+
+  const handleToggleChopFlipPlay = useCallback(
+    (slices: SampleSlice[], slots: ChopSlot[]) => {
+      ensureAudioReady();
+      chopFlipSlicesRef.current = slices;
+      chopFlipSlotsRef.current = slots;
+      if (isFlipPlaying) {
+        stopChopFlip();
+      } else {
+        if (isPlayingRef.current) stopSequencer();
+        const pad = findPadById(selectedPadIdRef.current);
+        if (!mpcAudio.ensurePadBuffer(pad)) {
+          notify('Select or load a non-empty sample before playing Chop Flip.', 'error');
+          return;
+        }
+        setIsFlipPlaying(true);
+      }
+    },
+    [ensureAudioReady, findPadById, isFlipPlaying, notify, stopChopFlip, stopSequencer]
+  );
+
+  const handleSendChopFlipToSequencer = useCallback(
+    (slices: SampleSlice[], slots: ChopSlot[]) => {
+      ensureAudioReady();
+      const sourcePad = findPadById(selectedPadIdRef.current);
+      const sourceBuf = mpcAudio.ensurePadBuffer(sourcePad);
+      if (!sourceBuf) {
+        notify('Select a non-empty pad before sending Chop Flip to Sequencer.', 'error');
+        return;
+      }
+      stopChopFlip();
+
+      const reversedSliceSet = new Set<number>();
+      slots.forEach((slot) => {
+        if (!slot.muted && slot.reverse) reversedSliceSet.add(slot.sliceIndex);
+      });
+
+      const currentBankC = padBanksRef.current.C;
+      const nextBankC = currentBankC.map((p, idx) => {
+        const sl = slices[idx];
+        if (!sl) return p;
+        mpcAudio.setPadBuffer(p.id, sourceBuf);
+        return {
+          ...p,
+          name: `${sourcePad.shortLabel} Chop ${idx + 1}`,
+          shortLabel: `CHP ${String(idx + 1).padStart(2, '0')}`,
+          recipeId: sourcePad.recipeId,
+          sourcePadId: sourcePad.id,
+          startNorm: sl.startNorm,
+          endNorm: sl.endNorm,
+          reverse: reversedSliceSet.has(idx) ? !sourcePad.reverse : sourcePad.reverse,
+          chokeGroup: 3,
+          color: 'violet' as const,
+        };
+      });
+
+      setPadBanks((prev) => ({ ...prev, C: nextBankC }));
+      const seqIdx = activeSeqIndexRef.current;
+      setSequences((prev) =>
+        prev.map((seq, idx) =>
+          idx === seqIdx ? applyChopArrangementToSequence(seq, slots, slices, nextBankC) : seq
+        )
+      );
+      setBufferRevision((r) => r + 1);
+      setActiveScreen('sequencer');
+      notify(
+        `Sent ${slots.filter((s) => !s.muted).length} rearranged chops of "${sourcePad.name}" to Bank C & Sequencer.`,
+        'success'
+      );
+    },
+    [ensureAudioReady, findPadById, notify, stopChopFlip]
+  );
+
+  const handleBounceChopFlipToBankD = useCallback(
+    async (slices: SampleSlice[], slots: ChopSlot[]) => {
+      if (isBouncingFlip) return;
+      ensureAudioReady();
+      const sourcePad = findPadById(selectedPadIdRef.current);
+      const sourceBuf = mpcAudio.ensurePadBuffer(sourcePad);
+      if (!sourceBuf) {
+        notify('Select a non-empty pad before saving a Chop Flip.', 'error');
+        return;
+      }
+      setIsBouncingFlip(true);
+      try {
+        const result = await renderChopFlipToWav({
+          pad: sourcePad,
+          sourceBuffer: sourceBuf,
+          slices,
+          slots,
+          bpm: bpmRef.current,
+          swing: swingRef.current,
+          bars: 1,
+          masterVolume,
+        });
+
+        const bankD = padBanksRef.current.D;
+        const emptyPad = bankD.find((p) => p.recipeId === 'empty' && !p.hasCustomSample);
+        const targetPad = emptyPad || bankD[0];
+
+        mpcAudio.setPadBuffer(targetPad.id, result.audioBuffer);
+        const cleanLabel = `${sourcePad.shortLabel.slice(0, 4)} FLP`.toUpperCase();
+        handleUpdatePad(targetPad.id, {
+          name: `${sourcePad.shortLabel} Flip (${bpmRef.current} BPM)`,
+          shortLabel: cleanLabel,
+          recipeId: 'custom',
+          startNorm: 0,
+          endNorm: 1,
+          reverse: false,
+          tune: 0,
+          fineTune: 0,
+          hasCustomSample: true,
+          color: 'amber',
+        });
+        setActiveBank('D');
+        setSelectedPadId(targetPad.id);
+        setBufferRevision((r) => r + 1);
+        notify(
+          `Saved rearranged flip (${result.durationSec}s) to Bank D pad ${targetPad.id}.`,
+          'success'
+        );
+      } catch (err: any) {
+        notify(err?.message || 'Could not bounce Chop Flip to Bank D.', 'error');
+      } finally {
+        setIsBouncingFlip(false);
+      }
+    },
+    [ensureAudioReady, findPadById, handleUpdatePad, isBouncingFlip, masterVolume, notify]
+  );
+
+  const handleExportChopFlipWav = useCallback(
+    async (slices: SampleSlice[], slots: ChopSlot[]) => {
+      if (isBouncingFlip) return;
+      ensureAudioReady();
+      const sourcePad = findPadById(selectedPadIdRef.current);
+      const sourceBuf = mpcAudio.ensurePadBuffer(sourcePad);
+      if (!sourceBuf) {
+        notify('Select a non-empty pad before exporting a Chop Flip WAV.', 'error');
+        return;
+      }
+      setIsBouncingFlip(true);
+      try {
+        const result = await renderChopFlipToWav({
+          pad: sourcePad,
+          sourceBuffer: sourceBuf,
+          slices,
+          slots,
+          bpm: bpmRef.current,
+          swing: swingRef.current,
+          bars: 2,
+          masterVolume,
+        });
+
+        const url = URL.createObjectURL(result.blob);
+        const link = document.createElement('a');
+        link.href = url;
+        link.download = result.filename;
+        link.style.display = 'none';
+        document.body.appendChild(link);
+        link.click();
+        document.body.removeChild(link);
+        window.setTimeout(() => URL.revokeObjectURL(url), 4000);
+
+        const kb = Math.round(result.byteLength / 1024);
+        notify(`Downloaded Chop Flip WAV: ${result.filename} (${result.durationSec}s · ${kb} KB)`, 'success');
+      } catch (err: any) {
+        notify(err?.message || 'Failed to export Chop Flip WAV.', 'error');
+      } finally {
+        setIsBouncingFlip(false);
+      }
+    },
+    [ensureAudioReady, findPadById, isBouncingFlip, masterVolume, notify]
+  );
+
+  // -------------------------
+  // WEB MIDI HARDWARE CONNECTION
+  // -------------------------
+  useEffect(() => {
+    if (typeof navigator === 'undefined' || typeof navigator.requestMIDIAccess !== 'function') {
+      setMidiStatus('MIDI: Unsupported');
+      return;
+    }
+
+    let midiAccess: MIDIAccess | null = null;
+
+    const onMidiMessage = (event: MIDIMessageEvent) => {
+      if (!event.data || event.data.length < 3) return;
+      const [status, data1, data2] = event.data;
+      const command = status & 0xf0;
+
+      if (command === 0x90 && data2 > 0) {
+        const velocity = Math.max(0.15, data2 / 127);
+        // General MIDI MPC Drum Pad notes 36..51 trigger active bank pads when in drum mode
+        if (data1 >= 36 && data1 <= 51 && keybedTargetRef.current === 'synth') {
+          const padIdx = data1 - 36;
+          firePadOnce(padIdx, velocity);
+        } else {
+          triggerNoteOn(midiNumberToNoteName(data1), velocity);
+        }
+      } else if (command === 0x80 || (command === 0x90 && data2 === 0)) {
+        triggerNoteOff(midiNumberToNoteName(data1));
+      } else if (command === 0xb0 && data1 === 1) {
+        const norm = data2 / 127;
+        setModWheel(norm);
+        const cutoff = Math.round(180 + norm * norm * 10500);
+        setPatch((prev) => {
+          const next = { ...prev, filter: { ...prev.filter, frequency: cutoff } };
+          mpcAudio.applyPatch(next);
+          return next;
+        });
+      }
+    };
+
+    navigator
+      .requestMIDIAccess()
+      .then((access) => {
+        midiAccess = access;
+        const bind = () => {
+          const names: string[] = [];
+          for (const input of access.inputs.values()) {
+            input.onmidimessage = onMidiMessage;
+            names.push(input.name || 'MIDI Device');
+          }
+          setMidiStatus(names.length > 0 ? `MIDI: ${names[0].slice(0, 18)}` : 'MIDI: Ready');
+        };
+        bind();
+        access.onstatechange = bind;
+      })
+      .catch(() => {
+        setMidiStatus('MIDI: Disabled');
+      });
+
+    return () => {
+      if (midiAccess) {
+        for (const input of midiAccess.inputs.values()) {
+          input.onmidimessage = null;
+        }
+      }
+    };
+  }, [firePadOnce, triggerNoteOff, triggerNoteOn]);
+
+  // -------------------------
+  // COMPUTER KEYBOARD SHORTCUTS (PADS vs PIANO + SPACE TRANSPORT)
+  // -------------------------
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.repeat) return;
+      const tag = document.activeElement?.tagName;
+      if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
+
+      if (e.code === 'Space') {
+        e.preventDefault();
+        ensureAudioReady();
+        setIsPlaying((p) => !p);
+        return;
+      }
+
+      const key = e.key.toLowerCase();
+
+      if (keyFocus === 'pads') {
+        const padIdx = PAD_KEYBOARD_SHORTCUTS[key];
+        if (padIdx !== undefined) {
+          e.preventDefault();
+          handlePadDown(padIdx, fullLevel ? 1.0 : halfLevel ? 0.5 : 0.88);
+        }
+      } else {
+        if (key === 'z') {
+          setBaseOctave((o) => Math.max(1, o - 1));
+          return;
+        }
+        if (key === 'x') {
+          setBaseOctave((o) => Math.min(5, o + 1));
+          return;
+        }
+        const mapping = PIANO_KEY_MAP_OFFSETS[key];
+        if (mapping) {
+          e.preventDefault();
+          triggerNoteOn(`${mapping.note}${baseOctave + mapping.octaveAdd}`, 0.82);
+        }
+      }
+    };
+
+    const onKeyUp = (e: KeyboardEvent) => {
+      const key = e.key.toLowerCase();
+      if (keyFocus === 'pads') {
+        const padIdx = PAD_KEYBOARD_SHORTCUTS[key];
+        if (padIdx !== undefined) handlePadUp(padIdx);
+      } else {
+        const mapping = PIANO_KEY_MAP_OFFSETS[key];
+        if (mapping) {
+          triggerNoteOff(`${mapping.note}${baseOctave + mapping.octaveAdd}`);
+        }
+      }
+    };
+
+    window.addEventListener('keydown', onKeyDown);
+    window.addEventListener('keyup', onKeyUp);
+    return () => {
+      window.removeEventListener('keydown', onKeyDown);
+      window.removeEventListener('keyup', onKeyUp);
+    };
+  }, [baseOctave, ensureAudioReady, fullLevel, halfLevel, handlePadDown, handlePadUp, keyFocus, triggerNoteOff, triggerNoteOn]);
+
+  // -------------------------
+  // TAP TEMPO & Q-LINK DEFINITIONS
+  // -------------------------
+  const handleTapTempo = () => {
+    const now = performance.now();
+    const recent = tapTimesRef.current.filter((t) => now - t < 2200);
+    recent.push(now);
+    tapTimesRef.current = recent.slice(-5);
+    if (recent.length >= 2) {
+      let total = 0;
+      for (let i = 1; i < recent.length; i++) total += recent[i] - recent[i - 1];
+      const avgMs = total / (recent.length - 1);
+      const nextBpm = Math.max(40, Math.min(200, Math.round(60000 / avgMs)));
+      setBpm(nextBpm);
+    }
+  };
+
+  const qLinkParams: QLinkParam[] = useMemo(() => {
+    if (qLinkBank === 'pad') {
+      return [
+        {
+          id: 'q-pad-tune',
+          label: 'Tune',
+          value: selectedPadConfig.tune,
+          min: -12,
+          max: 12,
+          step: 1,
+          display: `${selectedPadConfig.tune >= 0 ? '+' : ''}${selectedPadConfig.tune}st`,
+          onChange: (v) => handleUpdatePad(selectedPadConfig.id, { tune: v }),
+        },
+        {
+          id: 'q-pad-cutoff',
+          label: 'Cutoff',
+          value: selectedPadConfig.filterCutoff,
+          min: 160,
+          max: 16000,
+          step: 40,
+          display:
+            selectedPadConfig.filterCutoff >= 1000
+              ? `${(selectedPadConfig.filterCutoff / 1000).toFixed(1)}k`
+              : `${selectedPadConfig.filterCutoff}Hz`,
+          onChange: (v) => handleUpdatePad(selectedPadConfig.id, { filterCutoff: v }),
+        },
+        {
+          id: 'q-pad-decay',
+          label: 'Decay',
+          value: selectedPadConfig.decay,
+          min: 0.05,
+          max: 2.2,
+          step: 0.05,
+          display: `${selectedPadConfig.decay.toFixed(2)}s`,
+          onChange: (v) => handleUpdatePad(selectedPadConfig.id, { decay: v }),
+        },
+        {
+          id: 'q-pad-gain',
+          label: 'Level',
+          value: selectedPadConfig.gain,
+          min: 0.1,
+          max: 1.4,
+          step: 0.02,
+          display: `${Math.round(selectedPadConfig.gain * 100)}%`,
+          onChange: (v) => handleUpdatePad(selectedPadConfig.id, { gain: v }),
+        },
+      ];
+    }
+
+    if (qLinkBank === 'synth') {
+      return [
+        {
+          id: 'q-syn-cutoff',
+          label: 'Cutoff',
+          value: patch.filter.frequency,
+          min: 100,
+          max: 12000,
+          step: 20,
+          display: `${Math.round(patch.filter.frequency)}Hz`,
+          onChange: (v) => applyNewPatch({ ...patch, filter: { ...patch.filter, frequency: v } }),
+        },
+        {
+          id: 'q-syn-res',
+          label: 'Res Q',
+          value: patch.filter.Q,
+          min: 0.5,
+          max: 14,
+          step: 0.1,
+          display: patch.filter.Q.toFixed(1),
+          onChange: (v) => applyNewPatch({ ...patch, filter: { ...patch.filter, Q: v } }),
+        },
+        {
+          id: 'q-syn-atk',
+          label: 'Attack',
+          value: patch.envelope.attack,
+          min: 0.005,
+          max: 2.0,
+          step: 0.01,
+          display: `${patch.envelope.attack.toFixed(2)}s`,
+          onChange: (v) => applyNewPatch({ ...patch, envelope: { ...patch.envelope, attack: v } }),
+        },
+        {
+          id: 'q-syn-rel',
+          label: 'Release',
+          value: patch.envelope.release,
+          min: 0.05,
+          max: 4.0,
+          step: 0.05,
+          display: `${patch.envelope.release.toFixed(2)}s`,
+          onChange: (v) => applyNewPatch({ ...patch, envelope: { ...patch.envelope, release: v } }),
+        },
+      ];
+    }
+
+    return [
+      {
+        id: 'q-fx-chorus',
+        label: 'Chorus',
+        value: patch.effects.chorus,
+        min: 0,
+        max: 1,
+        step: 0.01,
+        display: `${Math.round(patch.effects.chorus * 100)}%`,
+        onChange: (v) => applyNewPatch({ ...patch, effects: { ...patch.effects, chorus: v } }),
+      },
+      {
+        id: 'q-fx-delay',
+        label: 'Delay',
+        value: patch.effects.delay,
+        min: 0,
+        max: 0.8,
+        step: 0.01,
+        display: `${Math.round(patch.effects.delay * 100)}%`,
+        onChange: (v) => applyNewPatch({ ...patch, effects: { ...patch.effects, delay: v } }),
+      },
+      {
+        id: 'q-fx-reverb',
+        label: 'Reverb',
+        value: patch.effects.reverb,
+        min: 0,
+        max: 0.95,
+        step: 0.01,
+        display: `${Math.round(patch.effects.reverb * 100)}%`,
+        onChange: (v) => applyNewPatch({ ...patch, effects: { ...patch.effects, reverb: v } }),
+      },
+      {
+        id: 'q-fx-drive',
+        label: 'Drive',
+        value: patch.effects.distortion,
+        min: 0,
+        max: 0.75,
+        step: 0.01,
+        display: `${Math.round(patch.effects.distortion * 100)}%`,
+        onChange: (v) => applyNewPatch({ ...patch, effects: { ...patch.effects, distortion: v } }),
+      },
+    ];
+  }, [applyNewPatch, handleUpdatePad, patch, qLinkBank, selectedPadConfig]);
+
+  const navItems: { id: ActiveScreen; label: string }[] = [
+    { id: 'sampler', label: 'Sampler' },
+    { id: 'sequencer', label: 'Sequencer' },
+    { id: 'synth', label: 'Synth & AI' },
+    { id: 'torus', label: 'Torus Matrix' },
+    { id: 'mixer', label: 'Mixer' },
+  ];
+
+  return (
+    <div className="min-h-screen flex flex-col bg-[#0b0d12] text-[#e8ecf4]">
+      {/* Toast Feedback Layer */}
+      <div
+        aria-live="polite"
+        className="fixed top-16 right-4 z-50 flex flex-col gap-2 pointer-events-none max-w-xs w-full px-2 sm:px-0"
+      >
+        {toasts.map((t) => (
+          <div
+            key={t.id}
+            className={`pointer-events-auto px-3.5 py-2.5 rounded-md border text-xs font-medium shadow-xl ${
+              t.tone === 'success'
+                ? 'bg-[#0e1f1a] border-emerald-500/50 text-emerald-200'
+                : t.tone === 'error'
+                  ? 'bg-[#261217] border-rose-500/50 text-rose-200'
+                  : 'bg-[#141824] border-[#303950] text-[#e2e8f0]'
+            }`}
+          >
+            {t.text}
+          </div>
+        ))}
+      </div>
+
+      {/* Strict 3-Zone Top Bar */}
+      <header className="bg-[#0e1118] border-b border-[#222836] sticky top-0 z-30">
+        <div className="max-w-[1440px] mx-auto px-4 h-12 flex items-center justify-between gap-8">
+          {/* Zone 1: Single-line Brand Wordmark */}
+          <h1 className="font-display text-base sm:text-lg font-bold tracking-tight text-white whitespace-nowrap shrink-0">
+            MPC Key Studio
+          </h1>
+
+          {/* Zone 2: Clean Single-Line Navigation Links (Desktop) */}
+          <nav
+            aria-label="Workstation Views"
+            className="hidden md:flex items-center gap-6"
+          >
+            {navItems.map((item) => {
+              const active = activeScreen === item.id;
+              return (
+                <button
+                  key={item.id}
+                  type="button"
+                  onClick={() => setActiveScreen(item.id)}
+                  aria-current={active ? 'page' : undefined}
+                  className={`py-1 text-sm font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer border-b-2 ${
+                    active
+                      ? 'text-white border-rose-500'
+                      : 'text-[#8e9ab0] hover:text-white border-transparent'
+                  }`}
+                >
+                  {item.label}
+                </button>
+              );
+            })}
+          </nav>
+
+          {/* Zone 3: Single Primary Action */}
+          <div className="shrink-0">
+            <button
+              type="button"
+              onClick={() => {
+                mpcAudio.unlockFromGesture();
+                ensureAudioReady();
+                mpcAudio.playTestChime();
+                notify(
+                  htmlAudioFallback
+                    ? 'Playing chime via Mobile <audio> mode.'
+                    : 'Audio unlocked — test chime played.',
+                  'success'
+                );
+              }}
+              className={`px-3.5 py-1.5 rounded-md text-xs font-semibold flex items-center gap-1.5 transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                audioReady
+                  ? 'bg-[#1c2231] hover:bg-[#262e42] text-emerald-300 border border-emerald-500/40'
+                  : 'bg-rose-600 hover:bg-rose-500 text-white'
+              }`}
+            >
+              <Volume2 className="w-3.5 h-3.5" />
+              <span>
+                {htmlAudioFallback ? 'Mobile Audio' : audioReady ? 'Audio On' : 'Enable Audio'}
+              </span>
+            </button>
+          </div>
+        </div>
+      </header>
+
+      {/* Hardware Transport Strip */}
+      <TransportBar
+        isPlaying={isPlaying}
+        isRecording={isRecording}
+        isOverdub={isOverdub}
+        metronomeOn={metronomeOn}
+        bpm={bpm}
+        swing={swing}
+        currentStep={currentStep}
+        meterLevel={meterLevel}
+        midiStatus={midiStatus}
+        onTogglePlay={() => {
+          ensureAudioReady();
+          setIsPlaying((p) => !p);
+        }}
+        onStop={stopSequencer}
+        onToggleRecord={() => {
+          ensureAudioReady();
+          setIsRecording((r) => {
+            const next = !r;
+            if (next && !isPlaying) setIsPlaying(true);
+            return next;
+          });
+        }}
+        onToggleOverdub={() => {
+          ensureAudioReady();
+          setIsOverdub((o) => !o);
+        }}
+        onToggleMetronome={() => setMetronomeOn((m) => !m)}
+        onTapTempo={handleTapTempo}
+        onBpmChange={(nextBpm) => setBpm(nextBpm)}
+        onSwingChange={(nextSwing) => setSwing(nextSwing)}
+        onPanic={handlePanic}
+      />
+
+      {/* Main Hardware Workstation Chassis */}
+      <main className="flex-1 max-w-[1440px] w-full mx-auto px-4 py-3 flex flex-col gap-3">
+        {/* Mobile View Switcher (non-sticky so sticky height stays well under 15%) */}
+        <div
+          role="tablist"
+          aria-label="Mobile Workstation Views"
+          className="flex md:hidden items-center gap-1.5 overflow-x-auto pb-1"
+        >
+          {navItems.map((item) => {
+            const active = activeScreen === item.id;
+            return (
+              <button
+                key={item.id}
+                type="button"
+                role="tab"
+                aria-selected={active}
+                onClick={() => setActiveScreen(item.id)}
+                className={`px-3 py-1.5 rounded-md text-xs font-semibold whitespace-nowrap shrink-0 cursor-pointer ${
+                  active
+                    ? 'bg-rose-600 text-white'
+                    : 'bg-[#151926] text-[#9aa5ba] border border-[#242b3c]'
+                }`}
+              >
+                {item.label}
+              </button>
+            );
+          })}
+        </div>
+
+        {/* Upper Deck: 16 MPC Pads + Central Multi-Mode Touchscreen + Q-Link Encoders */}
+        <div className="grid grid-cols-1 lg:grid-cols-12 gap-3 items-stretch">
+          {/* Left: 4x4 MPC Pad Matrix */}
+          <div className="lg:col-span-4 xl:col-span-4 flex flex-col">
+            <MpcPadMatrix
+              activeBank={activeBank}
+              pads={padBanks[activeBank]}
+              selectedPadId={selectedPadId}
+              selectedPadConfig={selectedPadConfig}
+              flashingPads={flashingPads}
+              performMode={performMode}
+              sixteenLevelsMode={sixteenLevelsMode}
+              fullLevel={fullLevel}
+              halfLevel={halfLevel}
+              noteRepeatOn={noteRepeatOn}
+              noteRepeatDiv={noteRepeatDiv}
+              keyFocus={keyFocus}
+              chordStepRec={chordStepRec}
+              chordStepCursor={chordStepCursor}
+              onBankChange={(b) => {
+                setActiveBank(b);
+                setSelectedPadId(padBanks[b][0].id);
+              }}
+              onPerformModeChange={setPerformMode}
+              onSixteenLevelsModeChange={setSixteenLevelsMode}
+              onToggleFullLevel={() => {
+                setFullLevel((f) => {
+                  if (!f) setHalfLevel(false);
+                  return !f;
+                });
+              }}
+              onToggleHalfLevel={() => {
+                setHalfLevel((h) => {
+                  if (!h) setFullLevel(false);
+                  return !h;
+                });
+              }}
+              onToggleNoteRepeat={() => setNoteRepeatOn((n) => !n)}
+              onNoteRepeatDivChange={setNoteRepeatDiv}
+              onKeyFocusChange={setKeyFocus}
+              onToggleChordStepRec={handleToggleChordStepRec}
+              onPadDown={handlePadDown}
+              onPadUp={handlePadUp}
+            />
+          </div>
+
+          {/* Center: Multi-Mode MPC Touchscreen LCD */}
+          <section
+            aria-label="MPC Touchscreen Display"
+            className="lg:col-span-6 xl:col-span-6 bg-[#131722] border border-[#232938] rounded-lg p-4 flex flex-col"
+          >
+            {activeScreen === 'sampler' && (
+              <SampleEditorScreen
+                pad={selectedPadConfig}
+                audioBuffer={mpcAudio.getPadBuffer(selectedPadConfig.id)}
+                bufferRevision={bufferRevision}
+                isMicRecording={isMicRecording}
+                isResampling={isResampling}
+                isFlipPlaying={isFlipPlaying}
+                playingFlipSlotIndex={playingFlipSlotIndex}
+                isBouncingFlip={isBouncingFlip}
+                onUpdatePad={handleUpdatePad}
+                onAuditionPad={() => {
+                  ensureAudioReady();
+                  mpcAudio.triggerPad(selectedPadConfig, 0.92);
+                  flashPadVisual(selectedPadConfig.id);
+                  setBufferRevision((r) => r + 1);
+                }}
+                onAuditionSlice={handleAuditionSlice}
+                onUploadFile={handleUploadFile}
+                onToggleMicRecord={handleToggleMicRecord}
+                onToggleResample={handleToggleResample}
+                onNormalize={() => {
+                  ensureAudioReady();
+                  mpcAudio.ensurePadBuffer(selectedPadConfig);
+                  mpcAudio.normalizePadBuffer(selectedPadConfig.id);
+                  setBufferRevision((r) => r + 1);
+                  notify(`Normalized ${selectedPadConfig.name}.`, 'success');
+                }}
+                onSliceToBankC={handleSliceToBankC}
+                onToggleChopFlipPlay={handleToggleChopFlipPlay}
+                onChopFlipStateSync={handleChopFlipStateSync}
+                onSendChopFlipToSequencer={handleSendChopFlipToSequencer}
+                onBounceChopFlipToBankD={handleBounceChopFlipToBankD}
+                onExportChopFlipWav={handleExportChopFlipWav}
+              />
+            )}
+
+            {activeScreen === 'sequencer' && (
+              <SequencerScreen
+                sequences={sequences}
+                activeSeqIndex={activeSeqIndex}
+                currentStep={currentStep}
+                isPlaying={isPlaying}
+                isRecording={isRecording || isOverdub}
+                selectedPadLabel={selectedPadConfig.id}
+                chordStepRec={chordStepRec}
+                chordStepCursor={chordStepCursor}
+                chordStepAdvance={chordStepAdvance}
+                exportBars={exportBars}
+                isExportingWav={isExportingWav}
+                songBlocks={songBlocks}
+                songModePlaying={songModePlaying}
+                activeSongBlockIndex={activeSongBlockIndex}
+                activeSongRepeat={activeSongRepeat}
+                bpm={bpm}
+                onToggleChordStepRec={handleToggleChordStepRec}
+                onChordStepAdvanceChange={setChordStepAdvance}
+                onSelectChordStepCursor={(stepIdx) => {
+                  setChordStepCursor(stepIdx);
+                  chordStepCursorRef.current = stepIdx;
+                }}
+                onExportBarsChange={setExportBars}
+                onExportWav={handleExportSequenceWav}
+                onExportSongWav={handleExportSongWav}
+                onSelectSequence={(idx) => {
+                  setSongModePlaying(false);
+                  songModePlayingRef.current = false;
+                  setActiveSeqIndex(idx);
+                  setBpm(sequences[idx].bpm);
+                  setSwing(sequences[idx].swing);
+                }}
+                onCreateBlankSequence={() => {
+                  const nextIdx = sequences.length;
+                  const blank = createBlankSequence(nextIdx, bpm, swing);
+                  setSequences((prev) => [...prev, blank]);
+                  setActiveSeqIndex(nextIdx);
+                  setCurrentStep(0);
+                  notify(`Created new blank sequence "${blank.name}" (1 Bar).`, 'success');
+                }}
+                onSetSequenceBars={(bars) => {
+                  setSequences((prev) =>
+                    prev.map((seq, idx) =>
+                      idx === activeSeqIndex ? setSequenceBarLength(seq, bars) : seq
+                    )
+                  );
+                  notify(`Sequence length set to ${bars} ${bars === 1 ? 'Bar' : 'Bars'} (${bars * 16} steps).`, 'info');
+                }}
+                onDoubleSequenceLength={() => {
+                  const curBars = Math.max(1, Math.round((sequences[activeSeqIndex]?.stepsCount || 16) / 16));
+                  const nextBars = Math.min(4, curBars * 2);
+                  setSequences((prev) =>
+                    prev.map((seq, idx) =>
+                      idx === activeSeqIndex ? doubleSequenceLength(seq) : seq
+                    )
+                  );
+                  notify(`Doubled sequence length to ${nextBars} Bars (${nextBars * 16} steps).`, 'success');
+                }}
+                onToggleStep={(trackId, stepIdx) => {
+                  setSequences((prev) =>
+                    prev.map((seq, idx) => {
+                      if (idx !== activeSeqIndex) return seq;
+                      return {
+                        ...seq,
+                        tracks: seq.tracks.map((tr) => {
+                          if (tr.id !== trackId) return tr;
+                          if (tr.type === 'chordProg') {
+                            return toggleChordProgStep(tr, stepIdx, lastChordRef.current, 0.85);
+                          }
+                          return toggleTrackStep(tr, stepIdx, 0.85);
+                        }),
+                      };
+                    })
+                  );
+                }}
+                onToggleTrackMute={(trackId) => {
+                  setSequences((prev) =>
+                    prev.map((seq, idx) => {
+                      if (idx !== activeSeqIndex) return seq;
+                      return {
+                        ...seq,
+                        tracks: seq.tracks.map((tr) =>
+                          tr.id === trackId ? { ...tr, muted: !tr.muted } : tr
+                        ),
+                      };
+                    })
+                  );
+                }}
+                onAddSelectedPadTrack={() => {
+                  const pad = selectedPadConfig;
+                  setSequences((prev) =>
+                    prev.map((seq, idx) => {
+                      if (idx !== activeSeqIndex) return seq;
+                      if (seq.tracks.some((t) => t.padId === pad.id)) {
+                        notify(`${pad.id} is already in this sequence.`, 'info');
+                        return seq;
+                      }
+                      const totalSteps = Math.max(16, seq.stepsCount || 16);
+                      return {
+                        ...seq,
+                        tracks: [
+                          ...seq.tracks,
+                          {
+                            id: `pad-${pad.id}-${Date.now()}`,
+                            label: `${pad.id} ${pad.name}`,
+                            type: 'pad',
+                            padId: pad.id,
+                            color: pad.color,
+                            muted: false,
+                            steps: Array(totalSteps).fill(0),
+                          },
+                        ],
+                      };
+                    })
+                  );
+                }}
+                onClearPattern={() => {
+                  setSequences((prev) =>
+                    prev.map((seq, idx) => {
+                      if (idx !== activeSeqIndex) return seq;
+                      const totalSteps = Math.max(16, seq.stepsCount || 16);
+                      return {
+                        ...seq,
+                        tracks: seq.tracks.map((tr) => ({
+                          ...tr,
+                          steps: Array(totalSteps).fill(0),
+                          ...(tr.stepTunes ? { stepTunes: Array(totalSteps).fill(null) } : {}),
+                          ...(tr.stepCutoffs ? { stepCutoffs: Array(totalSteps).fill(null) } : {}),
+                          ...(tr.type === 'chordProg'
+                            ? { stepChords: Array(totalSteps).fill(null) }
+                            : {}),
+                        })),
+                      };
+                    })
+                  );
+                  setChordStepCursor(0);
+                  chordStepCursorRef.current = 0;
+                  notify('Cleared all steps in current sequence.', 'info');
+                }}
+                onToggleSongPlay={handleToggleSongPlay}
+                onAddSongBlock={(seqId) => {
+                  setSongBlocks((prev) => [
+                    ...prev,
+                    { id: `song-b-${Date.now()}`, seqId, repeats: 1 },
+                  ]);
+                }}
+                onUpdateSongBlock={(blockId, patchObj) => {
+                  setSongBlocks((prev) =>
+                    prev.map((b) => (b.id === blockId ? { ...b, ...patchObj } : b))
+                  );
+                }}
+                onMoveSongBlock={(blockId, dir) => {
+                  setSongBlocks((prev) => {
+                    const idx = prev.findIndex((b) => b.id === blockId);
+                    if (idx < 0) return prev;
+                    const target = idx + dir;
+                    if (target < 0 || target >= prev.length) return prev;
+                    const next = prev.slice();
+                    const [item] = next.splice(idx, 1);
+                    next.splice(target, 0, item);
+                    return next;
+                  });
+                }}
+                onRemoveSongBlock={(blockId) => {
+                  setSongBlocks((prev) => prev.filter((b) => b.id !== blockId));
+                }}
+                onAuditionTrack={(trackId) => {
+                  ensureAudioReady();
+                  const track = sequences[activeSeqIndex].tracks.find((t) => t.id === trackId);
+                  if (!track) return;
+                  if (track.type === 'pad' && track.padId) {
+                    const pad = findPadById(track.padId);
+                    mpcAudio.triggerPad(pad, 0.9);
+                    flashPadVisual(pad.id);
+                  } else if (track.type === 'chordProg') {
+                    const firstChord =
+                      track.stepChords?.find((c) => c !== null) || lastChordRef.current;
+                    firstChord.notes.forEach((n) => {
+                      triggerNoteOn(n, 0.75);
+                      window.setTimeout(() => triggerNoteOff(n), 550);
+                    });
+                  } else if (track.synthNotes?.length) {
+                    track.synthNotes.forEach((n) => {
+                      triggerNoteOn(n, 0.75);
+                      window.setTimeout(() => triggerNoteOff(n), 450);
+                    });
+                  }
+                }}
+              />
+            )}
+
+            {activeScreen === 'synth' && (
+              <SynthAiScreen
+                patch={patch}
+                aiEngineMode={aiEngineMode}
+                isDesigning={isDesigning}
+                mirrorMode={mirrorMode}
+                isLydianLatched={isLydianLatched}
+                isLydianArpOn={isLydianArpOn}
+                lydianChordName={lydianChordName}
+                arpPattern={arpPattern}
+                arpRate={arpRate}
+                arpOctaves={arpOctaves}
+                onAiEngineModeChange={setAiEngineMode}
+                onPromptDesign={handlePromptDesign}
+                onLoadPreset={(presetKey) => {
+                  const preset = PRESET_PATCHES[presetKey];
+                  if (!preset) return;
+                  ensureAudioReady();
+                  applyNewPatch(JSON.parse(JSON.stringify(preset)));
+                  notify(`Loaded preset "${preset.name}".`, 'success');
+                }}
+                onUpdatePatch={applyNewPatch}
+                onCycleMirror={() => {
+                  const order: MirrorMode[] = ['off', 'mirror', 'dual'];
+                  const next = order[(order.indexOf(mirrorMode) + 1) % order.length];
+                  setMirrorMode(next);
+                  notify(
+                    next === 'off'
+                      ? 'D–A♭ Mirror OFF.'
+                      : next === 'mirror'
+                        ? 'D–A♭ Mirror ON: major chords invert to minor twins.'
+                        : 'D–A♭ Dual Counterpoint active.',
+                    'info'
+                  );
+                }}
+                onToggleLydianLatch={handleToggleLydianLatch}
+                onToggleLydianArp={handleToggleLydianArp}
+                onArpPatternChange={setArpPattern}
+                onArpRateChange={setArpRate}
+                onArpOctavesChange={setArpOctaves}
+                onAuditionChord={handleAuditionChord}
+                onNotify={notify}
+              />
+            )}
+
+            {activeScreen === 'torus' && (
+              <TorusMatrixScreen
+                activeNotes={activeNotes}
+                baseOctave={baseOctave}
+                mirrorMode={mirrorMode}
+                aumPhase={aumPhase}
+                aumActiveRay={aumActiveRay}
+                onCycleMirror={() => {
+                  const order: MirrorMode[] = ['off', 'mirror', 'dual'];
+                  setMirrorMode(order[(order.indexOf(mirrorMode) + 1) % order.length]);
+                }}
+                onToggleAum={handleToggleAum}
+                onNoteOn={(n, v) => triggerNoteOn(n, v)}
+                onNoteOff={triggerNoteOff}
+              />
+            )}
+
+            {activeScreen === 'mixer' && (
+              <MixerScreen
+                activeBank={activeBank}
+                pads={padBanks[activeBank]}
+                drumVolume={drumVolume}
+                synthVolume={synthVolume}
+                masterVolume={masterVolume}
+                drumMuted={drumMuted}
+                synthMuted={synthMuted}
+                audioState={audioState}
+                htmlAudioFallback={htmlAudioFallback}
+                onToggleHtmlAudioFallback={(enabled) => {
+                  setHtmlAudioFallback(enabled);
+                  mpcAudio.setHtmlAudioFallback(enabled);
+                  if (!enabled) mpcAudio.unlockFromGesture();
+                  mpcAudio.playTestChime();
+                  notify(
+                    enabled
+                      ? 'Switched to Mobile <audio> fallback mode.'
+                      : 'Switched to low-latency Web Audio engine.',
+                    'info'
+                  );
+                }}
+                onTestSound={() => {
+                  mpcAudio.unlockFromGesture();
+                  mpcAudio.playTestChime();
+                }}
+                onDrumVolumeChange={(v) => {
+                  setDrumVolume(v);
+                  mpcAudio.setBusMix({ drumVolume: v });
+                }}
+                onSynthVolumeChange={(v) => {
+                  setSynthVolume(v);
+                  mpcAudio.setBusMix({ synthVolume: v });
+                }}
+                onMasterVolumeChange={(v) => {
+                  setMasterVolume(v);
+                  mpcAudio.setBusMix({ masterVolume: v });
+                }}
+                onToggleDrumMute={() => {
+                  setDrumMuted((m) => {
+                    mpcAudio.setBusMix({ drumMuted: !m });
+                    return !m;
+                  });
+                }}
+                onToggleSynthMute={() => {
+                  setSynthMuted((m) => {
+                    mpcAudio.setBusMix({ synthMuted: !m });
+                    return !m;
+                  });
+                }}
+                onUpdatePad={handleUpdatePad}
+              />
+            )}
+          </section>
+
+          {/* Right: 4 Assignable Q-Link Hardware Encoders */}
+          <div className="lg:col-span-2 xl:col-span-2 flex flex-col">
+            <QLinkPanel bank={qLinkBank} onBankChange={setQLinkBank} params={qLinkParams} />
+          </div>
+        </div>
+
+        {/* Lower Deck: Full-Width MPC Keybed MIDI Controller */}
+        <MpcKeybed
+          baseOctave={baseOctave}
+          activeNotes={activeNotes}
+          keybedTarget={keybedTarget}
+          selectedPadName={selectedPadConfig.shortLabel}
+          pitchBend={pitchBend}
+          modWheel={modWheel}
+          keyFocus={keyFocus}
+          onOctaveChange={(delta) => setBaseOctave((o) => Math.max(1, Math.min(5, o + delta)))}
+          onKeybedTargetChange={setKeybedTarget}
+          onPitchBendChange={(st) => {
+            setPitchBend(st);
+            mpcAudio.setPitchBend(st);
+          }}
+          onModWheelChange={(norm) => {
+            setModWheel(norm);
+            const cutoff = Math.round(180 + norm * norm * 10500);
+            applyNewPatch({ ...patch, filter: { ...patch.filter, frequency: cutoff } });
+          }}
+          onNoteOn={(n, v) => triggerNoteOn(n, v)}
+          onNoteOff={triggerNoteOff}
+        />
+      </main>
+    </div>
+  );
+}

@@ -1,0 +1,331 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {
+  noteNameToMidi,
+  midiNumberToNoteName,
+  noteNameToFreq,
+  mirrorNoteDAFlat,
+  resolveMirroredNotes,
+  semitonesToPlaybackRate,
+  pickArpNote,
+  getSixteenLevelsOverride,
+} from './musicTheory';
+import { DEFAULT_PATCH, sanitizePatch, runOfflineSoundDesigner } from './patchDesigner';
+import {
+  getStepDurationMs,
+  getSwingOffsetMs,
+  getNoteRepeatIntervalMs,
+  computeSampleSlices,
+  quantizeTimeToStep,
+  toggleTrackStep,
+  createDefaultPadConfigs,
+  DEMO_SEQUENCES,
+} from './sequencerLogic';
+
+test('MIDI note name conversion and frequency math', () => {
+  assert.equal(noteNameToMidi('A4'), 69);
+  assert.equal(noteNameToMidi('C4'), 60);
+  assert.equal(midiNumberToNoteName(60), 'C4');
+  assert.equal(midiNumberToNoteName(69), 'A4');
+  assert.ok(Math.abs(noteNameToFreq('A4') - 440) < 0.001);
+  assert.ok(Math.abs(noteNameToFreq('A3') - 220) < 0.001);
+});
+
+test('D-Ab mirror reflection preserves pivot D4 and inverts intervals', () => {
+  assert.equal(mirrorNoteDAFlat('D4'), 'D4');
+  // E4 (+2 from D4) mirrors to C4 (-2 from D4)
+  assert.equal(mirrorNoteDAFlat('E4'), 'C4');
+  // G4 (+5 from D4) mirrors to A3 (-5 from D4)
+  assert.equal(mirrorNoteDAFlat('G4'), 'A3');
+  assert.deepEqual(resolveMirroredNotes('E4', 'dual'), ['E4', 'C4']);
+  assert.deepEqual(resolveMirroredNotes('D4', 'dual'), ['D4']);
+});
+
+test('16 Levels mapping calculates tune, velocity, and filter sweeps accurately', () => {
+  const centerTune = getSixteenLevelsOverride(7, 'tune', 0, 0.9, 12000);
+  assert.equal(centerTune.tuneSemitones, 0);
+  assert.equal(centerTune.displayValue, '+0 st');
+
+  const topTune = getSixteenLevelsOverride(15, 'tune', 0, 0.9, 12000);
+  assert.equal(topTune.tuneSemitones, 8);
+
+  const lowVel = getSixteenLevelsOverride(0, 'velocity', 0, 0.9, 12000);
+  const highVel = getSixteenLevelsOverride(15, 'velocity', 0, 0.9, 12000);
+  assert.equal(lowVel.velocity, 0.15);
+  assert.equal(highVel.velocity, 1);
+
+  const lowFilter = getSixteenLevelsOverride(0, 'filter', 0, 0.9, 12000);
+  const highFilter = getSixteenLevelsOverride(15, 'filter', 0, 0.9, 12000);
+  assert.equal(lowFilter.filterCutoff, 280);
+  assert.equal(highFilter.filterCutoff, 14000);
+});
+
+test('Semitones to playback rate matches chromatic octave scaling', () => {
+  assert.ok(Math.abs(semitonesToPlaybackRate(12) - 2) < 0.0001);
+  assert.ok(Math.abs(semitonesToPlaybackRate(-12) - 0.5) < 0.0001);
+  assert.ok(Math.abs(semitonesToPlaybackRate(0, 0) - 1) < 0.0001);
+});
+
+test('Arpeggiator picks up, down, and up-down sequences deterministically', () => {
+  const pool = ['C3', 'E3', 'G3'];
+  assert.equal(pickArpNote(pool, 0, 'up'), 'C3');
+  assert.equal(pickArpNote(pool, 2, 'up'), 'G3');
+  assert.equal(pickArpNote(pool, 0, 'down'), 'G3');
+  assert.equal(pickArpNote(pool, 2, 'down'), 'C3');
+  // updown cycle for 3 notes: 0, 1, 2, 1, 0, ...
+  assert.equal(pickArpNote(pool, 3, 'updown'), 'E3');
+});
+
+test('Offline sound designer generates structured clamped patches from prompts', () => {
+  const acidBass = runOfflineSoundDesigner('Punchy dark acid synth bass with resonance', DEFAULT_PATCH);
+  assert.ok(acidBass.filter.Q >= 7.5);
+  assert.ok(acidBass.filter.frequency < 500);
+  assert.equal(acidBass.envelope.attack, 0.008);
+
+  const sanitized = sanitizePatch({
+    name: 'Extreme',
+    oscillator: { type: 'invalid', spread: 999 },
+    filter: { frequency: 999999, Q: -5 },
+    effects: { reverb: 5 },
+  });
+  assert.equal(sanitized.oscillator.type, 'fatsawtooth');
+  assert.equal(sanitized.oscillator.spread, 60);
+  assert.equal(sanitized.filter.frequency, 14000);
+  assert.equal(sanitized.filter.Q, 0.5);
+  assert.equal(sanitized.effects.reverb, 0.95);
+});
+
+test('MPC sequencer swing, note repeat, sample slicing, and quantize math', () => {
+  assert.equal(getStepDurationMs(120, 4), 125);
+  // Even steps never receive swing delay; 50% swing yields 0ms delay
+  assert.equal(getSwingOffsetMs(0, 120, 62), 0);
+  assert.equal(getSwingOffsetMs(1, 120, 50), 0);
+  assert.ok(getSwingOffsetMs(1, 120, 62) > 15);
+
+  assert.equal(getNoteRepeatIntervalMs(120, '16n'), 125);
+  assert.equal(getNoteRepeatIntervalMs(120, '8n'), 250);
+  assert.equal(getNoteRepeatIntervalMs(120, '32n'), 62.5);
+
+  const slices = computeSampleSlices(0.1, 0.9, 8);
+  assert.equal(slices.length, 8);
+  assert.equal(slices[0].startNorm, 0.1);
+  assert.equal(slices[7].endNorm, 0.9);
+
+  assert.equal(quantizeTimeToStep(252, 120, 16), 2);
+
+  const banks = createDefaultPadConfigs();
+  assert.equal(banks.A.length, 16);
+  assert.equal(banks.B.length, 16);
+  assert.equal(banks.C.length, 16);
+  assert.equal(banks.D.length, 16);
+
+  const track = DEMO_SEQUENCES[0].tracks[0];
+  const toggled = toggleTrackStep(track, 1, 0.85);
+  assert.equal(toggled.steps[1], 0.85);
+  const toggledBack = toggleTrackStep(toggled, 1, 0.85);
+  assert.equal(toggledBack.steps[1], 0);
+});
+
+test('PCM to WAV Data URI encoder produces valid RIFF/WAVE header', async () => {
+  const { encodePcmToWavDataUri } = await import('./audioEngine');
+  const samples = new Float32Array([0, 0.5, -0.5, 1, -1]);
+  const uri = encodePcmToWavDataUri(samples, 22050);
+  assert.ok(uri.startsWith('data:audio/wav;base64,'));
+  const raw = Buffer.from(uri.slice('data:audio/wav;base64,'.length), 'base64');
+  assert.equal(raw.subarray(0, 4).toString('ascii'), 'RIFF');
+  assert.equal(raw.subarray(8, 12).toString('ascii'), 'WAVE');
+  assert.equal(raw.length, 44 + samples.length * 2);
+});
+
+test('Chord progression recording creates Chord Prog track, stores per-step chords, and calculates gate', async () => {
+  const {
+    recordChordToSequence,
+    toggleChordProgStep,
+    getNextChordStepCursor,
+    getChordGateSteps,
+  } = await import('./sequencerLogic');
+
+  const baseSeq = JSON.parse(JSON.stringify(DEMO_SEQUENCES[0]));
+  const cMaj9 = { symbol: 'Cmaj9', notes: ['C3', 'E3', 'G3', 'B3', 'D4'], padIndex: 0 };
+  const aMin11 = { symbol: 'Am11', notes: ['A2', 'C3', 'E3', 'G3', 'D4'], padIndex: 5 };
+
+  let next = recordChordToSequence(baseSeq, 0, cMaj9, 0.9);
+  next = recordChordToSequence(next, 4, aMin11, 0.85);
+
+  const chordTracks = next.tracks.filter((t) => t.type === 'chordProg');
+  assert.equal(chordTracks.length, 1);
+  const track = chordTracks[0];
+  assert.equal(track.steps[0], 0.9);
+  assert.equal(track.stepChords?.[0]?.symbol, 'Cmaj9');
+  assert.equal(track.steps[4], 0.85);
+  assert.equal(track.stepChords?.[4]?.symbol, 'Am11');
+  assert.equal(getChordGateSteps(track, 0), 4);
+  assert.equal(getChordGateSteps(track, 4), 12);
+  assert.equal(getNextChordStepCursor(0, 4, 16), 4);
+  assert.equal(getNextChordStepCursor(12, 4, 16), 0);
+
+  const cleared = toggleChordProgStep(track, 4, cMaj9, 0.85);
+  assert.equal(cleared.steps[4], 0);
+  assert.equal(cleared.stepChords?.[4], null);
+});
+
+test('Stereo WAV encoder and sequence schedule produce valid 16-bit stereo RIFF/WAVE binary', async () => {
+  const { encodeStereoPcmToWav, computeSequenceSchedule, buildWavFilename } = await import('./wavExporter');
+  const left = new Float32Array([0, 0.5, -0.5, 1]);
+  const right = new Float32Array([0, -0.25, 0.25, -1]);
+  const wav = encodeStereoPcmToWav(left, right, 44100);
+
+  // Header checks: RIFF, WAVE, 2 channels, 44100 Hz, 16-bit PCM, 4 frames * 4 bytes = 16 data bytes
+  const buf = Buffer.from(wav);
+  assert.equal(buf.subarray(0, 4).toString('ascii'), 'RIFF');
+  assert.equal(buf.subarray(8, 12).toString('ascii'), 'WAVE');
+  assert.equal(buf.readUInt16LE(22), 2);
+  assert.equal(buf.readUInt32LE(24), 44100);
+  assert.equal(buf.readUInt16LE(34), 16);
+  assert.equal(buf.readUInt32LE(40), 16);
+  assert.equal(buf.length, 60);
+
+  const sched = computeSequenceSchedule(DEMO_SEQUENCES[0], 120, 60, 2);
+  assert.equal(sched.events.length, 32);
+  assert.equal(sched.loopDurationSec, 2);
+  assert.equal(sched.totalDurationSec, 4);
+  assert.ok(sched.events[1].timeSec > sched.events[0].timeSec + 0.125); // swing delays odd step
+
+  assert.equal(buildWavFilename('Boom Bap 92', 92, 2), 'mpc-boom-bap-92-92bpm-2bar.wav');
+});
+
+test('Multi-bar sequence doubling and 16-Levels pitch recording preserve groove and per-step tune', async () => {
+  const {
+    createDefaultPadConfigs,
+    doubleSequenceLength,
+    setSequenceBarLength,
+    recordPadStepToSequence,
+  } = await import('./sequencerLogic');
+
+  const pad = createDefaultPadConfigs().A[15]; // A16 Sub Bass Drop
+  let seq = JSON.parse(JSON.stringify(DEMO_SEQUENCES[0]));
+  assert.equal(seq.stepsCount, 16);
+
+  // Record a pitched 16-Levels bassline note at step 0 (+5 st) and step 6 (-2 st)
+  seq = recordPadStepToSequence(seq, pad, 0, 0.92, { tuneSemitones: 5 });
+  seq = recordPadStepToSequence(seq, pad, 6, 0.85, { tuneSemitones: -2 });
+  const subTrack = seq.tracks.find((t: any) => t.padId === 'A16');
+  assert.ok(subTrack);
+  assert.equal(subTrack.stepTunes[0], 5);
+  assert.equal(subTrack.stepTunes[6], -2);
+
+  // Double sequence length 1 -> 2 bars (32 steps) and verify groove + pitch duplicated to Bar 2
+  const twoBar = doubleSequenceLength(seq);
+  assert.equal(twoBar.stepsCount, 32);
+  const subTwoBar = twoBar.tracks.find((t: any) => t.padId === 'A16');
+  assert.equal(subTwoBar?.steps.length, 32);
+  assert.equal(subTwoBar?.stepTunes?.[16], 5);
+  assert.equal(subTwoBar?.stepTunes?.[22], -2);
+
+  // Expand to 4 bars (64 steps) and shrink back to 1 bar
+  const fourBar = setSequenceBarLength(twoBar, 4);
+  assert.equal(fourBar.stepsCount, 64);
+  assert.equal(fourBar.tracks[0].steps.length, 64);
+  const oneBar = setSequenceBarLength(fourBar, 1);
+  assert.equal(oneBar.stepsCount, 16);
+});
+
+test('Transient Auto-Chop detects sharp drum attacks and Song Mode schedules multi-sequence chains', async () => {
+  const {
+    computeTransientSlices,
+    computeSongTotalBars,
+    createDefaultSongBlocks,
+  } = await import('./sequencerLogic');
+  const { computeSongSchedule } = await import('./wavExporter');
+
+  // Synthesize a peak array with 4 distinct sharp drum hits at bins 10, 45, 85, 130
+  const peaks = Array<number>(160).fill(0.05);
+  for (const hit of [10, 45, 85, 130]) {
+    peaks[hit] = 0.95;
+    peaks[hit + 1] = 0.65;
+    peaks[hit + 2] = 0.35;
+  }
+
+  const slices = computeTransientSlices(peaks, 0, 1, 0.6, 8);
+  assert.ok(slices.length >= 3 && slices.length <= 8);
+  assert.equal(slices[0].startNorm, 0);
+  assert.equal(slices[slices.length - 1].endNorm, 1);
+  for (let i = 1; i < slices.length; i++) {
+    assert.ok(slices[i].startNorm >= slices[i - 1].endNorm - 0.001);
+  }
+
+  const blocks = createDefaultSongBlocks(); // 2 + 1 + 1 = 4 bars
+  assert.equal(computeSongTotalBars(blocks, DEMO_SEQUENCES), 4);
+  const songSched = computeSongSchedule(blocks, DEMO_SEQUENCES, 120, 50);
+  assert.equal(songSched.totalBars, 4);
+  assert.equal(songSched.events.length, 64);
+  assert.equal(songSched.totalDurationSec, 8);
+});
+
+test('Chop Arranger randomizes, locks, swaps, mutates, and stamps rearranged chops into Sequencer', async () => {
+  const {
+    createLinearChopArrangement,
+    randomizeChopArrangement,
+    mutateChopArrangement,
+    swapChopSlots,
+    shiftChopArrangement,
+    applyChopArrangementToSequence,
+  } = await import('./chopArranger');
+  const { computeSampleSlices, createDefaultPadConfigs } = await import('./sequencerLogic');
+
+  // Deterministic PRNG for repeatable unit assertions
+  let seed = 42;
+  const rng = () => {
+    seed = (seed * 16807) % 2147483647;
+    return (seed - 1) / 2147483646;
+  };
+
+  const linear = createLinearChopArrangement(8, 8);
+  assert.deepEqual(
+    linear.map((s) => s.sliceIndex),
+    [0, 1, 2, 3, 4, 5, 6, 7]
+  );
+
+  // Lock slot 0 at slice 0, then randomize — slot 0 must stay locked
+  linear[0].locked = true;
+  const shuffled = randomizeChopArrangement(linear, 8, 'shuffle', rng);
+  assert.equal(shuffled[0].sliceIndex, 0);
+  assert.equal(shuffled[0].locked, true);
+  assert.notDeepEqual(
+    shuffled.map((s) => s.sliceIndex),
+    [0, 1, 2, 3, 4, 5, 6, 7]
+  );
+
+  // Swap slot 1 and slot 2
+  const swapped = swapChopSlots(shuffled, 1, 2);
+  assert.equal(swapped[1].sliceIndex, shuffled[2].sliceIndex);
+  assert.equal(swapped[2].sliceIndex, shuffled[1].sliceIndex);
+
+  // Rotate right by 1
+  const shifted = shiftChopArrangement(swapped, 1);
+  assert.equal(shifted[0].sliceIndex, swapped[7].sliceIndex);
+
+  // Mutate respects locked slots
+  const mutated = mutateChopArrangement(shuffled, 8, rng);
+  assert.equal(mutated[0].sliceIndex, 0);
+
+  // Reverse flip style generates reversed or pitched chops
+  const revFlip = randomizeChopArrangement(createLinearChopArrangement(8, 8), 8, 'reverseFlip', rng);
+  assert.ok(revFlip.some((s) => s.reverse || s.pitch !== 0));
+
+  // Stamp rearranged chops into SequencePattern using Bank C slice pads
+  const bankC = createDefaultPadConfigs().C;
+  const slices = computeSampleSlices(0, 1, 8);
+  const customSlots = createLinearChopArrangement(8, 8);
+  customSlots[0].sliceIndex = 3;
+  customSlots[0].pitch = 2;
+  customSlots[1].muted = true;
+  const stamped = applyChopArrangementToSequence(DEMO_SEQUENCES[0], customSlots, slices, bankC);
+  const c04Track = stamped.tracks.find((t) => t.padId === 'C04');
+  assert.ok(c04Track);
+  assert.ok(c04Track.steps[0] > 0);
+  assert.equal(c04Track.stepTunes?.[0], 2);
+});
+
+
+
