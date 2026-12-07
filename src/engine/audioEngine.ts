@@ -1296,6 +1296,72 @@ export class MpcAudioEngine {
     this.padBuffers.set(padId, decoded);
     return decoded;
   }
+
+  // -------------------------
+  // LIVE MASTER RECORDING (not loaded into a pad)
+  // -------------------------
+  private masterRecorder: MediaRecorder | null = null;
+  private masterChunks: Blob[] = [];
+
+  public isMasterRecording(): boolean {
+    return this.masterRecorder !== null;
+  }
+
+  public async startMasterRecording(): Promise<void> {
+    if (this.masterRecorder) throw new Error('Master recording already in progress.');
+    if (this.mediaRecorder) throw new Error('A pad recording is in progress. Stop it first.');
+    this.init();
+    if (!this.ctx) throw new Error('Audio engine not initialized');
+    if (
+      typeof this.ctx.createMediaStreamDestination !== 'function' ||
+      typeof MediaRecorder === 'undefined' ||
+      !this.compressor
+    ) {
+      throw new Error('Master recording is not supported in this browser.');
+    }
+    if (!this.resampleDest) {
+      this.resampleDest = this.ctx.createMediaStreamDestination();
+      this.compressor.connect(this.resampleDest);
+    }
+    this.masterChunks = [];
+    const recorder = new MediaRecorder(this.resampleDest.stream);
+    recorder.ondataavailable = (ev) => {
+      if (ev.data.size > 0) this.masterChunks.push(ev.data);
+    };
+    this.masterRecorder = recorder;
+    recorder.start();
+  }
+
+  /** Stops the master recording; resolves with the decoded audio. */
+  public async stopMasterRecording(): Promise<AudioBuffer> {
+    const recorder = this.masterRecorder;
+    if (!recorder || !this.ctx) throw new Error('No active master recording');
+    this.masterRecorder = null;
+    const blob = await new Promise<Blob>((resolve) => {
+      recorder.onstop = () => {
+        resolve(new Blob(this.masterChunks, { type: recorder.mimeType || 'audio/webm' }));
+      };
+      recorder.stop();
+    });
+    this.masterChunks = [];
+    const arrayBuffer = await blob.arrayBuffer();
+    return this.ctx.decodeAudioData(arrayBuffer);
+  }
+
+  /** Stops and throws away any in-flight master recording (e.g. on unmount). */
+  public discardMasterRecording(): void {
+    const recorder = this.masterRecorder;
+    this.masterRecorder = null;
+    this.masterChunks = [];
+    if (recorder && recorder.state !== 'inactive') {
+      recorder.ondataavailable = null;
+      try {
+        recorder.stop();
+      } catch {
+        /* ignore */
+      }
+    }
+  }
 }
 
 export const mpcAudio = new MpcAudioEngine();

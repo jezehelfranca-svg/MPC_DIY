@@ -79,6 +79,8 @@ import {
   renderChopFlipToWav,
   renderSequenceToWavBlob,
   renderSongToWavBlob,
+  encodeStereoPcmToWav,
+  buildLiveRecordingFilename,
 } from './engine/wavExporter';
 import { applyChopArrangementToSequence, type ChopSlot } from './engine/chopArranger';
 import { reorderSongBlocks } from './engine/flowLayout';
@@ -155,6 +157,12 @@ export default function App() {
   const [chordStepAdvance, setChordStepAdvance] = useState<1 | 2 | 4>(4);
   const [exportBars, setExportBars] = useState<1 | 2 | 4>(2);
   const [isExportingWav, setIsExportingWav] = useState(false);
+  const [resampleMuteSource, setResampleMuteSource] = useState(true);
+  const [isMasterRecording, setIsMasterRecording] = useState(false);
+  const [masterRecArmed, setMasterRecArmed] = useState(false);
+  const [masterRecStartOnBar, setMasterRecStartOnBar] = useState(true);
+  const [masterRecElapsedSec, setMasterRecElapsedSec] = useState(0);
+  const masterRecBusyRef = useRef(false);
   const [songBlocks, setSongBlocks] = useState<SongBlock[]>(() => createDefaultSongBlocks());
   const [songModePlaying, setSongModePlaying] = useState(false);
   const [activeSongBlockIndex, setActiveSongBlockIndex] = useState(0);
@@ -572,6 +580,89 @@ export default function App() {
     synthMuted,
     synthVolume,
   ]);
+
+  // Live master WAV recording
+  const beginMasterRecording = useCallback(async () => {
+    if (masterRecBusyRef.current || mpcAudio.isMasterRecording()) return;
+    masterRecBusyRef.current = true;
+    try {
+      ensureAudioReady();
+      await mpcAudio.startMasterRecording();
+      setMasterRecElapsedSec(0);
+      setIsMasterRecording(true);
+      notify('Recording master output... click Rec WAV again to stop and download.', 'info');
+    } catch (err: any) {
+      notify(err?.message || 'Could not start master recording.', 'error');
+    } finally {
+      masterRecBusyRef.current = false;
+    }
+  }, [ensureAudioReady, notify]);
+
+  const handleToggleMasterRecording = useCallback(async () => {
+    if (masterRecArmed) {
+      setMasterRecArmed(false);
+      notify('Rec WAV cancelled.', 'info');
+      return;
+    }
+    if (!isMasterRecording) {
+      if (masterRecStartOnBar && isPlayingRef.current) {
+        setMasterRecArmed(true);
+        notify('Rec WAV armed - starts at the next bar line.', 'info');
+      } else {
+        await beginMasterRecording();
+      }
+      return;
+    }
+    if (masterRecBusyRef.current) return;
+    masterRecBusyRef.current = true;
+    try {
+      const buf = await mpcAudio.stopMasterRecording();
+      setIsMasterRecording(false);
+      const left = buf.getChannelData(0);
+      const right = buf.numberOfChannels > 1 ? buf.getChannelData(1) : left;
+      const bytes = encodeStereoPcmToWav(left, right, buf.sampleRate);
+      const blob = new Blob([bytes.buffer as ArrayBuffer], { type: 'audio/wav' });
+      const filename = buildLiveRecordingFilename(bpmRef.current);
+      const url = URL.createObjectURL(blob);
+      const link = document.createElement('a');
+      link.href = url;
+      link.download = filename;
+      link.style.display = 'none';
+      document.body.appendChild(link);
+      link.click();
+      document.body.removeChild(link);
+      window.setTimeout(() => URL.revokeObjectURL(url), 4000);
+      notify(`Downloaded ${filename} (${buf.duration.toFixed(1)}s · ${Math.round(bytes.byteLength / 1024)} KB)`, 'success');
+    } catch (err: any) {
+      setIsMasterRecording(false);
+      notify(err?.message || 'Failed to save master recording.', 'error');
+    } finally {
+      masterRecBusyRef.current = false;
+    }
+  }, [beginMasterRecording, isMasterRecording, masterRecArmed, masterRecStartOnBar, notify]);
+
+  // Armed: begin at the next bar line while playing
+  useEffect(() => {
+    if (!masterRecArmed) return;
+    if (!isPlaying) {
+      setMasterRecArmed(false);
+      void beginMasterRecording();
+      return;
+    }
+    if (stackStepRef.current % 16 === 0) {
+      setMasterRecArmed(false);
+      void beginMasterRecording();
+    }
+  }, [currentStep, masterRecArmed, isPlaying, beginMasterRecording]);
+
+  useEffect(() => {
+    if (!isMasterRecording) return;
+    const t0 = Date.now();
+    const id = window.setInterval(() => setMasterRecElapsedSec((Date.now() - t0) / 1000), 250);
+    return () => window.clearInterval(id);
+  }, [isMasterRecording]);
+
+  useEffect(() => () => mpcAudio.discardMasterRecording(), []);
 
   const handleExportSongWav = useCallback(async () => {
     if (isExportingWav) return;
@@ -1375,6 +1466,93 @@ export default function App() {
     });
   }, []);
 
+  const handleResampleSequenceToPad = useCallback(
+    async (targetPadId: string) => {
+      if (isExportingWav) return;
+      setIsExportingWav(true);
+      try {
+        ensureAudioReady();
+        const seq = sequencesRef.current[activeSeqIndexRef.current];
+        const layers = resolveLayerStack(seq.id, liveLayersRef.current, sequencesRef.current).filter(
+          (l) => !l.isMain
+        );
+        const result = await renderSequenceToWavBlob({
+          sequence: seq,
+          layers,
+          bpm: bpmRef.current,
+          swing: swingRef.current,
+          bars: exportBars,
+          patch,
+          mirrorMode: mirrorModeRef.current,
+          drumVolume,
+          synthVolume,
+          masterVolume,
+          drumMuted,
+          synthMuted,
+          findPadById,
+          getLivePadBuffer: (padId) => mpcAudio.getPadBuffer(padId),
+        });
+        mpcAudio.setPadBuffer(targetPadId, result.buffer);
+        const cleanName = `RS ${seq.name}`.slice(0, 20);
+        handleUpdatePad(targetPadId, {
+          name: cleanName,
+          shortLabel: cleanName.toUpperCase().slice(0, 8),
+          recipeId: 'custom',
+          startNorm: 0,
+          endNorm: 1,
+          reverse: false,
+          tune: 0,
+          hasCustomSample: true,
+        });
+        setBufferRevision((r) => r + 1);
+        if (resampleMuteSource) {
+          // Mute the rendered sequence's tracks, except any track that plays the target pad
+          // (otherwise the new sample would be silenced too). Layer sequences are left untouched.
+          const seqId = seq.id;
+          setSequences((prev) =>
+            prev.map((sq) =>
+              sq.id === seqId
+                ? {
+                    ...sq,
+                    tracks: sq.tracks.map((t) =>
+                      t.type === 'pad' && t.padId === targetPadId ? t : { ...t, muted: true }
+                    ),
+                  }
+                : sq
+            )
+          );
+        }
+        setSelectedPadId(targetPadId);
+        setActiveScreen('sampler');
+        notify(
+          `Resampled "${seq.name}" (${result.durationSec}s) onto ${targetPadId}${
+            resampleMuteSource ? ' - source tracks muted' : ''
+          }.`,
+          'success'
+        );
+      } catch (err: any) {
+        notify(err?.message || 'Resample to pad failed.', 'error');
+      } finally {
+        setIsExportingWav(false);
+      }
+    },
+    [
+      drumMuted,
+      drumVolume,
+      ensureAudioReady,
+      exportBars,
+      findPadById,
+      handleUpdatePad,
+      isExportingWav,
+      masterVolume,
+      notify,
+      patch,
+      resampleMuteSource,
+      synthMuted,
+      synthVolume,
+    ]
+  );
+
   const handleUploadFile = useCallback(
     async (file: File) => {
       try {
@@ -2110,6 +2288,12 @@ export default function App() {
         onBpmChange={(nextBpm) => setBpm(nextBpm)}
         onSwingChange={(nextSwing) => setSwing(nextSwing)}
         onPanic={handlePanic}
+        isMasterRecording={isMasterRecording}
+        masterRecArmed={masterRecArmed}
+        masterRecElapsedSec={masterRecElapsedSec}
+        masterRecStartOnBar={masterRecStartOnBar}
+        onToggleMasterRecording={handleToggleMasterRecording}
+        onMasterRecStartOnBarChange={setMasterRecStartOnBar}
       />
 
       {/* Main Hardware Workstation Chassis */}
@@ -2255,6 +2439,11 @@ export default function App() {
                 }}
                 onExportBarsChange={setExportBars}
                 onExportWav={handleExportSequenceWav}
+                bankPads={padBanks[activeBank]}
+                selectedPadId={selectedPadId}
+                resampleMuteSource={resampleMuteSource}
+                onResampleMuteSourceChange={setResampleMuteSource}
+                onResampleToPad={handleResampleSequenceToPad}
                 onExportSongWav={handleExportSongWav}
                 onSelectSequence={(idx) => {
                   setSongModePlaying(false);

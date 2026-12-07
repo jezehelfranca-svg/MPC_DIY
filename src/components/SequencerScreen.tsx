@@ -23,6 +23,7 @@ import {
   resolveLayerStack,
   type LayerSlot,
   type PadAccentColor,
+  type PadConfig,
   type SequencePattern,
   type SongBlock,
 } from '../engine/sequencerLogic';
@@ -51,6 +52,11 @@ interface SequencerScreenProps {
   onSelectChordStepCursor: (stepIdx: number) => void;
   onExportBarsChange: (bars: 1 | 2 | 4) => void;
   onExportWav: () => void;
+  bankPads: PadConfig[];
+  selectedPadId: string;
+  resampleMuteSource: boolean;
+  onResampleMuteSourceChange: (v: boolean) => void;
+  onResampleToPad: (padId: string) => void;
   onExportSongWav: () => void;
   onSelectSequence: (idx: number) => void;
   onCreateBlankSequence: () => void;
@@ -101,6 +107,11 @@ export const SequencerScreen: React.FC<SequencerScreenProps> = ({
   chordStepAdvance,
   exportBars,
   isExportingWav,
+  bankPads,
+  selectedPadId,
+  resampleMuteSource,
+  onResampleMuteSourceChange,
+  onResampleToPad,
   songBlocks,
   songModePlaying,
   activeSongBlockIndex,
@@ -138,6 +149,13 @@ export const SequencerScreen: React.FC<SequencerScreenProps> = ({
 }) => {
   const [subView, setSubView] = useState<'grid' | 'song' | 'flow'>('grid');
   const [viewedBar, setViewedBar] = useState<number>(0);
+  const [resamplePadChoice, setResamplePadChoice] = useState<string | null>(null);
+  const resamplePadId =
+    resamplePadChoice && bankPads.some((p) => p.id === resamplePadChoice)
+      ? resamplePadChoice
+      : bankPads.some((p) => p.id === selectedPadId)
+        ? selectedPadId
+        : (bankPads[0]?.id ?? selectedPadId);
 
   const seq = sequences[activeSeqIndex] ?? sequences[0];
   const seqSteps = Math.max(16, seq.stepsCount || 16);
@@ -304,6 +322,37 @@ export const SequencerScreen: React.FC<SequencerScreenProps> = ({
                 <Download className="w-3.5 h-3.5" />
                 <span>{isExportingWav ? 'Rendering...' : 'Export WAV'}</span>
               </button>
+            </div>
+
+            <div className="flex items-center gap-1.5 bg-[#0d1018] border border-sky-500/40 rounded px-1.5 py-1">
+              <select
+                aria-label="Resample target pad"
+                value={resamplePadId}
+                onChange={(e) => setResamplePadChoice(e.target.value)}
+                className="bg-transparent font-mono text-[11px] text-sky-300 focus:outline-none cursor-pointer max-w-[110px]"
+              >
+                {bankPads.map((p) => (
+                  <option key={p.id} value={p.id} className="bg-[#0d1018] text-white">
+                    {p.id} {p.name}
+                  </option>
+                ))}
+              </select>
+              <button
+                type="button"
+                onClick={() => onResampleToPad(resamplePadId)}
+                disabled={isExportingWav}
+                className="px-2 py-1 rounded bg-sky-600 hover:bg-sky-500 disabled:opacity-50 text-white text-xs font-semibold whitespace-nowrap cursor-pointer"
+              >
+                Resample → Pad
+              </button>
+              <label className="flex items-center gap-1 text-[10px] text-sky-200 whitespace-nowrap cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={resampleMuteSource}
+                  onChange={(e) => onResampleMuteSourceChange(e.target.checked)}
+                />
+                <span>Mute source tracks after resample</span>
+              </label>
             </div>
 
             <button
