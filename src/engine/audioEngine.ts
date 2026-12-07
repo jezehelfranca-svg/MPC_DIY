@@ -3,6 +3,14 @@ import { DEFAULT_PATCH, sanitizePatch, type SynthPatch } from './patchDesigner';
 import { getPreviewPadBuffer, synthesizePadBuffer } from './sampleFactory';
 import type { PadConfig } from './sequencerLogic';
 
+import {
+  EMPTY_PERFORM_FX,
+  PerformFxChain,
+  tapeStopRate,
+  type PerformFxId,
+  type PerformFxValues,
+} from './performFx';
+
 const SILENT_WAV_URI =
   'data:audio/wav;base64,UklGRigAAABXQVZFZm10IBIAAAABAAEARKwAAIhYAQACABAAAABkYXRhAgAAAAEA';
 
@@ -49,6 +57,8 @@ export function encodePcmToWavDataUri(samples: Float32Array, sampleRate: number)
 
 interface ActiveSynthVoice {
   oscillators: OscillatorNode[];
+  /** Per-oscillator detune in cents before tape stop. */
+  detunes?: number[];
   filter: BiquadFilterNode;
   ampGain: GainNode;
   baseFreq: number;
@@ -63,6 +73,8 @@ interface ScheduledSynthVoice extends ActiveSynthVoice {
 interface ActivePadVoice {
   /** Audio time the voice starts (set for sequencer hits scheduled ahead). */
   startAt?: number;
+  /** Playback rate before tape stop is applied. */
+  baseRate?: number;
   source: AudioBufferSourceNode;
   gain: GainNode;
   filter: BiquadFilterNode;
@@ -145,6 +157,10 @@ export class MpcAudioEngine {
 
   private patch: SynthPatch = JSON.parse(JSON.stringify(DEFAULT_PATCH));
   private synthVoices = new Map<string, ActiveSynthVoice>();
+  private performFx: PerformFxChain | null = null;
+  private performGateTimer: number | null = null;
+  private tempoBpm = 90;
+  private tapeRate = 1;
   private scheduledSynthVoices = new Set<ScheduledSynthVoice>();
   private scheduledSynthByKey = new Map<string, ScheduledSynthVoice>();
   private keygroupVoices = new Map<string, ActivePadVoice>();
@@ -255,7 +271,11 @@ export class MpcAudioEngine {
       this.analyser.fftSize = 512;
       this.waveformData = new Float32Array(new ArrayBuffer(this.analyser.fftSize * 4));
 
-      this.masterGain.connect(this.compressor);
+      // Performance FX strip sits between the mix and the master compressor
+      this.performFx = new PerformFxChain(ctx);
+      this.performFx.setTempo(this.tempoBpm, 0);
+      this.masterGain.connect(this.performFx.input);
+      this.performFx.output.connect(this.compressor);
       this.compressor.connect(this.analyser);
       this.analyser.connect(ctx.destination);
 
@@ -635,7 +655,8 @@ export class MpcAudioEngine {
     source.buffer = buffer;
 
     const tuneSt = overrides?.tuneSemitones ?? pad.tune;
-    source.playbackRate.setValueAtTime(semitonesToPlaybackRate(tuneSt, pad.fineTune), now);
+    const baseRate = semitonesToPlaybackRate(tuneSt, pad.fineTune);
+    source.playbackRate.setValueAtTime(baseRate * this.tapeRate, now);
 
     const filter = this.ctx.createBiquadFilter();
     filter.type = 'lowpass';
@@ -671,6 +692,7 @@ export class MpcAudioEngine {
 
     const voiceRecord: ActivePadVoice = {
       startAt: now,
+      baseRate,
       source,
       gain,
       filter,
@@ -698,7 +720,7 @@ export class MpcAudioEngine {
       } catch (_) {}
     };
 
-    const effectiveRate = source.playbackRate.value;
+    const effectiveRate = baseRate * this.tapeRate;
     const realDuration = playDurSec / Math.max(0.15, effectiveRate);
     if (pad.triggerMode === 'oneshot' && !overrides?.keygroupNote) {
       const decayTime = Math.min(realDuration, Math.max(0.05, pad.decay));
@@ -884,13 +906,14 @@ export class MpcAudioEngine {
       const osc = this.ctx!.createOscillator();
       osc.type = baseWave;
       osc.frequency.setValueAtTime(bentFreq, now);
-      if (cents !== 0) osc.detune.setValueAtTime(cents, now);
+      const tapeCents = this.tapeRate < 1 ? 1200 * Math.log2(this.tapeRate) : 0;
+      if (cents !== 0 || tapeCents !== 0) osc.detune.setValueAtTime(cents + tapeCents, now);
       osc.connect(filter);
       osc.start(now);
       return osc;
     });
 
-    return { oscillators, filter, ampGain, baseFreq };
+    return { oscillators, filter, ampGain, baseFreq, detunes };
   }
 
   /**
@@ -1114,6 +1137,75 @@ export class MpcAudioEngine {
       this.activePadVoices.clear();
     }
     this.stopAumDrone(true);
+  }
+
+  // -------------------------
+  // PERFORMANCE FX STRIP
+  // -------------------------
+  public getPerformFx(): PerformFxValues {
+    return this.performFx ? this.performFx.getValues() : { ...EMPTY_PERFORM_FX, tapestop: 1 - this.tapeRate };
+  }
+
+  public setPerformFx(id: PerformFxId, value: number): void {
+    this.init();
+    if (!this.ctx || !this.performFx) return;
+    const now = this.ctx.currentTime;
+    this.performFx.set(id, value, now);
+    if (id === 'tapestop') this.applyTapeStop(value, now);
+    this.updatePerformGateTimer();
+  }
+
+  public resetPerformFx(): void {
+    if (!this.ctx || !this.performFx) return;
+    const now = this.ctx.currentTime;
+    this.performFx.reset(now);
+    this.applyTapeStop(0, now);
+    this.updatePerformGateTimer();
+  }
+
+  /** Keeps the dub delay and the stutter/cutter gates in tempo. */
+  public setTempo(bpm: number): void {
+    this.tempoBpm = Math.max(40, Math.min(240, bpm));
+    if (this.ctx && this.performFx) this.performFx.setTempo(this.tempoBpm, this.ctx.currentTime);
+  }
+
+  /** Audio time of the transport's first step, so FX gates line up with the beat. */
+  public setTransportAnchor(time: number): void {
+    this.performFx?.setAnchor(time);
+  }
+
+  private applyTapeStop(amount: number, now: number): void {
+    this.tapeRate = tapeStopRate(amount);
+    // Slower glide down than up, like a real deck spinning down
+    const tc = amount > 0 ? 0.12 : 0.04;
+    for (const v of this.activePadVoices) {
+      if (v.baseRate === undefined) continue;
+      try {
+        v.source.playbackRate.setTargetAtTime(v.baseRate * this.tapeRate, now, tc);
+      } catch (_) {}
+    }
+    const tapeCents = this.tapeRate < 1 ? 1200 * Math.log2(this.tapeRate) : 0;
+    for (const voice of [...this.synthVoices.values(), ...this.scheduledSynthVoices]) {
+      voice.oscillators.forEach((osc, i) => {
+        try {
+          osc.detune.setTargetAtTime((voice.detunes?.[i] ?? 0) + tapeCents, now, tc);
+        } catch (_) {}
+      });
+    }
+  }
+
+  private updatePerformGateTimer(): void {
+    const needs = !!this.performFx?.needsGateScheduling();
+    if (needs && this.performGateTimer === null) {
+      const tick = () => {
+        if (this.ctx && this.performFx) this.performFx.scheduleGates(this.ctx.currentTime + 0.12);
+      };
+      tick();
+      this.performGateTimer = window.setInterval(tick, 25);
+    } else if (!needs && this.performGateTimer !== null) {
+      window.clearInterval(this.performGateTimer);
+      this.performGateTimer = null;
+    }
   }
 
   // -------------------------

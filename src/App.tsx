@@ -209,6 +209,10 @@ export default function App() {
   activeSeqIndexRef.current = activeSeqIndex;
   const bpmRef = useRef(bpm);
   bpmRef.current = bpm;
+  // Dub delay and FX gates follow the tempo
+  useEffect(() => {
+    mpcAudio.setTempo(bpm);
+  }, [bpm]);
   const swingRef = useRef(swing);
   swingRef.current = swing;
   const metronomeRef = useRef(metronomeOn);
@@ -811,6 +815,8 @@ export default function App() {
     let cancelled = false;
     let stepIdx = stackStepRef.current;
     let gridTime = ctx.currentTime + START_OFFSET_SEC;
+    // Lock stutter/cutter gates to beat 1 of this run (only when starting from the top)
+    if (stepIdx === 0) mpcAudio.setTransportAnchor(gridTime);
 
     // Song position lives here while playing: the refs are rewritten from React state on
     // every render, and that state only catches up when a scheduled step actually sounds.

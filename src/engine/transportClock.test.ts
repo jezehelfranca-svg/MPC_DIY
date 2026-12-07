@@ -58,3 +58,31 @@ test('pruneTimeline keeps only recent entries', () => {
   ];
   assert.deepEqual(pruneTimeline(tl, 6, 2), [{ time: 5, localStep: 1 }]);
 });
+
+import { cutterPeriodBeats, dottedEighthSec, gateEdges, hpfCutoffHz, lpfCutoffHz, stutterPeriodBeats, tapeStopRate } from './performFx';
+
+test('perform FX knobs at 0 are transparent', () => {
+  assert.equal(lpfCutoffHz(0), 20000);
+  assert.equal(hpfCutoffHz(0), 20);
+  assert.equal(tapeStopRate(0), 1);
+  assert.equal(stutterPeriodBeats(0), 0);
+  assert.equal(cutterPeriodBeats(0), 0);
+});
+
+test('dub delay is a dotted eighth of the tempo', () => {
+  assert.equal(dottedEighthSec(120), 0.375);
+  assert.equal(dottedEighthSec(80), 0.5625);
+});
+
+test('stutter gate edges are locked to the transport anchor', () => {
+  // 120 BPM, 1/8 note gate (0.25 s), anchor at t=1
+  const edges = gateEdges(1, 1.5, 1, 120, 0.5, 0.5);
+  assert.deepEqual(edges, [
+    { time: 1, open: true },
+    { time: 1.125, open: false },
+    { time: 1.25, open: true },
+    { time: 1.375, open: false },
+  ]);
+  // Next window continues without duplicates
+  assert.deepEqual(gateEdges(1.5, 1.6, 1, 120, 0.5, 0.5), [{ time: 1.5, open: true }]);
+});
