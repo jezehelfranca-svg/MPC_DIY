@@ -799,8 +799,39 @@ export default function App() {
       return resolveLayerStack(active?.id, liveLayersRef.current, seqs);
     };
 
+    let pendingSongAdvance = false;
+    const advanceSongPass = () => {
+      if (songModePlayingRef.current && songBlocksRef.current.length > 0) {
+        const blocks = songBlocksRef.current;
+        const curBlockIdx = activeSongBlockIndexRef.current % blocks.length;
+        const curBlock = blocks[curBlockIdx];
+        const nextRep = activeSongRepeatRef.current + 1;
+        if (nextRep < Math.max(1, curBlock.repeats)) {
+          activeSongRepeatRef.current = nextRep;
+          setActiveSongRepeat(nextRep);
+        } else {
+          const nextBlockIdx = (curBlockIdx + 1) % blocks.length;
+          activeSongBlockIndexRef.current = nextBlockIdx;
+          setActiveSongBlockIndex(nextBlockIdx);
+          activeSongRepeatRef.current = 0;
+          setActiveSongRepeat(0);
+          const targetSeqIdx = sequencesRef.current.findIndex(
+            (s) => s.id === blocks[nextBlockIdx].seqId
+          );
+          if (targetSeqIdx >= 0) {
+            activeSeqIndexRef.current = targetSeqIdx;
+            setActiveSeqIndex(targetSeqIdx);
+          }
+        }
+      }
+    };
+
     const runStep = () => {
       if (cancelled) return;
+      if (pendingSongAdvance) {
+        pendingSongAdvance = false;
+        advanceSongPass();
+      }
       const stack = getPlayingStack();
       const stackSteps = getStackLengthSteps(stack);
       if (stepIdx >= stackSteps) stepIdx = 0;
@@ -880,29 +911,9 @@ export default function App() {
       let nextStep = stepIdx + 1;
       if (nextStep >= stackSteps) {
         nextStep = 0;
-        if (songModePlayingRef.current && songBlocksRef.current.length > 0) {
-          const blocks = songBlocksRef.current;
-          const curBlockIdx = activeSongBlockIndexRef.current % blocks.length;
-          const curBlock = blocks[curBlockIdx];
-          const nextRep = activeSongRepeatRef.current + 1;
-          if (nextRep < Math.max(1, curBlock.repeats)) {
-            activeSongRepeatRef.current = nextRep;
-            setActiveSongRepeat(nextRep);
-          } else {
-            const nextBlockIdx = (curBlockIdx + 1) % blocks.length;
-            activeSongBlockIndexRef.current = nextBlockIdx;
-            setActiveSongBlockIndex(nextBlockIdx);
-            activeSongRepeatRef.current = 0;
-            setActiveSongRepeat(0);
-            const targetSeqIdx = sequencesRef.current.findIndex(
-              (s) => s.id === blocks[nextBlockIdx].seqId
-            );
-            if (targetSeqIdx >= 0) {
-              activeSeqIndexRef.current = targetSeqIdx;
-              setActiveSeqIndex(targetSeqIdx);
-            }
-          }
-        }
+        // Move to the next pass/block when the next step actually sounds,
+        // so the playhead never pairs this pass's last step with the next pass.
+        pendingSongAdvance = true;
       }
 
       const baseMs = getStepDurationMs(bpmRef.current, 4);

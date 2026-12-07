@@ -179,6 +179,8 @@ export const SongFlowView: React.FC<SongFlowViewProps> = ({
     const el = viewportRef.current;
     if (!el) return;
     const onWheel = (e: WheelEvent) => {
+      // Let the node menu scroll its own contents
+      if ((e.target as HTMLElement | null)?.closest?.('[data-testid="flow-node-menu"]')) return;
       e.preventDefault();
       const rect = el.getBoundingClientRect();
       zoomBy(e.deltaY < 0 ? 1.1 : 1 / 1.1, e.clientX - rect.left, e.clientY - rect.top);
