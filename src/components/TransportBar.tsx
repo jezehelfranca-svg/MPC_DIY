@@ -125,16 +125,16 @@ export const TransportBar: React.FC<TransportBarProps> = ({
             aria-pressed={isMasterRecording || masterRecArmed}
             aria-label="Record master output to WAV"
             className={`px-2.5 py-2 rounded-md text-xs font-semibold flex items-center gap-1.5 transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
-              isMasterRecording
-                ? 'bg-rose-600 text-white animate-pulse'
-                : masterRecArmed
-                  ? 'bg-rose-900/60 text-rose-200 border border-rose-500/60 animate-pulse'
+              masterRecArmed
+                ? 'bg-rose-900/60 text-rose-200 border border-rose-500/60 animate-pulse'
+                : isMasterRecording
+                  ? 'bg-rose-600 text-white animate-pulse'
                   : 'bg-[#1c212e] hover:bg-[#2b1f28] text-rose-300 border border-[#3a2630]'
             }`}
           >
             <span aria-hidden="true">●</span>
             <span>
-              {isMasterRecording ? `Rec ${recClock}` : masterRecArmed ? 'Armed...' : 'Rec WAV'}
+              {masterRecArmed ? 'Armed...' : isMasterRecording ? `Rec ${recClock}` : 'Rec WAV'}
             </span>
           </button>
           <label className="flex items-center gap-1 text-[10px] text-[#9aa5ba] whitespace-nowrap shrink-0 cursor-pointer">

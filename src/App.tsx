@@ -167,6 +167,9 @@ export default function App() {
   const [masterRecStartOnBar, setMasterRecStartOnBar] = useState(true);
   const [masterRecElapsedSec, setMasterRecElapsedSec] = useState(0);
   const masterRecBusyRef = useRef(false);
+  // Audio-clock alignment of a live recording: when capture began and, for "start on next bar",
+  // the audio time of the downbeat the take is trimmed to (set by the sequencer scheduler).
+  const masterRecClockRef = useRef<{ start: number; waitForBar: boolean; barTime: number | null } | null>(null);
   const [songBlocks, setSongBlocks] = useState<SongBlock[]>(() => createDefaultSongBlocks());
   const [songModePlaying, setSongModePlaying] = useState(false);
   const [activeSongBlockIndex, setActiveSongBlockIndex] = useState(0);
@@ -603,45 +606,65 @@ export default function App() {
   ]);
 
   // Live master WAV recording
-  const beginMasterRecording = useCallback(async () => {
-    if (masterRecBusyRef.current || mpcAudio.isMasterRecording()) return;
-    masterRecBusyRef.current = true;
-    try {
-      ensureAudioReady();
-      await mpcAudio.startMasterRecording();
-      setMasterRecElapsedSec(0);
-      setIsMasterRecording(true);
-      notify('Recording master output... click Rec WAV again to stop and download.', 'info');
-    } catch (err: any) {
-      notify(err?.message || 'Could not start master recording.', 'error');
-    } finally {
-      masterRecBusyRef.current = false;
-    }
-  }, [ensureAudioReady, notify]);
+  const beginMasterRecording = useCallback(
+    async (waitForBar: boolean) => {
+      if (masterRecBusyRef.current || mpcAudio.isMasterRecording()) return;
+      masterRecBusyRef.current = true;
+      try {
+        ensureAudioReady();
+        // With "next bar", capture starts right away (pre-roll) and is trimmed to the downbeat's
+        // audio time later, so the first hit of the bar is never cut off.
+        const start = await mpcAudio.startMasterRecording();
+        masterRecClockRef.current = { start, waitForBar, barTime: null };
+        setMasterRecElapsedSec(0);
+        setIsMasterRecording(true);
+        setMasterRecArmed(waitForBar);
+        notify(
+          waitForBar
+            ? 'Rec WAV armed - the take starts at the next bar line.'
+            : 'Recording master output... click Rec WAV again to stop and download.',
+          'info'
+        );
+      } catch (err: any) {
+        masterRecClockRef.current = null;
+        setMasterRecArmed(false);
+        notify(err?.message || 'Could not start master recording.', 'error');
+      } finally {
+        masterRecBusyRef.current = false;
+      }
+    },
+    [ensureAudioReady, notify]
+  );
 
   const handleToggleMasterRecording = useCallback(async () => {
     if (masterRecArmed) {
+      // Cancel before the bar arrived: throw the pre-roll away
+      mpcAudio.discardMasterRecording();
+      masterRecClockRef.current = null;
       setMasterRecArmed(false);
+      setIsMasterRecording(false);
       notify('Rec WAV cancelled.', 'info');
       return;
     }
     if (!isMasterRecording) {
-      if (masterRecStartOnBar && isPlayingRef.current) {
-        setMasterRecArmed(true);
-        notify('Rec WAV armed - starts at the next bar line.', 'info');
-      } else {
-        await beginMasterRecording();
-      }
+      await beginMasterRecording(masterRecStartOnBar && isPlayingRef.current);
       return;
     }
     if (masterRecBusyRef.current) return;
     masterRecBusyRef.current = true;
     try {
-      const buf = await mpcAudio.stopMasterRecording();
+      const raw = await mpcAudio.stopMasterRecording();
       setIsMasterRecording(false);
-      const left = buf.getChannelData(0);
-      const right = buf.numberOfChannels > 1 ? buf.getChannelData(1) : left;
-      const bytes = encodeStereoPcmToWav(left, right, buf.sampleRate);
+      const clock = masterRecClockRef.current;
+      masterRecClockRef.current = null;
+      const trimSec = clock && clock.barTime !== null ? Math.max(0, clock.barTime - clock.start) : 0;
+      const skip = Math.min(raw.length, Math.round(trimSec * raw.sampleRate));
+      const leftAll = raw.getChannelData(0);
+      const rightAll = raw.numberOfChannels > 1 ? raw.getChannelData(1) : leftAll;
+      const left = leftAll.subarray(skip);
+      const right = rightAll.subarray(skip);
+      const durationSec = left.length / raw.sampleRate;
+      const bytes = encodeStereoPcmToWav(left, right, raw.sampleRate);
       const blob = new Blob([bytes.buffer as ArrayBuffer], { type: 'audio/wav' });
       const filename = buildLiveRecordingFilename(bpmRef.current);
       const url = URL.createObjectURL(blob);
@@ -653,7 +676,7 @@ export default function App() {
       link.click();
       document.body.removeChild(link);
       window.setTimeout(() => URL.revokeObjectURL(url), 4000);
-      notify(`Downloaded ${filename} (${buf.duration.toFixed(1)}s · ${Math.round(bytes.byteLength / 1024)} KB)`, 'success');
+      notify(`Downloaded ${filename} (${durationSec.toFixed(1)}s · ${Math.round(bytes.byteLength / 1024)} KB)`, 'success');
     } catch (err: any) {
       setIsMasterRecording(false);
       notify(err?.message || 'Failed to save master recording.', 'error');
@@ -662,26 +685,22 @@ export default function App() {
     }
   }, [beginMasterRecording, isMasterRecording, masterRecArmed, masterRecStartOnBar, notify]);
 
-  // Armed: begin at the next bar line while playing
+  // If playback stops while a take waits for its bar, start the take where it is
   useEffect(() => {
-    if (!masterRecArmed) return;
-    if (!isPlaying) {
+    const clock = masterRecClockRef.current;
+    if (!isPlaying && clock && clock.waitForBar && clock.barTime === null) {
+      clock.waitForBar = false;
       setMasterRecArmed(false);
-      void beginMasterRecording();
-      return;
     }
-    if (stackStepRef.current % 16 === 0) {
-      setMasterRecArmed(false);
-      void beginMasterRecording();
-    }
-  }, [currentStep, masterRecArmed, isPlaying, beginMasterRecording]);
+  }, [isPlaying]);
 
   useEffect(() => {
-    if (!isMasterRecording) return;
+    if (!isMasterRecording || masterRecArmed) return;
     const t0 = Date.now();
+    setMasterRecElapsedSec(0);
     const id = window.setInterval(() => setMasterRecElapsedSec((Date.now() - t0) / 1000), 250);
     return () => window.clearInterval(id);
-  }, [isMasterRecording]);
+  }, [isMasterRecording, masterRecArmed]);
 
   useEffect(() => () => mpcAudio.discardMasterRecording(), []);
 
@@ -1011,6 +1030,14 @@ export default function App() {
       recordTimelineRef.current.push({ time, localStep: activeLocal });
       const flashes: string[] = [];
 
+      // A take armed for "next bar" begins at the first downbeat scheduled after capture started
+      const recClock = masterRecClockRef.current;
+      if (!silent && recClock && recClock.waitForBar && recClock.barTime === null && thisStack % 16 === 0 && time > recClock.start) {
+        recClock.barTime = time;
+        recClock.waitForBar = false;
+        queueUi(time, () => setMasterRecArmed(false));
+      }
+
       if (silent) {
         let nextSilent = stepIdx + 1;
         if (nextSilent >= stackSteps) {
@@ -1095,9 +1122,11 @@ export default function App() {
       const stepSec = stepDurationSec(bpmRef.current);
       // Page slept for a long time (background tab): jump whole steps so the groove keeps its phase.
       if (gridTime < now - 2) {
-        const skip = Math.floor((now - gridTime) / stepSec);
+        let skip = Math.floor((now - gridTime) / stepSec);
         gridTime += skip * stepSec;
-        stepIdx += skip;
+        // Walk the skipped steps silently so loop wraps and song blocks advance as they would have
+        skip = Math.min(skip, 20000);
+        for (let i = 0; i < skip; i++) stepIdx = scheduleStep(gridTime, true);
       }
       while (isDue(gridTime, now)) {
         const playAt = stepPlayTime(gridTime, stepIdx, bpmRef.current, swingRef.current);

@@ -637,7 +637,8 @@ export class MpcAudioEngine {
     // Enforce choke group (e.g., Closed Hat chokes Open Hat, Slices choke each other)
     if (effectiveChokeGroup > 0) {
       for (const active of Array.from(this.activePadVoices)) {
-        if (active.chokeGroup === effectiveChokeGroup) {
+        // Only voices that start before this hit; a sequencer hit scheduled later chokes us instead
+        if (active.chokeGroup === effectiveChokeGroup && (active.startAt ?? 0) < startAt) {
           fadeOutAt(active.gain.gain, startAt, 0.018);
           try {
             active.source.stop(startAt + 0.025);
@@ -1307,7 +1308,8 @@ export class MpcAudioEngine {
     return this.masterRecorder !== null;
   }
 
-  public async startMasterRecording(): Promise<void> {
+  /** Starts recording the master output; resolves with the audio-clock time capture began. */
+  public async startMasterRecording(): Promise<number> {
     if (this.masterRecorder) throw new Error('Master recording already in progress.');
     if (this.mediaRecorder) throw new Error('A pad recording is in progress. Stop it first.');
     this.init();
@@ -1329,7 +1331,19 @@ export class MpcAudioEngine {
       if (ev.data.size > 0) this.masterChunks.push(ev.data);
     };
     this.masterRecorder = recorder;
-    recorder.start();
+    const ctx = this.ctx;
+    return new Promise<number>((resolve) => {
+      let done = false;
+      const finish = () => {
+        if (!done) {
+          done = true;
+          resolve(ctx.currentTime);
+        }
+      };
+      recorder.onstart = finish;
+      recorder.start();
+      window.setTimeout(finish, 500);
+    });
   }
 
   /** Stops the master recording; resolves with the decoded audio. */
