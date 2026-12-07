@@ -10,8 +10,12 @@ import type { ChopSlot } from './chopArranger';
 import {
   getChordGateSteps,
   getStepDurationMs,
+  getLayerStepIndex,
+  getStackLengthSteps,
   getSwingOffsetMs,
+  resolveLayerStack,
   type PadConfig,
+  type ResolvedLayer,
   type SampleSlice,
   type SequencePattern,
   type SongBlock,
@@ -23,16 +27,22 @@ export interface ScheduledStepTime {
   timeSec: number;
   stepDurationSec: number;
   sequence?: SequencePattern;
+  velocityScale?: number; // layer volume, defaults to 1
 }
 
 export function computeSequenceSchedule(
   seq: SequencePattern,
   bpm: number,
   swing: number,
-  bars = 2
+  bars = 2,
+  extraLayers: ResolvedLayer[] = []
 ): { events: ScheduledStepTime[]; loopDurationSec: number; totalDurationSec: number } {
   const safeBars = Math.max(1, Math.min(16, Math.floor(bars)));
-  const seqSteps = Math.max(16, seq.stepsCount || 16);
+  const stack: ResolvedLayer[] = [
+    { seq, volume: 1, isMain: true },
+    ...extraLayers.filter((l) => l.seq.id !== seq.id),
+  ];
+  const seqSteps = getStackLengthSteps(stack);
   const totalSteps = safeBars * 16;
   const baseStepSec = getStepDurationMs(bpm, 4) / 1000;
   const loopDurationSec = baseStepSec * seqSteps;
@@ -40,16 +50,18 @@ export function computeSequenceSchedule(
   const events: ScheduledStepTime[] = [];
   for (let globalStep = 0; globalStep < totalSteps; globalStep++) {
     const bar = Math.floor(globalStep / 16);
-    const stepIdx = globalStep % seqSteps;
-    const swingSec = getSwingOffsetMs(stepIdx, bpm, swing) / 1000;
+    const swingSec = getSwingOffsetMs(globalStep, bpm, swing) / 1000;
     const timeSec = globalStep * baseStepSec + swingSec;
-    events.push({
-      bar,
-      stepIdx,
-      timeSec,
-      stepDurationSec: baseStepSec,
-      sequence: seq,
-    });
+    for (const layer of stack) {
+      events.push({
+        bar,
+        stepIdx: getLayerStepIndex(globalStep, layer.seq),
+        timeSec,
+        stepDurationSec: baseStepSec,
+        sequence: layer.seq,
+        velocityScale: layer.volume,
+      });
+    }
   }
 
   return {
@@ -70,10 +82,11 @@ export function computeSongSchedule(
   let totalBars = 0;
 
   for (const blk of blocks) {
-    const seq = sequences.find((s) => s.id === blk.seqId);
-    if (!seq) continue;
+    const stack = resolveLayerStack(blk.seqId, blk.layers, sequences);
+    if (stack.length === 0) continue;
+    const seq = stack[0].seq;
     const repeats = Math.max(1, Math.min(8, Math.floor(blk.repeats)));
-    const seqSteps = Math.max(16, seq.stepsCount || 16);
+    const seqSteps = getStackLengthSteps(stack);
     const seqBars = Math.max(1, Math.round(seqSteps / 16));
     const useBpm = bpm || seq.bpm;
     const useSwing = swing ?? seq.swing;
@@ -82,13 +95,16 @@ export function computeSongSchedule(
     for (let r = 0; r < repeats; r++) {
       for (let stepIdx = 0; stepIdx < seqSteps; stepIdx++) {
         const swingSec = getSwingOffsetMs(stepIdx, useBpm, useSwing) / 1000;
-        events.push({
-          bar: totalBars + Math.floor(stepIdx / 16),
-          stepIdx,
-          timeSec: cursorSec + stepIdx * baseStepSec + swingSec,
-          stepDurationSec: baseStepSec,
-          sequence: seq,
-        });
+        for (const layer of stack) {
+          events.push({
+            bar: totalBars + Math.floor(stepIdx / 16),
+            stepIdx: getLayerStepIndex(stepIdx, layer.seq),
+            timeSec: cursorSec + stepIdx * baseStepSec + swingSec,
+            stepDurationSec: baseStepSec,
+            sequence: layer.seq,
+            velocityScale: layer.volume,
+          });
+        }
       }
       cursorSec += seqSteps * baseStepSec;
       totalBars += seqBars;
@@ -208,6 +224,7 @@ function cloneBufferForContext(ctx: BaseAudioContext, src: AudioBuffer, reverse:
 
 export interface RenderSequenceWavOptions {
   sequence: SequencePattern;
+  layers?: ResolvedLayer[]; // live layers that play together with the sequence
   bpm: number;
   swing: number;
   bars: number;
@@ -408,9 +425,11 @@ async function renderEventsToWavBlob(params: {
     const seq = ev.sequence;
     if (!seq) continue;
     const { stepIdx, timeSec, stepDurationSec } = ev;
+    const velScale = ev.velocityScale ?? 1;
+    if (velScale <= 0) continue;
     for (const track of seq.tracks) {
       if (track.muted) continue;
-      const vel = track.steps[stepIdx] || 0;
+      const vel = (track.steps[stepIdx] || 0) * velScale;
       if (vel <= 0) continue;
 
       if (track.type === 'pad' && track.padId) {
@@ -522,7 +541,8 @@ export async function renderSequenceToWavBlob(
     options.sequence,
     options.bpm,
     options.swing,
-    options.bars
+    options.bars,
+    options.layers ?? []
   );
   return renderEventsToWavBlob({
     events,

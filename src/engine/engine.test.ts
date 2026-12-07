@@ -329,3 +329,82 @@ test('Chop Arranger randomizes, locks, swaps, mutates, and stamps rearranged cho
 
 
 
+
+test('Layer stacks play sequences together, loop shorter layers, and merge down', async () => {
+  const {
+    resolveLayerStack,
+    getStackLengthSteps,
+    getLayerStepIndex,
+    toggleLayerSlot,
+    updateLayerSlot,
+    mergeLayerStack,
+    setSequenceBarLength,
+    computeSongTotalBars,
+  } = await import('./sequencerLogic');
+  const { computeSequenceSchedule, computeSongSchedule } = await import('./wavExporter');
+
+  const drums = DEMO_SEQUENCES[0]; // 1 bar, uses A01
+  const chords = setSequenceBarLength(DEMO_SEQUENCES[1], 4); // 4 bars
+  const trap = DEMO_SEQUENCES[2]; // 1 bar, also uses A01
+  const seqs = [drums, chords, trap];
+
+  // Toggle on/off and per-layer controls
+  let layers = toggleLayerSlot([], chords.id);
+  layers = toggleLayerSlot(layers, trap.id);
+  assert.deepEqual(layers.map((l) => l.seqId), [chords.id, trap.id]);
+  layers = updateLayerSlot(layers, trap.id, { volume: 5 });
+  assert.equal(layers[1].volume, 1.2); // clamped
+  assert.deepEqual(toggleLayerSlot(layers, chords.id).map((l) => l.seqId), [trap.id]);
+
+  // Main first, duplicates of main and muted layers dropped, missing ids ignored
+  const stack = resolveLayerStack(drums.id, [
+    { seqId: drums.id, muted: false, volume: 1 },
+    { seqId: chords.id, muted: false, volume: 0.5 },
+    { seqId: trap.id, muted: true, volume: 1 },
+    { seqId: 'gone', muted: false, volume: 1 },
+  ], seqs);
+  assert.deepEqual(stack.map((l) => l.seq.id), [drums.id, chords.id]);
+  assert.equal(stack[0].isMain, true);
+  assert.equal(stack[1].volume, 0.5);
+
+  // Longest layer sets the loop; the 1-bar layer repeats underneath
+  assert.equal(getStackLengthSteps(stack), 64);
+  assert.equal(getLayerStepIndex(37, drums), 5);
+  assert.equal(getLayerStepIndex(37, chords), 37);
+
+  // Sequence WAV schedule renders one event per layer per step
+  const sched = computeSequenceSchedule(drums, 120, 50, 4, stack.slice(1));
+  assert.equal(sched.events.length, 64 * 2);
+  assert.equal(sched.loopDurationSec, 8);
+  const chordEv = sched.events.find((e) => e.sequence === chords && e.stepIdx === 20);
+  assert.equal(chordEv?.velocityScale, 0.5);
+
+  // Song scenes: block length = longest layer
+  const blocks = [
+    { id: 'b1', seqId: drums.id, repeats: 1, layers: [{ seqId: chords.id, muted: false, volume: 1 }] },
+    { id: 'b2', seqId: trap.id, repeats: 2 },
+  ];
+  assert.equal(computeSongTotalBars(blocks, seqs), 4 + 2);
+  const song = computeSongSchedule(blocks, seqs, 120, 50);
+  assert.equal(song.totalBars, 6);
+  assert.equal(song.events.length, 64 * 2 + 32);
+  assert.equal(song.totalDurationSec, 12);
+
+  // Merge down: tiled to the longest layer, shared pads combined, volume baked in
+  const both = resolveLayerStack(drums.id, [{ seqId: trap.id, muted: false, volume: 0.5 }], seqs);
+  const merged = mergeLayerStack(both, { id: 'm', name: 'Merged' })!;
+  assert.equal(merged.stepsCount, 16);
+  const kickTracks = merged.tracks.filter((t) => t.padId === 'A01');
+  assert.equal(kickTracks.length, 1);
+  // drums kick hits step 0 at 1.0; trap kick adds step 6 at 0.9 * 0.5
+  assert.equal(kickTracks[0].steps[0], 1);
+  assert.equal(kickTracks[0].steps[6], 0.45);
+  assert.equal(kickTracks[0].steps[7], 0.82);
+  // Originals are untouched
+  assert.equal(drums.tracks[0].steps[6], 0);
+
+  const mergedLong = mergeLayerStack(stack)!;
+  assert.equal(mergedLong.stepsCount, 64);
+  const hat = mergedLong.tracks.find((t) => t.padId === 'A05')!;
+  assert.equal(hat.steps[16], hat.steps[0]); // 1-bar hat pattern tiled across 4 bars
+});

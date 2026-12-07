@@ -67,10 +67,21 @@ export interface SequencePattern {
   tracks: SequenceTrack[];
 }
 
+/**
+ * A sequence stacked on top of another one so they play together
+ * (MPC-style layering). Each layer loops at its own length.
+ */
+export interface LayerSlot {
+  seqId: string;
+  muted: boolean;
+  volume: number; // 0..1.2, scales every step velocity of the layer
+}
+
 export interface SongBlock {
   id: string;
-  seqId: string;
+  seqId: string; // main sequence of the block
   repeats: number; // 1..8
+  layers?: LayerSlot[]; // extra sequences that play together with seqId
 }
 
 /**
@@ -415,12 +426,174 @@ export function createDefaultSongBlocks(): SongBlock[] {
 export function computeSongTotalBars(blocks: SongBlock[], sequences: SequencePattern[]): number {
   let total = 0;
   for (const blk of blocks) {
-    const seq = sequences.find((s) => s.id === blk.seqId);
-    if (!seq) continue;
-    const seqBars = Math.max(1, Math.round((seq.stepsCount || 16) / 16));
-    total += seqBars * Math.max(1, Math.min(8, Math.floor(blk.repeats)));
+    const stack = resolveLayerStack(blk.seqId, blk.layers, sequences);
+    if (stack.length === 0) continue;
+    const blockBars = Math.max(1, Math.round(getStackLengthSteps(stack) / 16));
+    total += blockBars * Math.max(1, Math.min(8, Math.floor(blk.repeats)));
   }
   return total;
+}
+
+// ---------------------------------------------------------------------------
+// Sequence layering (layer stacks + song scenes)
+// ---------------------------------------------------------------------------
+
+export interface ResolvedLayer {
+  seq: SequencePattern;
+  volume: number;
+  isMain: boolean;
+}
+
+export function clampLayerVolume(volume: number): number {
+  if (!Number.isFinite(volume)) return 1;
+  return Math.max(0, Math.min(1.2, Number(volume.toFixed(2))));
+}
+
+/**
+ * Resolves a main sequence plus its layer slots into the list of sequences
+ * that should sound together. The main sequence always comes first; missing,
+ * muted, and duplicate layers are dropped.
+ */
+export function resolveLayerStack(
+  mainSeqId: string | null | undefined,
+  layers: LayerSlot[] | undefined,
+  sequences: SequencePattern[]
+): ResolvedLayer[] {
+  const out: ResolvedLayer[] = [];
+  const seen = new Set<string>();
+  const main = mainSeqId ? sequences.find((s) => s.id === mainSeqId) : undefined;
+  if (main) {
+    out.push({ seq: main, volume: 1, isMain: true });
+    seen.add(main.id);
+  }
+  for (const layer of layers || []) {
+    if (layer.muted || seen.has(layer.seqId)) continue;
+    const seq = sequences.find((s) => s.id === layer.seqId);
+    if (!seq) continue;
+    seen.add(seq.id);
+    out.push({ seq, volume: clampLayerVolume(layer.volume), isMain: false });
+  }
+  return out;
+}
+
+/** Length of a layer stack in steps: the longest layer decides. */
+export function getStackLengthSteps(stack: { seq: SequencePattern }[]): number {
+  let max = 16;
+  for (const layer of stack) {
+    max = Math.max(max, layer.seq.stepsCount || 16);
+  }
+  return max;
+}
+
+/** Which step of a layer plays at a given step of the stack (shorter layers loop). */
+export function getLayerStepIndex(stackStep: number, seq: SequencePattern): number {
+  const len = Math.max(16, seq.stepsCount || 16);
+  return ((Math.floor(stackStep) % len) + len) % len;
+}
+
+/** Adds the sequence as a layer, or removes it if it is already layered. */
+export function toggleLayerSlot(layers: LayerSlot[] | undefined, seqId: string): LayerSlot[] {
+  const list = layers || [];
+  if (list.some((l) => l.seqId === seqId)) {
+    return list.filter((l) => l.seqId !== seqId);
+  }
+  return [...list, { seqId, muted: false, volume: 1 }];
+}
+
+export function updateLayerSlot(
+  layers: LayerSlot[] | undefined,
+  seqId: string,
+  changes: Partial<Pick<LayerSlot, 'muted' | 'volume'>>
+): LayerSlot[] {
+  return (layers || []).map((l) =>
+    l.seqId === seqId
+      ? {
+          ...l,
+          ...changes,
+          ...(changes.volume !== undefined ? { volume: clampLayerVolume(changes.volume) } : {}),
+        }
+      : l
+  );
+}
+
+/** Drops layer slots that point at deleted sequences. */
+export function pruneLayerSlots(layers: LayerSlot[] | undefined, sequences: SequencePattern[]): LayerSlot[] {
+  return (layers || []).filter((l) => sequences.some((s) => s.id === l.seqId));
+}
+
+/**
+ * MPC "merge down": bakes every layer of a stack into one new sequence.
+ * The result is as long as the longest layer, shorter layers are tiled,
+ * velocities are scaled by layer volume, and pad tracks that hit the same
+ * pad are combined (loudest hit wins on a shared step).
+ */
+export function mergeLayerStack(
+  stack: ResolvedLayer[],
+  options: { id?: string; name?: string } = {}
+): SequencePattern | null {
+  if (stack.length === 0) return null;
+  const main = stack.find((l) => l.isMain)?.seq ?? stack[0].seq;
+  const rawLen = getStackLengthSteps(stack);
+  const totalSteps = rawLen <= 16 ? 16 : rawLen <= 32 ? 32 : 64;
+
+  const tracks: SequenceTrack[] = [];
+  const padTrackIdx = new Map<string, number>();
+
+  for (const layer of stack) {
+    const vol = clampLayerVolume(layer.volume);
+    for (const tr of layer.seq.tracks) {
+      if (tr.muted) continue;
+      const steps = resizeArrayTiled(tr.steps, totalSteps, 0).map((v) =>
+        v > 0 ? Math.max(0.01, Math.min(1, Number((v * vol).toFixed(2)))) : 0
+      );
+      if (vol <= 0 || !steps.some((v) => v > 0)) continue;
+      const stepTunes = tr.stepTunes ? resizeArrayTiled(tr.stepTunes, totalSteps, null) : undefined;
+      const stepCutoffs = tr.stepCutoffs ? resizeArrayTiled(tr.stepCutoffs, totalSteps, null) : undefined;
+      const stepChords = tr.stepChords
+        ? resizeArrayTiled<ChordStepEvent | null>(tr.stepChords, totalSteps, null)
+        : undefined;
+
+      if (tr.type === 'pad' && tr.padId && padTrackIdx.has(tr.padId)) {
+        const existing = tracks[padTrackIdx.get(tr.padId)!];
+        for (let i = 0; i < totalSteps; i++) {
+          if (steps[i] > existing.steps[i]) {
+            existing.steps[i] = steps[i];
+            if (stepTunes || existing.stepTunes) {
+              if (!existing.stepTunes) existing.stepTunes = Array<number | null>(totalSteps).fill(null);
+              existing.stepTunes[i] = stepTunes?.[i] ?? null;
+            }
+            if (stepCutoffs || existing.stepCutoffs) {
+              if (!existing.stepCutoffs) existing.stepCutoffs = Array<number | null>(totalSteps).fill(null);
+              existing.stepCutoffs[i] = stepCutoffs?.[i] ?? null;
+            }
+          }
+        }
+        continue;
+      }
+
+      const merged: SequenceTrack = {
+        ...tr,
+        id: `${layer.seq.id}-${tr.id}-m${tracks.length}`,
+        label: layer.isMain ? tr.label : `${tr.label} (${layer.seq.name})`,
+        muted: false,
+        steps,
+        ...(stepTunes ? { stepTunes } : {}),
+        ...(stepCutoffs ? { stepCutoffs } : {}),
+        ...(stepChords ? { stepChords } : {}),
+      };
+      if (tr.type === 'pad' && tr.padId) padTrackIdx.set(tr.padId, tracks.length);
+      tracks.push(merged);
+    }
+  }
+
+  return {
+    id: options.id ?? `seq-merge-${Date.now()}`,
+    name: options.name ?? `${main.name} (Merged)`,
+    bpm: main.bpm,
+    swing: main.swing,
+    stepsCount: totalSteps,
+    tracks,
+  };
 }
 
 export function getNextChordStepCursor(
