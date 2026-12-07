@@ -145,3 +145,14 @@ test('ninth chords never stack a harsh diatonic flat-9 on the root', async () =>
   assert.equal(minor9[4], 'Gm7');
   assert.equal(minor9[1], 'Dm7b5');
 });
+
+test('swing delays odd-step notes without shortening them', async () => {
+  const { generateArp, getArpPattern } = await import('./arpeggiator');
+  const pat = getArpPattern('upbeatStabs');
+  const voiced = [[60, 64, 67]];
+  const straight = generateArp(voiced, [4], pat, { swing: 0, seed: 1 });
+  const swung = generateArp(voiced, [4], pat, { swing: 0.5, seed: 1 });
+  const maxDur = (ev: { duration: number }[]) => Math.max(...ev.map((e) => e.duration));
+  assert.ok(Math.abs(maxDur(swung) - maxDur(straight)) < 1e-6, `${maxDur(swung)} vs ${maxDur(straight)}`);
+  for (const e of swung) assert.ok(e.time + e.duration <= 4 + 1e-9);
+});

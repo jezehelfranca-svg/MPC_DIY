@@ -193,7 +193,16 @@ export const HarmonyLabScreen: React.FC<HarmonyLabScreenProps> = ({ onNotify, en
 
   // ---- Scheduler sync -----------------------------------------------------
   useEffect(() => {
-    if (loopBeats <= 0) return;
+    if (loopBeats <= 0) {
+      // Empty progression: silence the loop instead of replaying stale notes.
+      scheduler.setParts([], 4);
+      if (scheduler.isPlaying()) {
+        scheduler.stop();
+        setPlaying(false);
+        setActiveSlot(-1);
+      }
+      return;
+    }
     const sp: SchedulerPart[] = PART_IDS.map((id) => ({
       part: id,
       notes: notesByPart[id],
@@ -214,6 +223,10 @@ export const HarmonyLabScreen: React.FC<HarmonyLabScreenProps> = ({ onNotify, en
 
   // ---- Playback -----------------------------------------------------------
   const startPlayback = useCallback(async () => {
+    if (loopBeats <= 0) {
+      onNotify('Add a chord to the progression first', 'info');
+      return;
+    }
     ensureAudioReady();
     const ctx = mpcAudio.ctx;
     if (!ctx) {
@@ -230,7 +243,7 @@ export const HarmonyLabScreen: React.FC<HarmonyLabScreenProps> = ({ onNotify, en
     scheduler.setBpm(bpm);
     scheduler.start();
     setPlaying(scheduler.isPlaying());
-  }, [ensureAudioReady, onNotify, scheduler, bpm]);
+  }, [ensureAudioReady, onNotify, scheduler, bpm, loopBeats]);
 
   const stopPlayback = useCallback(() => {
     scheduler.stop();
@@ -254,10 +267,13 @@ export const HarmonyLabScreen: React.FC<HarmonyLabScreenProps> = ({ onNotify, en
       const tag = t?.tagName;
       if (tag === 'INPUT' || tag === 'SELECT' || tag === 'TEXTAREA' || tag === 'BUTTON' || t?.isContentEditable) return;
       e.preventDefault();
+      // Capture phase + stopPropagation keeps the app's own Space handler (main sequencer) from also firing.
+      e.stopPropagation();
+      if (e.repeat) return;
       toggleRef.current();
     };
-    window.addEventListener('keydown', onKey);
-    return () => window.removeEventListener('keydown', onKey);
+    window.addEventListener('keydown', onKey, true);
+    return () => window.removeEventListener('keydown', onKey, true);
   }, []);
 
   // Playhead + active-slot polling.

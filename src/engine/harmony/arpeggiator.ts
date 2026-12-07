@@ -150,7 +150,7 @@ export function generateArp(
     const cycle = cycleFor(pattern.order, n, baseNotes.length);
     const steps = Math.floor(beats * division + 1e-9);
     let walk = 0;
-    const groups: { notes: NoteEvent[]; startStep: number; len: number }[] = [];
+    const groups: { notes: NoteEvent[]; startStep: number; len: number; onset: number }[] = [];
 
     for (let s = 0; s < steps; s++) {
       const rc = pattern.rhythm[s % pattern.rhythm.length];
@@ -185,11 +185,12 @@ export function generateArp(
         duration: 0,
         velocity: vel,
       }));
-      groups.push({ notes, startStep: s, len: 1 });
+      groups.push({ notes, startStep: s, len: 1, onset: t });
     }
 
     for (const g of groups) {
-      const endTime = chordStart + (g.startStep + g.len - 1) * stepLen + gate * stepLen;
+      // End follows the (swung/humanized) onset so swing keeps the gate length instead of shortening notes.
+      const endTime = g.onset + (g.len - 1) * stepLen + gate * stepLen;
       for (const note of g.notes) {
         let dur = endTime - note.time;
         dur = Math.min(dur, chordEnd - note.time);
