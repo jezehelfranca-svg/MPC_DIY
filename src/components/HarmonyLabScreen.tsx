@@ -1,0 +1,1063 @@
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { ArrowLeft, ArrowRight, Download, Dices, Play, Plus, Square, Trash2, X } from 'lucide-react';
+import { mpcAudio } from '../engine/audioEngine';
+import {
+  ARP_PATTERNS,
+  BASS_STYLES,
+  COLOR_TOKENS,
+  EXTENSIONS,
+  PITCH_NAMES_FLAT,
+  PITCH_NAMES_SHARP,
+  SCALES,
+  SCALE_LIST,
+  STYLES,
+  VOICING_STYLES,
+  colorChords,
+  diatonicChords,
+  generateArp,
+  generateBass,
+  generateProgression,
+  getArpPattern,
+  getStyle,
+  keyPrefersFlats,
+  pitchName,
+  resolveToken,
+  suggestNext,
+  voiceProgression,
+  type BassStyle,
+  type Chord,
+  type ChordExtension,
+  type InstrumentId,
+  type NoteEvent,
+  type PartId,
+  type VoicingStyle,
+} from '../engine/harmony';
+import { INSTRUMENTS } from '../engine/harmony/instruments';
+import { LoopScheduler, previewChord, type SchedulerPart } from '../engine/harmony/scheduler';
+import { DEFAULT_PROGRAMS, downloadMidi, writeMidiFile } from '../engine/harmony/midiFile';
+
+interface HarmonyLabScreenProps {
+  onNotify: (text: string, tone?: 'info' | 'success' | 'error') => void;
+  ensureAudioReady: () => boolean | void;
+}
+
+interface ProgItem {
+  id: number;
+  token: string;
+  beats: number;
+}
+
+interface PartState {
+  on: boolean;
+  instrument: InstrumentId;
+  volume: number;
+}
+
+const BEAT_CYCLE = [1, 2, 4, 8];
+const MAX_CHORDS = 16;
+const PART_LABEL: Record<PartId, string> = { chords: 'Chords', arp: 'Arp', bass: 'Bass' };
+const PART_COLOR: Record<PartId, string> = { chords: '#f43f5e', arp: '#f59e0b', bass: '#38bdf8' };
+const PART_CHANNEL: Record<PartId, number> = { chords: 0, arp: 1, bass: 2 };
+const PART_IDS: PartId[] = ['chords', 'arp', 'bass'];
+
+const selectCls =
+  'bg-[#0b0d12] border border-[#222836] rounded px-1.5 py-1 text-xs text-[#e8ecf4] focus:outline-none focus:border-rose-500 min-w-0';
+const btnCls =
+  'inline-flex items-center gap-1 px-2 py-1 rounded border border-[#222836] bg-[#141824] text-xs text-[#e8ecf4] hover:border-rose-500/60 hover:bg-[#1a2030] transition-colors';
+const panelCls = 'bg-[#0e1118] border border-[#222836] rounded-lg p-3 flex flex-col gap-2 min-w-0';
+const labelCls = 'text-[11px] text-[#8e9ab0] flex items-center gap-1.5';
+const headCls = 'text-[11px] uppercase tracking-wider text-[#8e9ab0] font-semibold';
+
+function pressedCls(on: boolean): string {
+  return on ? 'border-rose-500 bg-rose-500/15 text-rose-200' : '';
+}
+
+const EXT_LABEL: Record<string, string> = Object.fromEntries(EXTENSIONS.map((e) => [e.id, e.label]));
+
+function initialProgression(): { items: ProgItem[]; nextId: number } {
+  const style = getStyle('neoSoul');
+  const gen = generateProgression({
+    styleId: 'neoSoul',
+    length: 4,
+    seed: 1234,
+    keyRootPc: 0,
+    scaleId: 'minor',
+    extension: style.extension,
+  });
+  return {
+    items: gen.tokens.map((token, i) => ({ id: i + 1, token, beats: gen.beats[i] })),
+    nextId: gen.tokens.length + 1,
+  };
+}
+
+export const HarmonyLabScreen: React.FC<HarmonyLabScreenProps> = ({ onNotify, ensureAudioReady }) => {
+  const initial = useMemo(initialProgression, []);
+  const nextIdRef = useRef(initial.nextId);
+  const [progression, setProgression] = useState<ProgItem[]>(initial.items);
+  const [keyRootPc, setKeyRootPc] = useState(0);
+  const [scaleId, setScaleId] = useState('minor');
+  const [styleId, setStyleId] = useState('neoSoul');
+  const [fusionStyleId, setFusionStyleId] = useState('');
+  const [fusionMix, setFusionMix] = useState(0.5);
+  const [extension, setExtension] = useState<ChordExtension>(getStyle('neoSoul').extension);
+  const [bpm, setBpm] = useState(90);
+  const [seed, setSeed] = useState(1234);
+  const [genLength, setGenLength] = useState<4 | 8>(4);
+  const [followStyleKey, setFollowStyleKey] = useState(false);
+  const [voicingStyle, setVoicingStyle] = useState<VoicingStyle>('close');
+  const [centerMidi, setCenterMidi] = useState(60);
+  const [voiceLeading, setVoiceLeading] = useState(true);
+  const [arpPatternId, setArpPatternId] = useState(ARP_PATTERNS[0].id);
+  const [arpRate, setArpRate] = useState<number | null>(null);
+  const [arpGate, setArpGate] = useState<number | null>(null);
+  const [swing, setSwing] = useState(0);
+  const [humanize, setHumanize] = useState(0);
+  const [bassStyle, setBassStyle] = useState<BassStyle>('sustain');
+  const [parts, setParts] = useState<Record<PartId, PartState>>({
+    chords: { on: true, instrument: 'pad', volume: 0.7 },
+    arp: { on: true, instrument: 'pluck', volume: 0.6 },
+    bass: { on: true, instrument: 'subBass', volume: 0.8 },
+  });
+  const [playing, setPlaying] = useState(false);
+  const [activeSlot, setActiveSlot] = useState(-1);
+
+  const schedulerRef = useRef<LoopScheduler | null>(null);
+  if (!schedulerRef.current) {
+    schedulerRef.current = new LoopScheduler(
+      () => mpcAudio.ctx,
+      () => mpcAudio.getSynthInput()
+    );
+  }
+  const scheduler = schedulerRef.current;
+  const playheadRef = useRef<SVGLineElement | null>(null);
+
+  const style = getStyle(styleId);
+  const flats = keyPrefersFlats(keyRootPc, scaleId);
+  const keyName = pitchName(keyRootPc, flats);
+
+  // ---- Derived data -------------------------------------------------------
+  const chords: Chord[] = useMemo(
+    () => progression.map((p) => resolveToken(p.token, keyRootPc, scaleId, extension)),
+    [progression, keyRootPc, scaleId, extension]
+  );
+  const beats = useMemo(() => progression.map((p) => p.beats), [progression]);
+  const loopBeats = useMemo(() => beats.reduce((a, b) => a + b, 0), [beats]);
+  const starts = useMemo(() => {
+    let acc = 0;
+    return beats.map((b) => {
+      const s = acc;
+      acc += b;
+      return s;
+    });
+  }, [beats]);
+  const voiced = useMemo(
+    () => voiceProgression(chords, voicingStyle, centerMidi, voiceLeading),
+    [chords, voicingStyle, centerMidi, voiceLeading]
+  );
+  const chordNotes: NoteEvent[] = useMemo(
+    () =>
+      voiced.flatMap((v, i) => v.map((midi) => ({ midi, time: starts[i], duration: beats[i], velocity: 0.6 }))),
+    [voiced, starts, beats]
+  );
+  const arpNotes: NoteEvent[] = useMemo(
+    () =>
+      generateArp(voiced, beats, getArpPattern(arpPatternId), {
+        rateOverride: arpRate ?? undefined,
+        gate: arpGate ?? undefined,
+        swing,
+        humanize,
+        seed,
+      }),
+    [voiced, beats, arpPatternId, arpRate, arpGate, swing, humanize, seed]
+  );
+  const bassNotes: NoteEvent[] = useMemo(
+    () => generateBass(chords, beats, bassStyle, { seed }),
+    [chords, beats, bassStyle, seed]
+  );
+  const notesByPart: Record<PartId, NoteEvent[]> = useMemo(
+    () => ({ chords: chordNotes, arp: arpNotes, bass: bassNotes }),
+    [chordNotes, arpNotes, bassNotes]
+  );
+
+  const diatonic = useMemo(() => diatonicChords(keyRootPc, scaleId, extension), [keyRootPc, scaleId, extension]);
+  const color = useMemo(() => colorChords(keyRootPc, scaleId, extension), [keyRootPc, scaleId, extension]);
+  const suggestions = useMemo(
+    () =>
+      suggestNext(
+        progression.map((p) => p.token),
+        styleId,
+        { fusionStyleId: fusionStyleId || undefined, fusionMix }
+      ).map((s) => ({ ...s, chord: resolveToken(s.token, keyRootPc, scaleId, extension) })),
+    [progression, styleId, fusionStyleId, fusionMix, keyRootPc, scaleId, extension]
+  );
+
+  // ---- Scheduler sync -----------------------------------------------------
+  useEffect(() => {
+    if (loopBeats <= 0) {
+      // Empty progression: silence the loop instead of replaying stale notes.
+      scheduler.setParts([], 4);
+      if (scheduler.isPlaying()) {
+        scheduler.stop();
+        setPlaying(false);
+        setActiveSlot(-1);
+      }
+      return;
+    }
+    const sp: SchedulerPart[] = PART_IDS.map((id) => ({
+      part: id,
+      notes: notesByPart[id],
+      instrument: parts[id].instrument,
+      volume: parts[id].volume,
+      muted: !parts[id].on,
+    }));
+    scheduler.setParts(sp, loopBeats);
+  }, [scheduler, notesByPart, parts, loopBeats]);
+
+  useEffect(() => {
+    scheduler.setBpm(bpm);
+  }, [scheduler, bpm]);
+
+  useEffect(() => {
+    return () => scheduler.stop();
+  }, [scheduler]);
+
+  // ---- Playback -----------------------------------------------------------
+  const startPlayback = useCallback(async () => {
+    if (loopBeats <= 0) {
+      onNotify('Add a chord to the progression first', 'info');
+      return;
+    }
+    ensureAudioReady();
+    const ctx = mpcAudio.ctx;
+    if (!ctx) {
+      onNotify('Audio is not available yet', 'error');
+      return;
+    }
+    if (ctx.state === 'suspended') {
+      try {
+        await ctx.resume();
+      } catch {
+        /* ignore */
+      }
+    }
+    scheduler.setBpm(bpm);
+    scheduler.start();
+    setPlaying(scheduler.isPlaying());
+  }, [ensureAudioReady, onNotify, scheduler, bpm, loopBeats]);
+
+  const stopPlayback = useCallback(() => {
+    scheduler.stop();
+    setPlaying(false);
+    setActiveSlot(-1);
+    if (playheadRef.current) playheadRef.current.setAttribute('x1', '0%');
+    if (playheadRef.current) playheadRef.current.setAttribute('x2', '0%');
+  }, [scheduler]);
+
+  const togglePlayback = useCallback(() => {
+    if (scheduler.isPlaying()) stopPlayback();
+    else void startPlayback();
+  }, [scheduler, startPlayback, stopPlayback]);
+
+  const toggleRef = useRef(togglePlayback);
+  toggleRef.current = togglePlayback;
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.code !== 'Space' && e.key !== ' ') return;
+      const t = e.target as HTMLElement | null;
+      const tag = t?.tagName;
+      if (tag === 'INPUT' || tag === 'SELECT' || tag === 'TEXTAREA' || tag === 'BUTTON' || t?.isContentEditable) return;
+      e.preventDefault();
+      // Capture phase + stopPropagation keeps the app's own Space handler (main sequencer) from also firing.
+      e.stopPropagation();
+      if (e.repeat) return;
+      toggleRef.current();
+    };
+    window.addEventListener('keydown', onKey, true);
+    return () => window.removeEventListener('keydown', onKey, true);
+  }, []);
+
+  // Playhead + active-slot polling.
+  const startsRef = useRef(starts);
+  startsRef.current = starts;
+  const loopRef = useRef(loopBeats);
+  loopRef.current = loopBeats;
+  useEffect(() => {
+    if (!playing) return;
+    let raf = 0;
+    let last = -2;
+    const tick = () => {
+      if (!scheduler.isPlaying()) {
+        setPlaying(false);
+        setActiveSlot(-1);
+        return;
+      }
+      const pos = scheduler.getPositionBeats();
+      const pct = `${(pos / Math.max(1, loopRef.current)) * 100}%`;
+      const ph = playheadRef.current;
+      if (ph) {
+        ph.setAttribute('x1', pct);
+        ph.setAttribute('x2', pct);
+      }
+      const st = startsRef.current;
+      let idx = 0;
+      for (let i = 0; i < st.length; i++) if (pos >= st[i]) idx = i;
+      if (idx !== last) {
+        last = idx;
+        setActiveSlot(idx);
+      }
+      raf = requestAnimationFrame(tick);
+    };
+    raf = requestAnimationFrame(tick);
+    return () => cancelAnimationFrame(raf);
+  }, [playing, scheduler]);
+
+  // ---- Audition -----------------------------------------------------------
+  const auditionMidis = useCallback(
+    async (midis: number[]) => {
+      ensureAudioReady();
+      const ctx = mpcAudio.ctx;
+      const dest = mpcAudio.getSynthInput();
+      if (!ctx || !dest || midis.length === 0) return;
+      if (ctx.state === 'suspended') {
+        try {
+          await ctx.resume();
+        } catch {
+          /* ignore */
+        }
+      }
+      previewChord(ctx, dest, parts.chords.instrument, midis, 1.2, 0.7);
+    },
+    [ensureAudioReady, parts.chords.instrument]
+  );
+
+  const auditionChord = useCallback(
+    (chord: Chord) => {
+      void auditionMidis(voiceProgression([chord], voicingStyle, centerMidi, false)[0]);
+    },
+    [auditionMidis, voicingStyle, centerMidi]
+  );
+
+  // ---- Progression editing ------------------------------------------------
+  const addToken = useCallback(
+    (token: string) => {
+      setProgression((prev) => {
+        if (prev.length >= MAX_CHORDS) {
+          onNotify(`Progression is limited to ${MAX_CHORDS} chords`, 'info');
+          return prev;
+        }
+        return [...prev, { id: nextIdRef.current++, token, beats: style.beatsPerChord }];
+      });
+    },
+    [onNotify, style.beatsPerChord]
+  );
+
+  const cycleBeats = (id: number) =>
+    setProgression((prev) =>
+      prev.map((p) => (p.id === id ? { ...p, beats: BEAT_CYCLE[(BEAT_CYCLE.indexOf(p.beats) + 1) % BEAT_CYCLE.length] } : p))
+    );
+  const moveSlot = (idx: number, dir: -1 | 1) =>
+    setProgression((prev) => {
+      const j = idx + dir;
+      if (j < 0 || j >= prev.length) return prev;
+      const next = [...prev];
+      [next[idx], next[j]] = [next[j], next[idx]];
+      return next;
+    });
+  const removeSlot = (id: number) => setProgression((prev) => prev.filter((p) => p.id !== id));
+
+  const generate = () => {
+    const newSeed = Math.floor(Math.random() * 1_000_000_000);
+    const scale = followStyleKey ? style.preferredScale : scaleId;
+    if (followStyleKey) setScaleId(scale);
+    const gen = generateProgression({
+      styleId,
+      length: genLength,
+      seed: newSeed,
+      keyRootPc,
+      scaleId: scale,
+      extension,
+      fusionStyleId: fusionStyleId || undefined,
+      fusionMix,
+    });
+    setSeed(newSeed);
+    setProgression(gen.tokens.map((token, i) => ({ id: nextIdRef.current++, token, beats: gen.beats[i] })));
+  };
+
+  const changeStyle = (id: string) => {
+    setStyleId(id);
+    const s = getStyle(id);
+    setBpm((b) => Math.min(180, Math.max(60, b < s.bpmRange[0] || b > s.bpmRange[1] ? Math.round((s.bpmRange[0] + s.bpmRange[1]) / 2) : b)));
+  };
+
+  // ---- Export -------------------------------------------------------------
+  const exportMidi = (only?: PartId) => {
+    const ids = (only ? [only] : PART_IDS).filter((id) => only || parts[id].on);
+    if (ids.length === 0) {
+      onNotify('Turn on at least one part to export', 'error');
+      return;
+    }
+    const bytes = writeMidiFile({
+      bpm,
+      tracks: ids.map((id) => ({
+        name: PART_LABEL[id],
+        channel: PART_CHANNEL[id],
+        program: DEFAULT_PROGRAMS[id],
+        notes: notesByPart[id],
+      })),
+    });
+    const suffix = only ? `-${only}` : '';
+    const filename = `harmony-lab-${keyName}-${scaleId}-${styleId}-${bpm}bpm${suffix}.mid`;
+    downloadMidi(bytes, filename);
+    onNotify(`Exported ${filename}`, 'success');
+  };
+
+  const setPart = (id: PartId, patch: Partial<PartState>) =>
+    setParts((prev) => ({ ...prev, [id]: { ...prev[id], ...patch } }));
+
+  const arpPattern = getArpPattern(arpPatternId);
+  const arpCategories = useMemo(() => {
+    const map = new Map<string, typeof ARP_PATTERNS>();
+    for (const p of ARP_PATTERNS) {
+      const list = map.get(p.category) ?? [];
+      list.push(p);
+      map.set(p.category, list);
+    }
+    return [...map.entries()];
+  }, []);
+  const noteNames = flats ? PITCH_NAMES_FLAT : PITCH_NAMES_SHARP;
+
+  return (
+    <div className="flex flex-col gap-3 text-[#e8ecf4]" data-testid="harmony-lab">
+      {/* 1. Header bar */}
+      <div className={`${panelCls} gap-3`}>
+        <div className="flex flex-wrap items-end gap-x-3 gap-y-2">
+          <h2 className="text-sm font-semibold tracking-wide mr-1 self-center">Harmony Lab</h2>
+          <label className={`${labelCls} flex-col !items-start`}>
+            Key
+            <select
+              className={selectCls}
+              value={keyRootPc}
+              onChange={(e) => setKeyRootPc(Number(e.target.value))}
+              aria-label="Key"
+            >
+              {Array.from({ length: 12 }, (_, pc) => (
+                <option key={pc} value={pc}>
+                  {pitchName(pc, keyPrefersFlats(pc, scaleId))}
+                </option>
+              ))}
+            </select>
+          </label>
+          <label className={`${labelCls} flex-col !items-start`}>
+            Scale
+            <select
+              className={selectCls}
+              value={scaleId}
+              onChange={(e) => setScaleId(e.target.value)}
+              aria-label="Scale"
+              title={SCALES[scaleId]?.mood}
+            >
+              {SCALE_LIST.map((s) => (
+                <option key={s.id} value={s.id} title={s.mood}>
+                  {s.name}
+                </option>
+              ))}
+            </select>
+          </label>
+          <label className={`${labelCls} flex-col !items-start`}>
+            Style
+            <select
+              className={selectCls}
+              value={styleId}
+              onChange={(e) => changeStyle(e.target.value)}
+              aria-label="Style"
+              title={style.description}
+            >
+              {STYLES.map((s) => (
+                <option key={s.id} value={s.id} title={s.description}>
+                  {s.name}
+                </option>
+              ))}
+            </select>
+          </label>
+          <label className={`${labelCls} flex-col !items-start`}>
+            Fuse with
+            <select
+              className={selectCls}
+              value={fusionStyleId}
+              onChange={(e) => setFusionStyleId(e.target.value)}
+              aria-label="Fuse with"
+            >
+              <option value="">None</option>
+              {STYLES.filter((s) => s.id !== styleId).map((s) => (
+                <option key={s.id} value={s.id}>
+                  {s.name}
+                </option>
+              ))}
+            </select>
+          </label>
+          {fusionStyleId && (
+            <label className={`${labelCls} flex-col !items-start`}>
+              Mix {Math.round(fusionMix * 100)}%
+              <input
+                type="range"
+                min={0}
+                max={1}
+                step={0.05}
+                value={fusionMix}
+                onChange={(e) => setFusionMix(Number(e.target.value))}
+                aria-label="Fusion mix"
+                className="w-24 accent-rose-500"
+              />
+            </label>
+          )}
+          <label className={`${labelCls} flex-col !items-start`}>
+            BPM
+            <span className="flex items-center gap-1.5">
+              <input
+                type="range"
+                min={60}
+                max={180}
+                value={bpm}
+                onChange={(e) => setBpm(Number(e.target.value))}
+                aria-label="BPM slider"
+                className="w-24 accent-rose-500"
+              />
+              <input
+                type="number"
+                min={60}
+                max={180}
+                value={bpm}
+                onChange={(e) => setBpm(Math.min(180, Math.max(60, Number(e.target.value) || 90)))}
+                aria-label="BPM"
+                className={`${selectCls} w-14`}
+              />
+            </span>
+          </label>
+        </div>
+        <div className="flex flex-wrap items-center gap-2">
+          <button
+            type="button"
+            data-testid="harmony-play"
+            onClick={togglePlayback}
+            aria-pressed={playing}
+            aria-label={playing ? 'Stop' : 'Play'}
+            className={`${btnCls} ${playing ? 'border-rose-500 bg-rose-500/20 text-rose-200' : 'bg-rose-500/10 border-rose-500/50'} px-3`}
+          >
+            {playing ? <Square size={13} /> : <Play size={13} />}
+            {playing ? 'Stop' : 'Play'}
+          </button>
+          <button type="button" data-testid="harmony-generate" onClick={generate} className={btnCls}>
+            <Dices size={13} /> Generate
+          </button>
+          <div className="inline-flex" role="group" aria-label="Generated length">
+            {([4, 8] as const).map((n) => (
+              <button
+                key={n}
+                type="button"
+                aria-pressed={genLength === n}
+                onClick={() => setGenLength(n)}
+                className={`${btnCls} ${n === 4 ? 'rounded-r-none' : 'rounded-l-none -ml-px'} ${pressedCls(genLength === n)}`}
+              >
+                {n}
+              </button>
+            ))}
+          </div>
+          <label className={labelCls}>
+            <input
+              type="checkbox"
+              checked={followStyleKey}
+              onChange={(e) => setFollowStyleKey(e.target.checked)}
+              className="accent-rose-500"
+            />
+            Follow style key
+          </label>
+          <button type="button" data-testid="harmony-export" onClick={() => exportMidi()} className={`${btnCls} ml-auto`}>
+            <Download size={13} /> Export MIDI
+          </button>
+        </div>
+        <p className="text-[11px] text-[#8e9ab0]">
+          {style.description} <span className="text-[#5d687e]">· {SCALES[scaleId]?.mood}</span>
+        </p>
+      </div>
+
+      {/* 2. Chord palette */}
+      <div className={panelCls}>
+        <div className="flex flex-wrap items-center gap-2">
+          <span className={headCls}>Chord palette</span>
+          <div className="inline-flex flex-wrap" role="group" aria-label="Chord extension">
+            {EXTENSIONS.map((ext) => (
+              <button
+                key={ext.id}
+                type="button"
+                aria-pressed={extension === ext.id}
+                onClick={() => setExtension(ext.id)}
+                className={`${btnCls} rounded-none first:rounded-l last:rounded-r -ml-px first:ml-0 ${pressedCls(extension === ext.id)}`}
+              >
+                {ext.label}
+              </button>
+            ))}
+          </div>
+        </div>
+        <PaletteRow
+          label={`Diatonic (${EXT_LABEL[extension]})`}
+          chords={diatonic}
+          tokens={diatonic.map((_, i) => String(i + 1))}
+          onAudition={auditionChord}
+          onAdd={addToken}
+        />
+        <PaletteRow
+          label="Color"
+          chords={color}
+          tokens={[...COLOR_TOKENS]}
+          onAudition={auditionChord}
+          onAdd={addToken}
+          accent
+        />
+      </div>
+
+      {/* 3. Suggestions */}
+      <div className={panelCls}>
+        <span className={headCls}>Next chord ideas</span>
+        <div className="flex flex-wrap gap-1.5">
+          {suggestions.map((s) => (
+            <button
+              key={s.token}
+              type="button"
+              onClick={() => addToken(s.token)}
+              aria-label={`Add ${s.chord.symbol}, ${Math.round(s.weight * 100)} percent`}
+              className={`${btnCls} gap-1.5`}
+            >
+              <span className="font-semibold">{s.chord.symbol}</span>
+              <span className="text-[#8e9ab0]">{s.chord.roman}</span>
+              <span className="text-amber-400">{Math.round(s.weight * 100)}%</span>
+            </button>
+          ))}
+        </div>
+      </div>
+
+      {/* 4. Timeline */}
+      <div className={panelCls}>
+        <div className="flex items-center gap-2">
+          <span className={headCls}>
+            Progression · {progression.length} chords · {loopBeats} beats
+          </span>
+          <button
+            type="button"
+            onClick={() => {
+              setProgression([]);
+              stopPlayback();
+            }}
+            className={`${btnCls} ml-auto`}
+          >
+            <Trash2 size={12} /> Clear
+          </button>
+        </div>
+        <div className="flex flex-wrap gap-1.5" data-testid="harmony-timeline">
+          {progression.length === 0 && (
+            <p className="text-xs text-[#8e9ab0]">Empty. Add chords from the palette or press Generate.</p>
+          )}
+          {progression.map((item, i) => {
+            const chord = chords[i];
+            const active = playing && activeSlot === i;
+            return (
+              <div
+                key={item.id}
+                data-testid="harmony-slot"
+                style={{ flex: `${item.beats} 1 ${item.beats * 28 + 70}px` }}
+                className={`min-w-[88px] rounded-lg border p-1.5 flex flex-col gap-1 transition-colors ${
+                  active ? 'border-rose-500 bg-rose-500/15' : 'border-[#222836] bg-[#141824]'
+                }`}
+              >
+                <button
+                  type="button"
+                  onClick={() => auditionChord(chord)}
+                  aria-label={`Audition ${chord.symbol}`}
+                  className="text-left rounded hover:bg-white/5 px-1"
+                >
+                  <div className="text-sm font-semibold leading-tight truncate">{chord.symbol}</div>
+                  <div className="text-[11px] text-[#8e9ab0]">{chord.roman}</div>
+                </button>
+                <div className="flex items-center gap-0.5">
+                  <button
+                    type="button"
+                    onClick={() => cycleBeats(item.id)}
+                    aria-label={`Length ${item.beats} beats, click to change`}
+                    className="px-1.5 py-0.5 rounded bg-amber-500/15 text-amber-300 text-[11px] border border-amber-500/30"
+                  >
+                    {item.beats}b
+                  </button>
+                  <span className="flex-1" />
+                  <button
+                    type="button"
+                    onClick={() => moveSlot(i, -1)}
+                    disabled={i === 0}
+                    aria-label={`Move ${chord.symbol} left`}
+                    className="p-0.5 rounded text-[#8e9ab0] hover:text-white disabled:opacity-30"
+                  >
+                    <ArrowLeft size={12} />
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => moveSlot(i, 1)}
+                    disabled={i === progression.length - 1}
+                    aria-label={`Move ${chord.symbol} right`}
+                    className="p-0.5 rounded text-[#8e9ab0] hover:text-white disabled:opacity-30"
+                  >
+                    <ArrowRight size={12} />
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => removeSlot(item.id)}
+                    aria-label={`Remove ${chord.symbol}`}
+                    className="p-0.5 rounded text-[#8e9ab0] hover:text-rose-400"
+                  >
+                    <X size={12} />
+                  </button>
+                </div>
+              </div>
+            );
+          })}
+        </div>
+      </div>
+
+      {/* 5. Panels */}
+      <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
+        <div className={panelCls}>
+          <span className={headCls}>Voicing</span>
+          <label className={labelCls}>
+            Style
+            <select
+              className={selectCls}
+              value={voicingStyle}
+              onChange={(e) => setVoicingStyle(e.target.value as VoicingStyle)}
+              aria-label="Voicing style"
+            >
+              {VOICING_STYLES.map((v) => (
+                <option key={v.id} value={v.id}>
+                  {v.name}
+                </option>
+              ))}
+            </select>
+          </label>
+          <div className={labelCls}>
+            Octave
+            <button
+              type="button"
+              className={btnCls}
+              aria-label="Octave down"
+              onClick={() => setCenterMidi((c) => Math.max(36, c - 12))}
+            >
+              -
+            </button>
+            <span className="text-[#e8ecf4] w-14 text-center">
+              {noteNames[centerMidi % 12]}
+              {Math.floor(centerMidi / 12) - 1}
+            </span>
+            <button
+              type="button"
+              className={btnCls}
+              aria-label="Octave up"
+              onClick={() => setCenterMidi((c) => Math.min(84, c + 12))}
+            >
+              +
+            </button>
+          </div>
+          <button
+            type="button"
+            aria-pressed={voiceLeading}
+            onClick={() => setVoiceLeading((v) => !v)}
+            className={`${btnCls} self-start ${pressedCls(voiceLeading)}`}
+          >
+            Voice leading {voiceLeading ? 'on' : 'off'}
+          </button>
+        </div>
+
+        <div className={panelCls}>
+          <span className={headCls}>Arpeggiator</span>
+          <div className="flex flex-col gap-1.5 max-h-64 overflow-y-auto pr-1" aria-label="Arp pattern">
+            {arpCategories.map(([cat, list]) => (
+              <div key={cat} className="flex flex-wrap items-center gap-1">
+                <span className="text-[10px] text-[#5d687e] w-16 shrink-0">{cat}</span>
+                {list.map((p) => (
+                  <button
+                    key={p.id}
+                    type="button"
+                    aria-pressed={arpPatternId === p.id}
+                    onClick={() => {
+                      setArpPatternId(p.id);
+                      setArpGate(null);
+                    }}
+                    className={`px-1.5 py-0.5 rounded border border-[#222836] bg-[#141824] text-[11px] hover:border-amber-500/60 ${
+                      arpPatternId === p.id ? 'border-amber-500 bg-amber-500/15 text-amber-200' : ''
+                    }`}
+                  >
+                    {p.name}
+                  </button>
+                ))}
+              </div>
+            ))}
+          </div>
+          <label className={labelCls}>
+            Rate
+            <select
+              className={selectCls}
+              value={arpRate ?? ''}
+              onChange={(e) => setArpRate(e.target.value ? Number(e.target.value) : null)}
+              aria-label="Arp rate"
+            >
+              <option value="">Pattern ({arpPattern.division}/beat)</option>
+              {[2, 3, 4, 6].map((r) => (
+                <option key={r} value={r}>
+                  {r}/beat
+                </option>
+              ))}
+            </select>
+          </label>
+          <Slider
+            label={`Gate ${Math.round((arpGate ?? arpPattern.gate) * 100)}%${arpGate === null ? ' (auto)' : ''}`}
+            value={arpGate ?? arpPattern.gate}
+            min={0.05}
+            max={1}
+            step={0.05}
+            onChange={setArpGate}
+          />
+          <Slider label={`Swing ${Math.round(swing * 100)}%`} value={swing} min={0} max={0.5} step={0.01} onChange={setSwing} />
+          <Slider
+            label={`Humanize ${Math.round(humanize * 100)}%`}
+            value={humanize}
+            min={0}
+            max={1}
+            step={0.05}
+            onChange={setHumanize}
+          />
+        </div>
+
+        <div className={panelCls}>
+          <span className={headCls}>Bass</span>
+          <label className={labelCls}>
+            Style
+            <select
+              className={selectCls}
+              value={bassStyle}
+              onChange={(e) => setBassStyle(e.target.value as BassStyle)}
+              aria-label="Bass style"
+            >
+              {BASS_STYLES.map((b) => (
+                <option key={b.id} value={b.id}>
+                  {b.name}
+                </option>
+              ))}
+            </select>
+          </label>
+        </div>
+      </div>
+
+      {/* 6. Mixer */}
+      <div className={panelCls}>
+        <span className={headCls}>Parts</span>
+        <div className="grid grid-cols-1 md:grid-cols-3 gap-2">
+          {PART_IDS.map((id) => (
+            <div key={id} className="rounded border border-[#222836] bg-[#141824] p-2 flex flex-col gap-1.5">
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  aria-pressed={parts[id].on}
+                  aria-label={`${PART_LABEL[id]} ${parts[id].on ? 'on' : 'off'}`}
+                  onClick={() => setPart(id, { on: !parts[id].on })}
+                  className={`px-2 py-0.5 rounded text-xs border ${parts[id].on ? 'text-black' : 'text-[#8e9ab0] border-[#222836]'}`}
+                  style={parts[id].on ? { background: PART_COLOR[id], borderColor: PART_COLOR[id] } : undefined}
+                >
+                  {PART_LABEL[id]}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => exportMidi(id)}
+                  aria-label={`Export ${PART_LABEL[id]} as MIDI`}
+                  className={`${btnCls} ml-auto !py-0.5`}
+                >
+                  MIDI
+                </button>
+              </div>
+              <label className={labelCls}>
+                Sound
+                <select
+                  className={selectCls}
+                  value={parts[id].instrument}
+                  onChange={(e) => setPart(id, { instrument: e.target.value as InstrumentId })}
+                  aria-label={`${PART_LABEL[id]} instrument`}
+                >
+                  {INSTRUMENTS.map((ins) => (
+                    <option key={ins.id} value={ins.id} title={ins.description}>
+                      {ins.name}
+                    </option>
+                  ))}
+                </select>
+              </label>
+              <Slider
+                label={`Volume ${Math.round(parts[id].volume * 100)}%`}
+                value={parts[id].volume}
+                min={0}
+                max={1}
+                step={0.01}
+                onChange={(v) => setPart(id, { volume: v })}
+              />
+            </div>
+          ))}
+        </div>
+      </div>
+
+      {/* 7. Piano roll */}
+      <div className={panelCls}>
+        <span className={headCls}>Piano roll</span>
+        <PianoRoll
+          notesByPart={notesByPart}
+          parts={parts}
+          loopBeats={loopBeats}
+          chords={chords}
+          starts={starts}
+          playheadRef={playheadRef}
+        />
+      </div>
+    </div>
+  );
+};
+
+// ---------------------------------------------------------------------------
+
+const Slider: React.FC<{
+  label: string;
+  value: number;
+  min: number;
+  max: number;
+  step: number;
+  onChange: (v: number) => void;
+}> = ({ label, value, min, max, step, onChange }) => (
+  <label className={`${labelCls} flex-col !items-stretch gap-0.5`}>
+    <span>{label}</span>
+    <input
+      type="range"
+      min={min}
+      max={max}
+      step={step}
+      value={value}
+      aria-label={label}
+      onChange={(e) => onChange(Number(e.target.value))}
+      className="w-full accent-rose-500"
+    />
+  </label>
+);
+
+const PaletteRow: React.FC<{
+  label: string;
+  chords: Chord[];
+  tokens: string[];
+  accent?: boolean;
+  onAudition: (c: Chord) => void;
+  onAdd: (token: string) => void;
+}> = ({ label, chords, tokens, accent, onAudition, onAdd }) => (
+  <div className="flex flex-col gap-1">
+    <span className="text-[10px] text-[#5d687e]">{label}</span>
+    <div className="grid grid-cols-[repeat(auto-fill,minmax(88px,1fr))] gap-1.5">
+      {chords.map((c, i) => (
+        <div
+          key={tokens[i]}
+          data-testid="harmony-palette-card"
+          className={`flex rounded-lg border bg-[#141824] overflow-hidden ${accent ? 'border-amber-500/30' : 'border-[#222836]'}`}
+        >
+          <button
+            type="button"
+            onClick={() => onAudition(c)}
+            title={c.symbol}
+            aria-label={`Audition ${c.symbol}`}
+            className="flex-1 min-w-0 text-left px-2 py-1 hover:bg-white/5"
+          >
+            <div className="text-[13px] font-semibold leading-tight truncate">{c.symbol}</div>
+            <div className={`text-[11px] ${accent ? 'text-amber-400' : 'text-[#8e9ab0]'}`}>{c.roman}</div>
+          </button>
+          <button
+            type="button"
+            onClick={() => onAdd(tokens[i])}
+            aria-label={`Add ${c.symbol} to progression`}
+            className="px-1.5 border-l border-[#222836] text-[#8e9ab0] hover:text-rose-300 hover:bg-rose-500/10"
+          >
+            <Plus size={12} />
+          </button>
+        </div>
+      ))}
+    </div>
+  </div>
+);
+
+const PianoRoll: React.FC<{
+  notesByPart: Record<PartId, NoteEvent[]>;
+  parts: Record<PartId, PartState>;
+  loopBeats: number;
+  chords: Chord[];
+  starts: number[];
+  playheadRef: React.MutableRefObject<SVGLineElement | null>;
+}> = ({ notesByPart, parts, loopBeats, chords, starts, playheadRef }) => {
+  const H = 180;
+  const TOP = 14;
+  const enabled = PART_IDS.filter((id) => parts[id].on);
+  const all = enabled.flatMap((id) => notesByPart[id]);
+  let lo = all.length ? Math.min(...all.map((n) => n.midi)) : 48;
+  let hi = all.length ? Math.max(...all.map((n) => n.midi)) : 72;
+  lo -= 1;
+  hi += 1;
+  if (hi - lo < 12) {
+    const mid = (hi + lo) / 2;
+    lo = Math.floor(mid - 6);
+    hi = lo + 12;
+  }
+  const rows = hi - lo + 1;
+  const rowH = (H - TOP) / rows;
+  const L = Math.max(1, loopBeats);
+  const pct = (b: number) => `${(b / L) * 100}%`;
+  const y = (midi: number) => TOP + (hi - midi) * rowH;
+
+  return (
+    <svg
+      data-testid="harmony-piano-roll"
+      role="img"
+      aria-label="Piano roll of all enabled parts"
+      width="100%"
+      height={H}
+      className="block w-full rounded bg-[#0b0d12] border border-[#222836]"
+    >
+      {Array.from({ length: Math.floor(L) + 1 }, (_, b) => (
+        <line
+          key={b}
+          x1={pct(b)}
+          x2={pct(b)}
+          y1={TOP}
+          y2={H}
+          stroke={b % 4 === 0 ? '#3a4358' : '#1a2030'}
+          strokeWidth={b % 4 === 0 ? 1.5 : 1}
+        />
+      ))}
+      {chords.map((c, i) => (
+        <g key={i}>
+          <line x1={pct(starts[i])} x2={pct(starts[i])} y1={0} y2={H} stroke="#f43f5e" strokeOpacity={0.35} strokeWidth={1} />
+          <text x={pct(starts[i])} dx={3} y={10} fontSize={9} fill="#8e9ab0">
+            {c.symbol}
+          </text>
+        </g>
+      ))}
+      {enabled.map((id) =>
+        notesByPart[id].map((n, i) => (
+          <rect
+            key={`${id}-${i}`}
+            x={pct(n.time)}
+            width={pct(Math.max(0.05, n.duration))}
+            y={y(n.midi)}
+            height={Math.max(1.5, rowH - 1)}
+            rx={1.5}
+            fill={PART_COLOR[id]}
+            fillOpacity={0.35 + 0.6 * n.velocity}
+          />
+        ))
+      )}
+      <line ref={playheadRef} x1="0%" x2="0%" y1={0} y2={H} stroke="#ffffff" strokeWidth={1.5} />
+    </svg>
+  );
+};

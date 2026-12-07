@@ -326,6 +326,10 @@ export class MpcAudioEngine {
     return true;
   }
 
+  public getSynthInput(): AudioNode | null {
+    return this.synthBus;
+  }
+
   public getState(): AudioContextState | 'uninitialized' {
     return this.ctx ? this.ctx.state : 'uninitialized';
   }
