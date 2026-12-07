@@ -70,6 +70,7 @@ import {
   renderSongToWavBlob,
 } from './engine/wavExporter';
 import { applyChopArrangementToSequence, type ChopSlot } from './engine/chopArranger';
+import { reorderSongBlocks } from './engine/flowLayout';
 
 type ActiveScreen = 'sampler' | 'sequencer' | 'synth' | 'torus' | 'mixer';
 
@@ -149,6 +150,7 @@ export default function App() {
   const [activeSongRepeat, setActiveSongRepeat] = useState(0);
   // Sequences layered live under the one being edited (MPC-style layer stack)
   const [liveLayers, setLiveLayers] = useState<LayerSlot[]>([]);
+  const [stackStep, setStackStep] = useState(0);
 
   // Synth, AI, Mirror, Lydian, Torus & Keybed State
   const [patch, setPatch] = useState<SynthPatch>(() => JSON.parse(JSON.stringify(DEFAULT_PATCH)));
@@ -739,6 +741,7 @@ export default function App() {
     }
     releaseActiveSeqChord();
     stackStepRef.current = 0;
+    setStackStep(0);
     setCurrentStep(0);
   }, [releaseActiveSeqChord]);
 
@@ -805,6 +808,7 @@ export default function App() {
       const activeSeq = sequencesRef.current[activeSeqIndexRef.current];
       const activeLocal = activeSeq ? getLayerStepIndex(stepIdx, activeSeq) : stepIdx;
       stackStepRef.current = stepIdx;
+      setStackStep(stepIdx);
       setCurrentStep(activeLocal);
       currentStepRef.current = activeLocal;
 
@@ -2277,6 +2281,10 @@ export default function App() {
                   notify('Cleared all steps in current sequence.', 'info');
                 }}
                 liveLayers={liveLayers}
+                stackStep={stackStep}
+                onReorderSongBlock={(fromIdx, toIdx) => {
+                  setSongBlocks((prev) => reorderSongBlocks(prev, fromIdx, toIdx));
+                }}
                 onToggleLiveLayer={(seqId) => {
                   setLiveLayers((prev) => toggleLayerSlot(prev, seqId));
                 }}
