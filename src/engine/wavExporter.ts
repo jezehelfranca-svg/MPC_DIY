@@ -501,7 +501,7 @@ async function renderEventsToWavBlob(params: {
       } else if (track.type === 'chordProg') {
         const stepChord = track.stepChords?.[stepIdx];
         if (stepChord && stepChord.notes.length > 0) {
-          const gateSteps = getChordGateSteps(track, stepIdx);
+          const gateSteps = track.stepGates?.[stepIdx] ?? getChordGateSteps(track, stepIdx);
           const gateSec = Math.max(0.12, stepDurationSec * gateSteps * 0.92);
           const resolvedNotes = Array.from(
             new Set(stepChord.notes.flatMap((n) => resolveMirroredNotes(n, mirrorMode)))

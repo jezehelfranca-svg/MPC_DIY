@@ -714,7 +714,7 @@ export default function App() {
     }
     const notes = activeSeqChordNotesRef.current.get(voiceKey);
     if (notes && notes.length > 0) {
-      notes.forEach((n) => mpcAudio.releaseSynthNote(n));
+      notes.forEach((n) => mpcAudio.releaseSynthNote(n, false, voiceKey));
     }
     activeSeqChordNotesRef.current.delete(voiceKey);
   }, []);
@@ -842,21 +842,21 @@ export default function App() {
             if (stepChord && stepChord.notes.length > 0) {
               const voiceKey = `${seq.id}:${track.id}`;
               releaseSeqChordVoice(voiceKey);
-              const gateSteps = getChordGateSteps(track, layerStep);
+              const gateSteps = track.stepGates?.[layerStep] ?? getChordGateSteps(track, layerStep);
               const gateMs = Math.max(120, Math.round(getStepDurationMs(bpmRef.current, 4) * gateSteps * 0.92));
               const resolvedNotes = Array.from(
                 new Set(stepChord.notes.flatMap((n) => resolveMirroredNotes(n, mirrorModeRef.current)))
               );
               const gainScale = resolvedNotes.length > stepChord.notes.length ? 0.56 : 0.72;
               resolvedNotes.forEach((note) => {
-                mpcAudio.triggerSynthNoteOn(note, vel * gainScale);
+                mpcAudio.triggerSynthNoteOn(note, vel * gainScale, voiceKey);
               });
               activeSeqChordNotesRef.current.set(voiceKey, resolvedNotes);
               flashPadVisual(`chords-${stepChord.padIndex}`);
               const timer = window.setTimeout(() => {
                 seqChordReleaseTimerRef.current.delete(voiceKey);
                 if (activeSeqChordNotesRef.current.get(voiceKey) === resolvedNotes) {
-                  resolvedNotes.forEach((note) => mpcAudio.releaseSynthNote(note));
+                  resolvedNotes.forEach((note) => mpcAudio.releaseSynthNote(note, false, voiceKey));
                   activeSeqChordNotesRef.current.delete(voiceKey);
                 }
               }, gateMs);
@@ -864,9 +864,10 @@ export default function App() {
             }
           } else if (track.type === 'synth' && track.synthNotes?.length) {
             const gateMs = Math.max(90, getStepDurationMs(bpmRef.current, 4) * 1.6);
+            const synthVoiceId = `${seq.id}:${track.id}`;
             track.synthNotes.forEach((note) => {
-              mpcAudio.triggerSynthNoteOn(note, vel * 0.72);
-              window.setTimeout(() => mpcAudio.releaseSynthNote(note), gateMs);
+              mpcAudio.triggerSynthNoteOn(note, vel * 0.72, synthVoiceId);
+              window.setTimeout(() => mpcAudio.releaseSynthNote(note, false, synthVoiceId), gateMs);
             });
           }
         }

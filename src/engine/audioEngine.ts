@@ -95,6 +95,10 @@ function createReverbImpulse(ctx: AudioContext, duration = 2.2, decay = 2.4): Au
   return impulse;
 }
 
+function synthVoiceKey(noteName: string, voiceId?: string): string {
+  return voiceId ? `${voiceId}|${noteName}` : noteName;
+}
+
 export class MpcAudioEngine {
   public ctx: AudioContext | null = null;
   public analyser: AnalyserNode | null = null;
@@ -776,17 +780,22 @@ export class MpcAudioEngine {
     }
   }
 
-  public triggerSynthNoteOn(noteName: string, velocity = 0.82): void {
+  /**
+   * voiceId lets callers (e.g. sequencer layers) hold the same pitch in separate
+   * voices; without it a note name has a single voice, as before.
+   */
+  public triggerSynthNoteOn(noteName: string, velocity = 0.82, voiceId?: string): void {
     this.runWhenRunning(
-      () => this.triggerSynthNoteOnImmediate(noteName, velocity),
+      () => this.triggerSynthNoteOnImmediate(noteName, velocity, voiceId),
       () => this.playHtmlAudioSynthNote(noteName, velocity, 0.75)
     );
   }
 
-  private triggerSynthNoteOnImmediate(noteName: string, velocity = 0.82): void {
+  private triggerSynthNoteOnImmediate(noteName: string, velocity = 0.82, voiceId?: string): void {
     if (!this.ctx || !this.synthBus) return;
-    if (this.synthVoices.has(noteName)) {
-      this.releaseSynthNote(noteName, true);
+    const voiceKey = synthVoiceKey(noteName, voiceId);
+    if (this.synthVoices.has(voiceKey)) {
+      this.releaseSynthNote(voiceKey, true);
     }
     if (this.synthVoices.size >= 10) {
       const oldest = this.synthVoices.keys().next().value;
@@ -841,13 +850,14 @@ export class MpcAudioEngine {
       return osc;
     });
 
-    this.synthVoices.set(noteName, { oscillators, filter, ampGain, baseFreq });
+    this.synthVoices.set(voiceKey, { oscillators, filter, ampGain, baseFreq });
   }
 
-  public releaseSynthNote(noteName: string, immediate = false): void {
-    const voice = this.synthVoices.get(noteName);
+  public releaseSynthNote(noteName: string, immediate = false, voiceId?: string): void {
+    const voiceKey = synthVoiceKey(noteName, voiceId);
+    const voice = this.synthVoices.get(voiceKey);
     if (!voice || !this.ctx) return;
-    this.synthVoices.delete(noteName);
+    this.synthVoices.delete(voiceKey);
 
     const now = this.ctx.currentTime;
     const releaseSec = immediate ? 0.025 : Math.max(0.04, this.patch.envelope.release);

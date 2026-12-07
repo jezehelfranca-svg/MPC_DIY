@@ -53,6 +53,7 @@ export interface SequenceTrack {
   stepChords?: (ChordStepEvent | null)[]; // per-step chords for 'chordProg' tracks
   stepTunes?: (number | null)[]; // per-step semitone tune override (from 16 Levels recording)
   stepCutoffs?: (number | null)[]; // per-step filter cutoff override (from 16 Levels recording)
+  stepGates?: (number | null)[]; // per-step chord gate in steps (kept when Merge Down tiles a shorter chord track)
   color: PadAccentColor;
   steps: number[]; // length 16, 32, or 64 (0 = off, 0.01..1.0 = velocity)
   muted: boolean;
@@ -311,6 +312,9 @@ export function setSequenceBarLength(seq: SequencePattern, bars: 1 | 2 | 4): Seq
     ...(tr.stepCutoffs
       ? { stepCutoffs: resizeArrayTiled<number | null>(tr.stepCutoffs, targetSteps, null) }
       : {}),
+    ...(tr.stepGates
+      ? { stepGates: resizeArrayTiled<number | null>(tr.stepGates, targetSteps, null) }
+      : {}),
   }));
 
   return {
@@ -552,6 +556,19 @@ export function mergeLayerStack(
       const stepChords = tr.stepChords
         ? resizeArrayTiled<ChordStepEvent | null>(tr.stepChords, totalSteps, null)
         : undefined;
+      // Tiling a shorter chord track would change how long each chord rings
+      // (the gate runs to the next hit), so bake the source gates in.
+      const srcLen = tr.steps.length || 16;
+      const stepGates =
+        tr.type === 'chordProg' && (srcLen !== totalSteps || tr.stepGates)
+          ? resizeArrayTiled<number | null>(
+              tr.steps.map((v, i) =>
+                v > 0 ? (tr.stepGates?.[i] ?? getChordGateSteps(tr, i)) : null
+              ),
+              totalSteps,
+              null
+            )
+          : undefined;
 
       if (tr.type === 'pad' && tr.padId && padTrackIdx.has(tr.padId)) {
         const existing = tracks[padTrackIdx.get(tr.padId)!];
@@ -580,6 +597,7 @@ export function mergeLayerStack(
         ...(stepTunes ? { stepTunes } : {}),
         ...(stepCutoffs ? { stepCutoffs } : {}),
         ...(stepChords ? { stepChords } : {}),
+        ...(stepGates ? { stepGates } : {}),
       };
       if (tr.type === 'pad' && tr.padId) padTrackIdx.set(tr.padId, tracks.length);
       tracks.push(merged);
@@ -662,11 +680,13 @@ export function toggleChordProgStep(
   const stepChords = track.stepChords
     ? track.stepChords.slice()
     : Array<ChordStepEvent | null>(steps.length).fill(null);
+  const stepGates = track.stepGates ? track.stepGates.slice() : undefined;
 
   if (stepIndex >= 0 && stepIndex < steps.length) {
     if (steps[stepIndex] > 0) {
       steps[stepIndex] = 0;
       stepChords[stepIndex] = null;
+      if (stepGates) stepGates[stepIndex] = null;
     } else {
       steps[stepIndex] = velocity;
       stepChords[stepIndex] = {
@@ -676,7 +696,7 @@ export function toggleChordProgStep(
       };
     }
   }
-  return { ...track, steps, stepChords };
+  return { ...track, steps, stepChords, ...(stepGates ? { stepGates } : {}) };
 }
 
 export function getChordGateSteps(track: SequenceTrack, startStep: number): number {

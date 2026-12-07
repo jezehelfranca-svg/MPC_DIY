@@ -407,4 +407,26 @@ test('Layer stacks play sequences together, loop shorter layers, and merge down'
   assert.equal(mergedLong.stepsCount, 64);
   const hat = mergedLong.tracks.find((t) => t.padId === 'A05')!;
   assert.equal(hat.steps[16], hat.steps[0]); // 1-bar hat pattern tiled across 4 bars
+
+  // Merge Down keeps a short chord track's gate instead of letting tiling stretch it
+  const { getChordGateSteps } = await import('./sequencerLogic');
+  const oneChord = {
+    ...drums,
+    id: 'one-chord',
+    tracks: [{
+      id: 'cp', label: 'Chord Prog', type: 'chordProg' as const, color: 'violet' as const, muted: false,
+      steps: [0.8, ...Array(15).fill(0)],
+      stepChords: [{ symbol: 'C', notes: ['C3', 'E3', 'G3'], padIndex: 0 }, ...Array(15).fill(null)],
+    }],
+  };
+  assert.equal(getChordGateSteps(oneChord.tracks[0], 0), 8);
+  const withChord = mergeLayerStack([
+    { seq: chords, volume: 1, isMain: true },
+    { seq: oneChord, volume: 1, isMain: false },
+  ])!;
+  const mergedChord = withChord.tracks.find((t) => t.type === 'chordProg')!;
+  assert.equal(getChordGateSteps(mergedChord, 0), 16); // tiling alone would double it
+  assert.equal(mergedChord.stepGates?.[0], 8);
+  assert.equal(mergedChord.stepGates?.[48], 8);
+  assert.equal(mergedChord.stepGates?.[1], null);
 });
