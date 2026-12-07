@@ -66,6 +66,16 @@ import {
   type SongBlock,
 } from './engine/sequencerLogic';
 import {
+  SCHEDULER_TICK_MS,
+  START_OFFSET_SEC,
+  isDue,
+  nearestStep,
+  pruneTimeline,
+  stepDurationSec,
+  stepPlayTime,
+  type TimelineEntry,
+} from './engine/transportClock';
+import {
   renderChopFlipToWav,
   renderSequenceToWavBlob,
   renderSongToWavBlob,
@@ -248,6 +258,17 @@ export default function App() {
   const activeChordPadRef = useRef<Map<number, string[]>>(new Map());
   const tapTimesRef = useRef<number[]>([]);
   const seqTimerRef = useRef<number | null>(null);
+  // Recent scheduled steps (audio time -> step), used to snap live recording to the nearest step
+  const recordTimelineRef = useRef<TimelineEntry[]>([]);
+  // Live hits snap to the nearest step by audio time, so a slightly early hit lands on the beat
+  const getRecordStep = useCallback((): number => {
+    const ctx = mpcAudio.ctx;
+    if (ctx && recordTimelineRef.current.length > 0) {
+      const snapped = nearestStep(recordTimelineRef.current, ctx.currentTime);
+      if (snapped !== null) return snapped;
+    }
+    return currentStepRef.current;
+  }, []);
   const lydianStepTimerRef = useRef<number | null>(null);
   const lydianReleaseTimerRef = useRef<number | null>(null);
   const lydianNotesRef = useRef<string[]>([]);
@@ -453,7 +474,7 @@ export default function App() {
       override?: { tuneSemitones?: number; filterCutoff?: number }
     ) => {
       if (!isPlayingRef.current || (!isRecordingRef.current && !isOverdubRef.current)) return;
-      const step = currentStepRef.current;
+      const step = getRecordStep();
       const seqIdx = activeSeqIndexRef.current;
 
       setSequences((prev) =>
@@ -624,7 +645,7 @@ export default function App() {
           setChordStepCursor(nextStep);
           notify(`Recorded ${chord.symbol} at Step ${targetStep + 1} → Next: Step ${nextStep + 1}`, 'success');
         } else if (isPlayingRef.current && (isRecordingRef.current || isOverdubRef.current)) {
-          recordChordHitToSequence(chordEvent, currentStepRef.current, velocity);
+          recordChordHitToSequence(chordEvent, getRecordStep(), velocity);
         }
         return;
       }
@@ -737,7 +758,7 @@ export default function App() {
     setSongModePlaying(false);
     songModePlayingRef.current = false;
     if (seqTimerRef.current !== null) {
-      window.clearTimeout(seqTimerRef.current);
+      window.clearInterval(seqTimerRef.current);
       seqTimerRef.current = null;
     }
     releaseActiveSeqChord();
@@ -776,78 +797,103 @@ export default function App() {
   useEffect(() => {
     if (!isPlaying) {
       if (seqTimerRef.current !== null) {
-        window.clearTimeout(seqTimerRef.current);
+        window.clearInterval(seqTimerRef.current);
         seqTimerRef.current = null;
       }
       releaseActiveSeqChord();
       return;
     }
 
+    ensureAudioReady();
+    const ctx = mpcAudio.ctx;
+    if (!ctx) return;
+
     let cancelled = false;
     let stepIdx = stackStepRef.current;
+    let gridTime = ctx.currentTime + START_OFFSET_SEC;
+
+    // Song position lives here while playing: the refs are rewritten from React state on
+    // every render, and that state only catches up when a scheduled step actually sounds.
+    let songBlockIdx = activeSongBlockIndexRef.current;
+    let songRepeat = activeSongRepeatRef.current;
+    let songSeqIdx = activeSeqIndexRef.current;
+    let pendingSongAdvance = false;
+
+    // UI work (playhead, pad flashes, song position) waits until its step is heard.
+    const uiQueue: { time: number; run: () => void }[] = [];
+    const queueUi = (time: number, run: () => void) => uiQueue.push({ time, run });
+    let rafId = 0;
+    const drainUi = () => {
+      if (cancelled) return;
+      const now = ctx.currentTime;
+      while (uiQueue.length > 0 && uiQueue[0].time <= now) {
+        uiQueue.shift()!.run();
+      }
+      rafId = window.requestAnimationFrame(drainUi);
+    };
+    rafId = window.requestAnimationFrame(drainUi);
+
+    const inSongMode = () => songModePlayingRef.current && songBlocksRef.current.length > 0;
 
     // The sequences that sound right now: the song block's stack in Song Mode,
     // otherwise the sequence being edited plus any live layers.
     const getPlayingStack = () => {
       const seqs = sequencesRef.current;
-      if (songModePlayingRef.current && songBlocksRef.current.length > 0) {
+      if (inSongMode()) {
         const blocks = songBlocksRef.current;
-        const blk = blocks[activeSongBlockIndexRef.current % blocks.length];
+        const blk = blocks[songBlockIdx % blocks.length];
         const stack = resolveLayerStack(blk.seqId, blk.layers, seqs);
         if (stack.length > 0) return stack;
       }
-      const active = seqs[activeSeqIndexRef.current];
+      const active = seqs[inSongMode() ? songSeqIdx : activeSeqIndexRef.current];
       return resolveLayerStack(active?.id, liveLayersRef.current, seqs);
     };
 
-    let pendingSongAdvance = false;
-    const advanceSongPass = () => {
-      if (songModePlayingRef.current && songBlocksRef.current.length > 0) {
-        const blocks = songBlocksRef.current;
-        const curBlockIdx = activeSongBlockIndexRef.current % blocks.length;
-        const curBlock = blocks[curBlockIdx];
-        const nextRep = activeSongRepeatRef.current + 1;
-        if (nextRep < Math.max(1, curBlock.repeats)) {
-          activeSongRepeatRef.current = nextRep;
-          setActiveSongRepeat(nextRep);
-        } else {
-          const nextBlockIdx = (curBlockIdx + 1) % blocks.length;
-          activeSongBlockIndexRef.current = nextBlockIdx;
+    const advanceSongPass = (time: number) => {
+      if (!inSongMode()) return;
+      const blocks = songBlocksRef.current;
+      const curBlockIdx = songBlockIdx % blocks.length;
+      const curBlock = blocks[curBlockIdx];
+      const nextRep = songRepeat + 1;
+      if (nextRep < Math.max(1, curBlock.repeats)) {
+        songRepeat = nextRep;
+        queueUi(time, () => setActiveSongRepeat(nextRep));
+      } else {
+        const nextBlockIdx = (curBlockIdx + 1) % blocks.length;
+        songBlockIdx = nextBlockIdx;
+        songRepeat = 0;
+        const targetSeqIdx = sequencesRef.current.findIndex((s) => s.id === blocks[nextBlockIdx].seqId);
+        if (targetSeqIdx >= 0) songSeqIdx = targetSeqIdx;
+        queueUi(time, () => {
           setActiveSongBlockIndex(nextBlockIdx);
-          activeSongRepeatRef.current = 0;
           setActiveSongRepeat(0);
-          const targetSeqIdx = sequencesRef.current.findIndex(
-            (s) => s.id === blocks[nextBlockIdx].seqId
-          );
-          if (targetSeqIdx >= 0) {
-            activeSeqIndexRef.current = targetSeqIdx;
-            setActiveSeqIndex(targetSeqIdx);
-          }
-        }
+          if (targetSeqIdx >= 0) setActiveSeqIndex(targetSeqIdx);
+        });
       }
     };
 
-    const runStep = () => {
-      if (cancelled) return;
+    /** Schedules everything on one stack step at audio time `time`; returns the next step index. */
+    const scheduleStep = (time: number): number => {
       if (pendingSongAdvance) {
         pendingSongAdvance = false;
-        advanceSongPass();
+        advanceSongPass(time);
       }
       const stack = getPlayingStack();
       const stackSteps = getStackLengthSteps(stack);
       if (stepIdx >= stackSteps) stepIdx = 0;
 
-      const activeSeq = sequencesRef.current[activeSeqIndexRef.current];
+      const seqIdxNow = inSongMode() ? songSeqIdx : activeSeqIndexRef.current;
+      const activeSeq = sequencesRef.current[seqIdxNow];
       const activeLocal = activeSeq ? getLayerStepIndex(stepIdx, activeSeq) : stepIdx;
-      stackStepRef.current = stepIdx;
-      setStackStep(stepIdx);
-      setCurrentStep(activeLocal);
-      currentStepRef.current = activeLocal;
+      const thisStack = stepIdx;
+      recordTimelineRef.current.push({ time, localStep: activeLocal });
+      const flashes: string[] = [];
 
       if (metronomeRef.current && stepIdx % 4 === 0) {
-        mpcAudio.triggerMetronomeClick(stepIdx % 16 === 0);
+        mpcAudio.triggerMetronomeClick(stepIdx % 16 === 0, time);
       }
 
+      const stepSec = stepDurationSec(bpmRef.current);
       for (const layer of stack) {
         const seq = layer.seq;
         const layerStep = getLayerStepIndex(stepIdx, seq);
@@ -862,52 +908,45 @@ export default function App() {
             const pad = findPadById(track.padId);
             const stepTune = track.stepTunes?.[layerStep];
             const stepCutoff = track.stepCutoffs?.[layerStep];
-            mpcAudio.triggerPad(
-              pad,
-              vel,
-              typeof stepTune === 'number' || typeof stepCutoff === 'number'
-                ? {
-                    tuneSemitones: typeof stepTune === 'number' ? stepTune : undefined,
-                    filterCutoff: typeof stepCutoff === 'number' ? stepCutoff : undefined,
-                  }
-                : undefined
-            );
-            flashPadVisual(pad.id);
+            mpcAudio.triggerPad(pad, vel, {
+              tuneSemitones: typeof stepTune === 'number' ? stepTune : undefined,
+              filterCutoff: typeof stepCutoff === 'number' ? stepCutoff : undefined,
+              when: time,
+            });
+            flashes.push(pad.id);
           } else if (track.type === 'chordProg') {
             const stepChord = track.stepChords?.[layerStep];
             if (stepChord && stepChord.notes.length > 0) {
               const voiceKey = `${seq.id}:${track.id}`;
-              releaseSeqChordVoice(voiceKey);
+              mpcAudio.cutScheduledVoiceGroup(voiceKey, time);
               const gateSteps = track.stepGates?.[layerStep] ?? getChordGateSteps(track, layerStep);
-              const gateMs = Math.max(120, Math.round(getStepDurationMs(bpmRef.current, 4) * gateSteps * 0.92));
+              const gateSec = Math.max(0.12, stepSec * gateSteps * 0.92);
               const resolvedNotes = Array.from(
                 new Set(stepChord.notes.flatMap((n) => resolveMirroredNotes(n, mirrorModeRef.current)))
               );
               const gainScale = resolvedNotes.length > stepChord.notes.length ? 0.56 : 0.72;
               resolvedNotes.forEach((note) => {
-                mpcAudio.triggerSynthNoteOn(note, vel * gainScale, voiceKey);
+                mpcAudio.scheduleSynthNote(note, vel * gainScale, time, gateSec, voiceKey);
               });
-              activeSeqChordNotesRef.current.set(voiceKey, resolvedNotes);
-              flashPadVisual(`chords-${stepChord.padIndex}`);
-              const timer = window.setTimeout(() => {
-                seqChordReleaseTimerRef.current.delete(voiceKey);
-                if (activeSeqChordNotesRef.current.get(voiceKey) === resolvedNotes) {
-                  resolvedNotes.forEach((note) => mpcAudio.releaseSynthNote(note, false, voiceKey));
-                  activeSeqChordNotesRef.current.delete(voiceKey);
-                }
-              }, gateMs);
-              seqChordReleaseTimerRef.current.set(voiceKey, timer);
+              flashes.push(`chords-${stepChord.padIndex}`);
             }
           } else if (track.type === 'synth' && track.synthNotes?.length) {
-            const gateMs = Math.max(90, getStepDurationMs(bpmRef.current, 4) * 1.6);
+            const gateSec = Math.max(0.09, stepSec * 1.6);
             const synthVoiceId = `${seq.id}:${track.id}`;
             track.synthNotes.forEach((note) => {
-              mpcAudio.triggerSynthNoteOn(note, vel * 0.72, synthVoiceId);
-              window.setTimeout(() => mpcAudio.releaseSynthNote(note, false, synthVoiceId), gateMs);
+              mpcAudio.scheduleSynthNote(note, vel * 0.72, time, gateSec, synthVoiceId);
             });
           }
         }
       }
+
+      queueUi(time, () => {
+        stackStepRef.current = thisStack;
+        setStackStep(thisStack);
+        setCurrentStep(activeLocal);
+        currentStepRef.current = activeLocal;
+        flashes.forEach((id) => flashPadVisual(id));
+      });
 
       let nextStep = stepIdx + 1;
       if (nextStep >= stackSteps) {
@@ -916,28 +955,38 @@ export default function App() {
         // so the playhead never pairs this pass's last step with the next pass.
         pendingSongAdvance = true;
       }
-
-      const baseMs = getStepDurationMs(bpmRef.current, 4);
-      const currSwing = getSwingOffsetMs(stepIdx, bpmRef.current, swingRef.current);
-      const nextSwing = getSwingOffsetMs(nextStep, bpmRef.current, swingRef.current);
-      const delayMs = Math.max(35, baseMs + nextSwing - currSwing);
-
-      stepIdx = nextStep;
-      seqTimerRef.current = window.setTimeout(runStep, delayMs);
+      return nextStep;
     };
 
-    ensureAudioReady();
-    runStep();
+    const tick = () => {
+      if (cancelled) return;
+      const now = ctx.currentTime;
+      // Page was asleep (background tab): jump ahead instead of firing a burst of late notes.
+      if (gridTime < now - 0.25) gridTime = now + START_OFFSET_SEC;
+      while (isDue(gridTime, now)) {
+        const playAt = stepPlayTime(gridTime, stepIdx, bpmRef.current, swingRef.current);
+        stepIdx = scheduleStep(playAt);
+        gridTime += stepDurationSec(bpmRef.current);
+      }
+      recordTimelineRef.current = pruneTimeline(recordTimelineRef.current, now);
+    };
+
+    recordTimelineRef.current = [];
+    tick();
+    seqTimerRef.current = window.setInterval(tick, SCHEDULER_TICK_MS);
 
     return () => {
       cancelled = true;
+      window.cancelAnimationFrame(rafId);
       if (seqTimerRef.current !== null) {
-        window.clearTimeout(seqTimerRef.current);
+        window.clearInterval(seqTimerRef.current);
         seqTimerRef.current = null;
       }
+      recordTimelineRef.current = [];
+      mpcAudio.cancelScheduledNotes();
       releaseActiveSeqChord();
     };
-  }, [isPlaying, ensureAudioReady, findPadById, flashPadVisual, releaseActiveSeqChord, releaseSeqChordVoice]);
+  }, [isPlaying, ensureAudioReady, findPadById, flashPadVisual, releaseActiveSeqChord]);
 
   // -------------------------
   // CHOP FLIP LIVE ARRANGER LOOP
@@ -946,7 +995,7 @@ export default function App() {
     setIsFlipPlaying(false);
     setPlayingFlipSlotIndex(-1);
     if (chopFlipTimerRef.current !== null) {
-      window.clearTimeout(chopFlipTimerRef.current);
+      window.clearInterval(chopFlipTimerRef.current);
       chopFlipTimerRef.current = null;
     }
   }, []);
@@ -954,30 +1003,42 @@ export default function App() {
   useEffect(() => {
     if (!isFlipPlaying) {
       if (chopFlipTimerRef.current !== null) {
-        window.clearTimeout(chopFlipTimerRef.current);
+        window.clearInterval(chopFlipTimerRef.current);
         chopFlipTimerRef.current = null;
       }
       setPlayingFlipSlotIndex(-1);
       return;
     }
 
+    ensureAudioReady();
+    const ctx = mpcAudio.ctx;
+    if (!ctx) return;
+
     let cancelled = false;
     let slotIdx = 0;
+    let gridTime = ctx.currentTime + START_OFFSET_SEC;
+    const uiTimers = new Set<number>();
+    const atSoundTime = (time: number, run: () => void) => {
+      const id = window.setTimeout(() => {
+        uiTimers.delete(id);
+        if (!cancelled) run();
+      }, Math.max(0, (time - ctx.currentTime) * 1000));
+      uiTimers.add(id);
+    };
 
-    const runFlipSlot = () => {
-      if (cancelled) return;
+    // Schedules one slot at audio time `gridTime` (plus swing); returns its length in seconds.
+    const scheduleSlot = (): number | null => {
       const slots = chopFlipSlotsRef.current;
       const slices = chopFlipSlicesRef.current;
-      if (!slots.length || !slices.length) {
-        setIsFlipPlaying(false);
-        return;
-      }
+      if (!slots.length || !slices.length) return null;
 
       const safeIdx = slotIdx % slots.length;
-      setPlayingFlipSlotIndex(safeIdx);
+      const stepsPerSlot = Math.max(1, Math.floor(16 / slots.length));
+      const playAt = stepPlayTime(gridTime, safeIdx * stepsPerSlot, bpmRef.current, swingRef.current);
 
       const slot = slots[safeIdx];
       const pad = findPadById(selectedPadIdRef.current);
+      let flashId: string | null = null;
       if (slot && !slot.muted && pad) {
         const slice = slices[slot.sliceIndex % slices.length];
         if (slice) {
@@ -988,32 +1049,42 @@ export default function App() {
             reverse: slot.reverse !== pad.reverse,
             tuneSemitones: pad.tune + slot.pitch,
             chokeGroupOverride: 9,
+            when: playAt,
           });
-          flashPadVisual(pad.id);
+          flashId = pad.id;
         }
       }
+      atSoundTime(playAt, () => {
+        setPlayingFlipSlotIndex(safeIdx);
+        if (flashId) flashPadVisual(flashId);
+      });
 
-      const stepsPerSlot = Math.max(1, Math.floor(16 / slots.length));
-      const currStepIndex = safeIdx * stepsPerSlot;
-      const nextSlotIdx = (safeIdx + 1) % slots.length;
-      const nextStepIndex = nextSlotIdx * stepsPerSlot;
-
-      const baseMs = getStepDurationMs(bpmRef.current, 4) * stepsPerSlot;
-      const currSwing = getSwingOffsetMs(currStepIndex, bpmRef.current, swingRef.current);
-      const nextSwing = getSwingOffsetMs(nextStepIndex, bpmRef.current, swingRef.current);
-      const delayMs = Math.max(55, Math.round(baseMs + nextSwing - currSwing));
-
-      slotIdx = nextSlotIdx;
-      chopFlipTimerRef.current = window.setTimeout(runFlipSlot, delayMs);
+      slotIdx = (safeIdx + 1) % slots.length;
+      return stepDurationSec(bpmRef.current) * stepsPerSlot;
     };
 
-    ensureAudioReady();
-    runFlipSlot();
+    const tick = () => {
+      if (cancelled) return;
+      const now = ctx.currentTime;
+      if (gridTime < now - 0.25) gridTime = now + START_OFFSET_SEC;
+      while (isDue(gridTime, now)) {
+        const len = scheduleSlot();
+        if (len === null) {
+          setIsFlipPlaying(false);
+          return;
+        }
+        gridTime += len;
+      }
+    };
+
+    tick();
+    chopFlipTimerRef.current = window.setInterval(tick, SCHEDULER_TICK_MS);
 
     return () => {
       cancelled = true;
+      uiTimers.forEach((id) => window.clearTimeout(id));
       if (chopFlipTimerRef.current !== null) {
-        window.clearTimeout(chopFlipTimerRef.current);
+        window.clearInterval(chopFlipTimerRef.current);
         chopFlipTimerRef.current = null;
       }
       setPlayingFlipSlotIndex(-1);

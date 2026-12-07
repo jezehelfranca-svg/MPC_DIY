@@ -54,7 +54,15 @@ interface ActiveSynthVoice {
   baseFreq: number;
 }
 
+interface ScheduledSynthVoice extends ActiveSynthVoice {
+  voiceId?: string;
+  startAt: number;
+  endAt: number;
+}
+
 interface ActivePadVoice {
+  /** Audio time the voice starts (set for sequencer hits scheduled ahead). */
+  startAt?: number;
   source: AudioBufferSourceNode;
   gain: GainNode;
   filter: BiquadFilterNode;
@@ -95,6 +103,23 @@ function createReverbImpulse(ctx: AudioContext, duration = 2.2, decay = 2.4): Au
   return impulse;
 }
 
+/**
+ * Fades an AudioParam to silence starting at audio time `at`, keeping whatever value
+ * the param has at that moment (works for times in the future, unlike reading .value).
+ */
+function fadeOutAt(param: AudioParam, at: number, fadeSec: number): void {
+  try {
+    const holder = param as AudioParam & { cancelAndHoldAtTime?: (t: number) => AudioParam };
+    if (typeof holder.cancelAndHoldAtTime === 'function') {
+      holder.cancelAndHoldAtTime(at);
+    } else {
+      param.cancelScheduledValues(at);
+      param.setValueAtTime(Math.max(0.0001, param.value), at);
+    }
+    param.exponentialRampToValueAtTime(0.0001, at + fadeSec);
+  } catch (_) {}
+}
+
 function synthVoiceKey(noteName: string, voiceId?: string): string {
   return voiceId ? `${voiceId}|${noteName}` : noteName;
 }
@@ -120,6 +145,8 @@ export class MpcAudioEngine {
 
   private patch: SynthPatch = JSON.parse(JSON.stringify(DEFAULT_PATCH));
   private synthVoices = new Map<string, ActiveSynthVoice>();
+  private scheduledSynthVoices = new Set<ScheduledSynthVoice>();
+  private scheduledSynthByKey = new Map<string, ScheduledSynthVoice>();
   private keygroupVoices = new Map<string, ActivePadVoice>();
   private activePadVoices = new Set<ActivePadVoice>();
   private padBuffers = new Map<string, AudioBuffer>();
@@ -553,6 +580,8 @@ export class MpcAudioEngine {
       keygroupNote?: string;
       reverse?: boolean;
       chokeGroupOverride?: number;
+      /** Audio-clock time to start at (sequencer lookahead). Omit to play now. */
+      when?: number;
     }
   ): void {
     if (pad.muted) return;
@@ -573,6 +602,8 @@ export class MpcAudioEngine {
       keygroupNote?: string;
       reverse?: boolean;
       chokeGroupOverride?: number;
+      /** Audio-clock time to start at (sequencer lookahead). Omit to play now. */
+      when?: number;
     }
   ): void {
     if (pad.muted || !this.ctx || !this.drumBus) return;
@@ -581,16 +612,15 @@ export class MpcAudioEngine {
 
     const effectiveChokeGroup = overrides?.chokeGroupOverride ?? pad.chokeGroup;
 
+    const startAt = Math.max(this.ctx.currentTime, overrides?.when ?? 0);
+
     // Enforce choke group (e.g., Closed Hat chokes Open Hat, Slices choke each other)
     if (effectiveChokeGroup > 0) {
-      const now = this.ctx.currentTime;
       for (const active of Array.from(this.activePadVoices)) {
         if (active.chokeGroup === effectiveChokeGroup) {
+          fadeOutAt(active.gain.gain, startAt, 0.018);
           try {
-            active.gain.gain.cancelScheduledValues(now);
-            active.gain.gain.setValueAtTime(Math.max(0.0001, active.gain.gain.value), now);
-            active.gain.gain.exponentialRampToValueAtTime(0.0001, now + 0.018);
-            active.source.stop(now + 0.025);
+            active.source.stop(startAt + 0.025);
           } catch (_) {}
           this.activePadVoices.delete(active);
         }
@@ -599,7 +629,7 @@ export class MpcAudioEngine {
 
     const useReverse = overrides?.reverse !== undefined ? overrides.reverse : pad.reverse;
     const buffer = useReverse ? this.getReversedBuffer(rawBuffer) : rawBuffer;
-    const now = this.ctx.currentTime;
+    const now = startAt;
 
     const source = this.ctx.createBufferSource();
     source.buffer = buffer;
@@ -640,6 +670,7 @@ export class MpcAudioEngine {
     }
 
     const voiceRecord: ActivePadVoice = {
+      startAt: now,
       source,
       gain,
       filter,
@@ -702,10 +733,10 @@ export class MpcAudioEngine {
     } catch (_) {}
   }
 
-  public triggerMetronomeClick(accent = false): void {
+  public triggerMetronomeClick(accent = false, when?: number): void {
     this.runWhenRunning(() => {
       if (!this.ctx || !this.masterGain) return;
-      const now = this.ctx.currentTime;
+      const now = Math.max(this.ctx.currentTime, when ?? 0);
       const osc = this.ctx.createOscillator();
       const gain = this.ctx.createGain();
       osc.type = 'triangle';
@@ -765,7 +796,7 @@ export class MpcAudioEngine {
     this.distDryGain.gain.setTargetAtTime(1.0, now, 0.04);
     this.distWetGain.gain.setTargetAtTime(distAmt > 0.01 ? 0.55 : 0.0, now, 0.04);
 
-    for (const voice of this.synthVoices.values()) {
+    for (const voice of [...this.synthVoices.values(), ...this.scheduledSynthVoices]) {
       voice.filter.type = clean.filter.type;
       voice.filter.frequency.setTargetAtTime(clean.filter.frequency, now, 0.03);
       voice.filter.Q.setTargetAtTime(clean.filter.Q, now, 0.03);
@@ -777,7 +808,7 @@ export class MpcAudioEngine {
     if (!this.ctx) return;
     const now = this.ctx.currentTime;
     const ratio = semitonesToPlaybackRate(this.pitchBendSemitones);
-    for (const voice of this.synthVoices.values()) {
+    for (const voice of [...this.synthVoices.values(), ...this.scheduledSynthVoices]) {
       for (const osc of voice.oscillators) {
         osc.frequency.setTargetAtTime(voice.baseFreq * ratio, now, 0.015);
       }
@@ -805,8 +836,13 @@ export class MpcAudioEngine {
       const oldest = this.synthVoices.keys().next().value;
       if (oldest) this.releaseSynthNote(oldest, true);
     }
+    const voice = this.buildSynthVoice(noteName, velocity, this.ctx.currentTime);
+    if (voice) this.synthVoices.set(voiceKey, voice);
+  }
 
-    const now = this.ctx.currentTime;
+  /** Creates and starts one synth voice at audio time `now` with the current patch. */
+  private buildSynthVoice(noteName: string, velocity: number, now: number): ActiveSynthVoice | null {
+    if (!this.ctx || !this.synthBus) return null;
     const baseFreq = noteNameToFreq(noteName);
     const bentFreq = baseFreq * semitonesToPlaybackRate(this.pitchBendSemitones);
     const oscType = this.patch.oscillator.type;
@@ -854,7 +890,111 @@ export class MpcAudioEngine {
       return osc;
     });
 
-    this.synthVoices.set(voiceKey, { oscillators, filter, ampGain, baseFreq });
+    return { oscillators, filter, ampGain, baseFreq };
+  }
+
+  /**
+   * Sequencer note with a known start and length, both on the audio clock, so chords,
+   * arps and synth steps stay in time however busy the page is. A new note with the same
+   * note name and voiceId cuts the previous one at its own start time.
+   */
+  public scheduleSynthNote(
+    noteName: string,
+    velocity: number,
+    when: number,
+    durationSec: number,
+    voiceId?: string
+  ): void {
+    if (this.htmlAudioFallback || !this.ctx || this.ctx.state !== 'running') {
+      this.triggerSynthNoteOn(noteName, velocity, voiceId);
+      window.setTimeout(() => this.releaseSynthNote(noteName, false, voiceId), durationSec * 1000);
+      return;
+    }
+    const startAt = Math.max(this.ctx.currentTime, when);
+    const key = synthVoiceKey(noteName, voiceId);
+
+    const previous = this.scheduledSynthByKey.get(key);
+    if (previous && previous.endAt > startAt) {
+      this.endScheduledVoice(previous, startAt, 0.02);
+    }
+
+    // Polyphony guard: fade the oldest overlapping scheduled voices
+    const live = Array.from(this.scheduledSynthVoices).filter((v) => v.endAt > startAt);
+    if (live.length >= 16) {
+      live
+        .sort((a, b) => a.startAt - b.startAt)
+        .slice(0, live.length - 15)
+        .forEach((v) => this.endScheduledVoice(v, startAt, 0.02));
+    }
+
+    const voice = this.buildSynthVoice(noteName, velocity, startAt);
+    if (!voice) return;
+    const scheduled: ScheduledSynthVoice = { ...voice, voiceId, startAt, endAt: Infinity };
+    this.scheduledSynthVoices.add(scheduled);
+    this.scheduledSynthByKey.set(key, scheduled);
+    voice.oscillators[0].onended = () => {
+      this.scheduledSynthVoices.delete(scheduled);
+      if (this.scheduledSynthByKey.get(key) === scheduled) this.scheduledSynthByKey.delete(key);
+      try {
+        voice.filter.disconnect();
+        voice.ampGain.disconnect();
+      } catch (_) {}
+    };
+    const releaseSec = Math.max(0.04, this.patch.envelope.release);
+    this.endScheduledVoice(scheduled, startAt + Math.max(0.02, durationSec), releaseSec);
+  }
+
+  /** Ends every scheduled note of one voice group (e.g. one chord track) at audio time `at`. */
+  public cutScheduledVoiceGroup(voiceId: string, at: number): void {
+    for (const v of this.scheduledSynthVoices) {
+      if (v.voiceId === voiceId && v.startAt < at && v.endAt > at) {
+        this.endScheduledVoice(v, at, 0.03);
+      }
+    }
+  }
+
+  private endScheduledVoice(voice: ScheduledSynthVoice, at: number, releaseSec: number): void {
+    if (at >= voice.endAt) return;
+    voice.endAt = at;
+    fadeOutAt(voice.ampGain.gain, at, releaseSec);
+    const stopAt = at + releaseSec + 0.05;
+    voice.oscillators.forEach((osc) => {
+      try {
+        osc.stop(stopAt);
+      } catch (_) {}
+    });
+  }
+
+  /** Silences every scheduled sequencer note, including ones that have not started yet. */
+  public cancelScheduledNotes(): void {
+    if (!this.ctx) return;
+    const now = this.ctx.currentTime;
+    for (const v of Array.from(this.scheduledSynthVoices)) {
+      if (v.startAt > now) {
+        v.endAt = now;
+        try {
+          v.ampGain.gain.cancelScheduledValues(0);
+          v.ampGain.gain.setValueAtTime(0, now);
+        } catch (_) {}
+        v.oscillators.forEach((osc) => {
+          try {
+            osc.stop(now);
+          } catch (_) {}
+        });
+      } else {
+        this.endScheduledVoice(v, now, 0.03);
+      }
+    }
+    for (const active of Array.from(this.activePadVoices)) {
+      if (active.startAt !== undefined && active.startAt > now) {
+        try {
+          active.gain.gain.cancelScheduledValues(0);
+          active.gain.gain.setValueAtTime(0, now);
+          active.source.stop(now);
+        } catch (_) {}
+        this.activePadVoices.delete(active);
+      }
+    }
   }
 
   public releaseSynthNote(noteName: string, immediate = false, voiceId?: string): void {
@@ -957,6 +1097,7 @@ export class MpcAudioEngine {
   }
 
   public stopAll(): void {
+    this.cancelScheduledNotes();
     for (const note of Array.from(this.synthVoices.keys())) {
       this.releaseSynthNote(note, true);
     }
