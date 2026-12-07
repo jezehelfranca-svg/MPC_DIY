@@ -5,6 +5,7 @@ import {
   Circle,
   CopyPlus,
   Download,
+  GitBranch,
   Layers,
   ListMusic,
   Merge,
@@ -25,6 +26,8 @@ import {
   type SequencePattern,
   type SongBlock,
 } from '../engine/sequencerLogic';
+import { LayerChip } from './LayerChip';
+import { SongFlowView } from './SongFlowView';
 
 interface SequencerScreenProps {
   sequences: SequencePattern[];
@@ -69,74 +72,14 @@ interface SequencerScreenProps {
     seqId: string,
     changes: Partial<Pick<LayerSlot, 'muted' | 'volume'>>
   ) => void;
+  stackStep: number;
+  onReorderSongBlock: (fromIdx: number, toIdx: number) => void;
   onToggleSongPlay: () => void;
   onAddSongBlock: (seqId: string) => void;
   onUpdateSongBlock: (blockId: string, patch: Partial<Pick<SongBlock, 'seqId' | 'repeats'>>) => void;
   onMoveSongBlock: (blockId: string, dir: -1 | 1) => void;
   onRemoveSongBlock: (blockId: string) => void;
 }
-
-interface LayerChipProps {
-  label: string;
-  title: string;
-  slot: LayerSlot | undefined;
-  onToggle: () => void;
-  onUpdate: (changes: Partial<Pick<LayerSlot, 'muted' | 'volume'>>) => void;
-}
-
-/** One sequence in a layer picker: tap to layer it, then mute or set its level. */
-const LayerChip: React.FC<LayerChipProps> = ({ label, title, slot, onToggle, onUpdate }) => {
-  const on = Boolean(slot);
-  return (
-    <div
-      className={`flex items-center gap-1 rounded border text-[11px] ${
-        on
-          ? slot!.muted
-            ? 'border-teal-500/30 bg-teal-950/20 opacity-60'
-            : 'border-teal-400/70 bg-teal-950/50'
-          : 'border-[#262e40] bg-[#0f131c]'
-      }`}
-    >
-      <button
-        type="button"
-        onClick={onToggle}
-        aria-pressed={on}
-        title={title}
-        className={`px-2 py-1 font-medium whitespace-nowrap cursor-pointer ${
-          on ? 'text-teal-200' : 'text-[#8e9ab0] hover:text-white'
-        }`}
-      >
-        {label}
-      </button>
-      {on && (
-        <>
-          <button
-            type="button"
-            onClick={() => onUpdate({ muted: !slot!.muted })}
-            aria-label={`${slot!.muted ? 'Unmute' : 'Mute'} layer ${label}`}
-            className="p-0.5 text-[#8c97ad] hover:text-white cursor-pointer"
-          >
-            {slot!.muted ? (
-              <VolumeX className="w-3 h-3 text-rose-400" />
-            ) : (
-              <Volume2 className="w-3 h-3" />
-            )}
-          </button>
-          <input
-            type="range"
-            min={0}
-            max={1.2}
-            step={0.05}
-            value={slot!.volume}
-            aria-label={`Layer ${label} level`}
-            onChange={(e) => onUpdate({ volume: Number(e.target.value) })}
-            className="w-14 accent-teal-400 cursor-pointer mr-1.5"
-          />
-        </>
-      )}
-    </div>
-  );
-};
 
 const STEP_COLOR: Record<PadAccentColor, string> = {
   rose: 'bg-rose-500 border-rose-400',
@@ -190,8 +133,10 @@ export const SequencerScreen: React.FC<SequencerScreenProps> = ({
   onMergeLayersDown,
   onToggleSongBlockLayer,
   onUpdateSongBlockLayer,
+  stackStep,
+  onReorderSongBlock,
 }) => {
-  const [subView, setSubView] = useState<'grid' | 'song'>('grid');
+  const [subView, setSubView] = useState<'grid' | 'song' | 'flow'>('grid');
   const [viewedBar, setViewedBar] = useState<number>(0);
 
   const seq = sequences[activeSeqIndex] ?? sequences[0];
@@ -248,12 +193,14 @@ export const SequencerScreen: React.FC<SequencerScreenProps> = ({
         <div className="flex flex-wrap items-center gap-2.5">
           <div>
             <h2 className="font-display text-sm font-semibold text-[#f1f5f9]">
-              {subView === 'song'
+              {subView === 'flow'
+                ? 'Song Flow · Node Chain'
+                : subView === 'song'
                 ? 'MPC Song Mode · Arranger'
                 : `MPC Grid Sequencer · ${seq.name}`}
             </h2>
             <div className="flex flex-wrap items-center gap-2 text-xs text-[#8894aa] font-mono mt-0.5">
-              {subView === 'song' ? (
+              {subView !== 'grid' ? (
                 <>
                   <span>{songBlocks.length} Blocks</span>
                   <span aria-hidden="true">·</span>
@@ -304,6 +251,19 @@ export const SequencerScreen: React.FC<SequencerScreenProps> = ({
             >
               <ListMusic className="w-3 h-3" />
               <span>Song</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => setSubView('flow')}
+              aria-pressed={subView === 'flow'}
+              className={`px-2 py-1 rounded font-semibold flex items-center gap-1 cursor-pointer transition-colors ${
+                subView === 'flow'
+                  ? 'bg-teal-500 text-slate-950'
+                  : 'text-[#9aa5ba] hover:text-white'
+              }`}
+            >
+              <GitBranch className="w-3 h-3" />
+              <span>Flow</span>
             </button>
           </div>
         </div>
@@ -402,7 +362,31 @@ export const SequencerScreen: React.FC<SequencerScreenProps> = ({
         )}
       </div>
 
-      {subView === 'song' ? (
+      {subView === 'flow' ? (
+        <SongFlowView
+          sequences={sequences}
+          activeSeqIndex={activeSeqIndex}
+          songBlocks={songBlocks}
+          liveLayers={liveLayers}
+          isPlaying={isPlaying}
+          songModePlaying={songModePlaying}
+          activeSongBlockIndex={activeSongBlockIndex}
+          activeSongRepeat={activeSongRepeat}
+          stackStep={stackStep}
+          onOpenSequence={(idx) => {
+            if (!songModePlaying) onSelectSequence(idx);
+            setSubView('grid');
+          }}
+          onAddSongBlock={onAddSongBlock}
+          onReorderSongBlock={onReorderSongBlock}
+          onUpdateSongBlock={onUpdateSongBlock}
+          onRemoveSongBlock={onRemoveSongBlock}
+          onToggleSongBlockLayer={onToggleSongBlockLayer}
+          onUpdateSongBlockLayer={onUpdateSongBlockLayer}
+          onToggleLiveLayer={onToggleLiveLayer}
+          onUpdateLiveLayer={onUpdateLiveLayer}
+        />
+      ) : subView === 'song' ? (
         /* MPC Song Mode Arranger View */
         <div className="flex-1 flex flex-col gap-2.5 rounded-md border border-[#212736] bg-[#0a0d14] p-3 overflow-y-auto">
           <div className="flex flex-wrap items-center justify-between gap-2 pb-2 border-b border-[#1c2230]">

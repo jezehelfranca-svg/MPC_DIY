@@ -71,6 +71,7 @@ import {
   renderSongToWavBlob,
 } from './engine/wavExporter';
 import { applyChopArrangementToSequence, type ChopSlot } from './engine/chopArranger';
+import { reorderSongBlocks } from './engine/flowLayout';
 
 type ActiveScreen = 'sampler' | 'sequencer' | 'synth' | 'torus' | 'mixer' | 'harmony';
 
@@ -150,6 +151,7 @@ export default function App() {
   const [activeSongRepeat, setActiveSongRepeat] = useState(0);
   // Sequences layered live under the one being edited (MPC-style layer stack)
   const [liveLayers, setLiveLayers] = useState<LayerSlot[]>([]);
+  const [stackStep, setStackStep] = useState(0);
 
   // Synth, AI, Mirror, Lydian, Torus & Keybed State
   const [patch, setPatch] = useState<SynthPatch>(() => JSON.parse(JSON.stringify(DEFAULT_PATCH)));
@@ -740,6 +742,7 @@ export default function App() {
     }
     releaseActiveSeqChord();
     stackStepRef.current = 0;
+    setStackStep(0);
     setCurrentStep(0);
   }, [releaseActiveSeqChord]);
 
@@ -797,8 +800,39 @@ export default function App() {
       return resolveLayerStack(active?.id, liveLayersRef.current, seqs);
     };
 
+    let pendingSongAdvance = false;
+    const advanceSongPass = () => {
+      if (songModePlayingRef.current && songBlocksRef.current.length > 0) {
+        const blocks = songBlocksRef.current;
+        const curBlockIdx = activeSongBlockIndexRef.current % blocks.length;
+        const curBlock = blocks[curBlockIdx];
+        const nextRep = activeSongRepeatRef.current + 1;
+        if (nextRep < Math.max(1, curBlock.repeats)) {
+          activeSongRepeatRef.current = nextRep;
+          setActiveSongRepeat(nextRep);
+        } else {
+          const nextBlockIdx = (curBlockIdx + 1) % blocks.length;
+          activeSongBlockIndexRef.current = nextBlockIdx;
+          setActiveSongBlockIndex(nextBlockIdx);
+          activeSongRepeatRef.current = 0;
+          setActiveSongRepeat(0);
+          const targetSeqIdx = sequencesRef.current.findIndex(
+            (s) => s.id === blocks[nextBlockIdx].seqId
+          );
+          if (targetSeqIdx >= 0) {
+            activeSeqIndexRef.current = targetSeqIdx;
+            setActiveSeqIndex(targetSeqIdx);
+          }
+        }
+      }
+    };
+
     const runStep = () => {
       if (cancelled) return;
+      if (pendingSongAdvance) {
+        pendingSongAdvance = false;
+        advanceSongPass();
+      }
       const stack = getPlayingStack();
       const stackSteps = getStackLengthSteps(stack);
       if (stepIdx >= stackSteps) stepIdx = 0;
@@ -806,6 +840,7 @@ export default function App() {
       const activeSeq = sequencesRef.current[activeSeqIndexRef.current];
       const activeLocal = activeSeq ? getLayerStepIndex(stepIdx, activeSeq) : stepIdx;
       stackStepRef.current = stepIdx;
+      setStackStep(stepIdx);
       setCurrentStep(activeLocal);
       currentStepRef.current = activeLocal;
 
@@ -877,29 +912,9 @@ export default function App() {
       let nextStep = stepIdx + 1;
       if (nextStep >= stackSteps) {
         nextStep = 0;
-        if (songModePlayingRef.current && songBlocksRef.current.length > 0) {
-          const blocks = songBlocksRef.current;
-          const curBlockIdx = activeSongBlockIndexRef.current % blocks.length;
-          const curBlock = blocks[curBlockIdx];
-          const nextRep = activeSongRepeatRef.current + 1;
-          if (nextRep < Math.max(1, curBlock.repeats)) {
-            activeSongRepeatRef.current = nextRep;
-            setActiveSongRepeat(nextRep);
-          } else {
-            const nextBlockIdx = (curBlockIdx + 1) % blocks.length;
-            activeSongBlockIndexRef.current = nextBlockIdx;
-            setActiveSongBlockIndex(nextBlockIdx);
-            activeSongRepeatRef.current = 0;
-            setActiveSongRepeat(0);
-            const targetSeqIdx = sequencesRef.current.findIndex(
-              (s) => s.id === blocks[nextBlockIdx].seqId
-            );
-            if (targetSeqIdx >= 0) {
-              activeSeqIndexRef.current = targetSeqIdx;
-              setActiveSeqIndex(targetSeqIdx);
-            }
-          }
-        }
+        // Move to the next pass/block when the next step actually sounds,
+        // so the playhead never pairs this pass's last step with the next pass.
+        pendingSongAdvance = true;
       }
 
       const baseMs = getStepDurationMs(bpmRef.current, 4);
@@ -2279,6 +2294,10 @@ export default function App() {
                   notify('Cleared all steps in current sequence.', 'info');
                 }}
                 liveLayers={liveLayers}
+                stackStep={stackStep}
+                onReorderSongBlock={(fromIdx, toIdx) => {
+                  setSongBlocks((prev) => reorderSongBlocks(prev, fromIdx, toIdx));
+                }}
                 onToggleLiveLayer={(seqId) => {
                   setLiveLayers((prev) => toggleLayerSlot(prev, seqId));
                 }}

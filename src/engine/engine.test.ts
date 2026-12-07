@@ -430,3 +430,111 @@ test('Layer stacks play sequences together, loop shorter layers, and merge down'
   assert.equal(mergedChord.stepGates?.[48], 8);
   assert.equal(mergedChord.stepGates?.[1], null);
 });
+
+test('Song flow graph chains blocks in play order, shows layers and loops back', async () => {
+  const {
+    computeSongFlow,
+    computeLiveFlow,
+    getFlowNodeProgress,
+    reorderSongBlocks,
+    getDropIndexForPoint,
+    getFlowNodesPerRow,
+    fitFlowToViewport,
+    panToShowNode,
+    FLOW_NODE_WIDTH,
+    FLOW_NODE_GAP,
+    FLOW_PADDING,
+  } = await import('./flowLayout');
+  const { setSequenceBarLength } = await import('./sequencerLogic');
+
+  const drums = DEMO_SEQUENCES[0];
+  const keys = setSequenceBarLength(DEMO_SEQUENCES[1], 2);
+  const seqs = [drums, keys, DEMO_SEQUENCES[2]];
+  const blocks = [
+    { id: 'intro', seqId: drums.id, repeats: 2 },
+    { id: 'verse', seqId: drums.id, repeats: 1, layers: [{ seqId: keys.id, muted: false, volume: 0.8 }] },
+    { id: 'gone', seqId: 'deleted-seq', repeats: 1 },
+  ];
+
+  const g = computeSongFlow(blocks, seqs);
+  assert.deepEqual(g.nodes.map((n) => n.id), ['intro', 'verse', 'gone']);
+  assert.deepEqual(g.nodes.map((n) => n.index), [0, 1, 2]);
+  // left to right with a fixed pitch
+  assert.equal(g.nodes[1].x - g.nodes[0].x, FLOW_NODE_WIDTH + FLOW_NODE_GAP);
+  // bars: intro 1 bar x2, verse stack is 2 bars (keys layer), missing block plays nothing
+  assert.deepEqual(g.nodes.map((n) => [n.bars, n.repeats, n.totalBars, n.startBar]), [
+    [1, 2, 2, 0],
+    [2, 1, 2, 2],
+    [1, 1, 0, 4],
+  ]);
+  assert.equal(g.totalBars, 4);
+  assert.equal(g.nodes[1].layers.length, 1);
+  assert.equal(g.nodes[1].layers[0].name, keys.name);
+  assert.equal(g.nodes[1].height > g.nodes[0].height, true);
+  assert.equal(g.nodes[2].missing, true);
+  // arrows: two "next" arrows plus one loop back from last to first
+  assert.deepEqual(g.edges.map((e) => [e.kind, e.from, e.to]), [
+    ['next', 'intro', 'verse'],
+    ['next', 'verse', 'gone'],
+    ['loop', 'gone', 'intro'],
+  ]);
+  assert.ok(g.edges[0].path.startsWith(`M ${g.nodes[0].x + FLOW_NODE_WIDTH} `));
+  assert.ok(g.height > g.nodes[1].y + g.nodes[1].height);
+
+  // Empty song: no nodes or arrows
+  const empty = computeSongFlow([], seqs);
+  assert.equal(empty.nodes.length, 0);
+  assert.equal(empty.edges.length, 0);
+
+  // Live mode: one node, layers attached, no song loop arrow
+  const live = computeLiveFlow(drums, [{ seqId: keys.id, muted: true, volume: 1 }], seqs);
+  assert.equal(live.nodes.length, 1);
+  assert.equal(live.nodes[0].bars, 1); // muted layer doesn't lengthen the loop
+  assert.equal(live.nodes[0].layers[0].muted, true);
+  assert.equal(live.edges.length, 0);
+
+  // Progress counts every repeat
+  assert.equal(getFlowNodeProgress(g.nodes[0], 0, 15), 0.5);
+  assert.equal(getFlowNodeProgress(g.nodes[0], 1, 15), 1);
+  assert.equal(getFlowNodeProgress(g.nodes[1], 0, 0), 1 / 32);
+
+  // Drag-to-reorder helpers
+  assert.deepEqual(reorderSongBlocks(blocks, 0, 2).map((b) => b.id), ['verse', 'gone', 'intro']);
+  assert.equal(reorderSongBlocks(blocks, 1, 1), blocks);
+  const pitch = FLOW_NODE_WIDTH + FLOW_NODE_GAP;
+  const n0 = g.nodes[0];
+  const cy = n0.y + n0.height / 2;
+  assert.equal(getDropIndexForPoint(g, n0.x + 100, cy), 0);
+  assert.equal(getDropIndexForPoint(g, n0.x + 100 + pitch * 1.4, cy), 1);
+  assert.equal(getDropIndexForPoint(g, n0.x + pitch * 9, cy), 2);
+  assert.equal(getDropIndexForPoint(g, -500, cy), 0);
+
+  // Wrapping: 5 blocks, 2 per row -> 3 rows, arrows wrap between rows
+  const many = Array.from({ length: 5 }, (_, i) => ({ id: `b${i}`, seqId: drums.id, repeats: 1 }));
+  assert.equal(getFlowNodesPerRow(FLOW_PADDING * 2 + 60 + FLOW_NODE_WIDTH * 2 + FLOW_NODE_GAP), 2);
+  assert.equal(getFlowNodesPerRow(10), 1);
+  const wrapped = computeSongFlow(many, seqs, 2);
+  assert.equal(wrapped.perRow, 2);
+  assert.deepEqual(wrapped.nodes.map((n) => n.x === wrapped.nodes[0].x), [true, false, true, false, true]);
+  assert.ok(wrapped.nodes[2].y > wrapped.nodes[0].y);
+  assert.ok(wrapped.nodes[4].y > wrapped.nodes[2].y);
+  assert.equal(wrapped.edges.filter((e) => e.kind === 'next').length, 4);
+  assert.equal(wrapped.edges.filter((e) => e.kind === 'loop').length, 1);
+  assert.ok(wrapped.width < g.width + pitch); // narrower than the unwrapped chain
+  // dropping onto the second row picks a second-row slot
+  const r1 = wrapped.nodes[3];
+  assert.equal(getDropIndexForPoint(wrapped, r1.x + 100, r1.y + r1.height / 2), 3);
+
+  const fit = fitFlowToViewport({ width: 2000, height: 400 }, 1000, 400);
+  assert.equal(fit.zoom, 0.5);
+  assert.equal(fit.panX, 0);
+  assert.equal(fit.panY, 100);
+  // Auto-fit keeps nodes readable: a long chain starts at the left instead of shrinking
+  const readable = fitFlowToViewport({ width: 2000, height: 400 }, 1000, 400, 0.75);
+  assert.equal(readable.zoom, 0.75);
+  assert.equal(readable.panX, 16);
+  const v0 = { zoom: 1, panX: 0, panY: 0 };
+  assert.equal(panToShowNode({ x: 100, y: 50, width: 200, height: 100 }, v0, 900, 400), null);
+  assert.deepEqual(panToShowNode({ x: 1500, y: 50, width: 200, height: 100 }, v0, 900, 400), { panX: 300 - 1500, panY: 0 });
+  assert.deepEqual(panToShowNode({ x: 100, y: 600, width: 200, height: 100 }, v0, 900, 400), { panX: 0, panY: 200 - 650 });
+});
