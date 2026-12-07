@@ -5,7 +5,9 @@ import {
   Circle,
   CopyPlus,
   Download,
+  Layers,
   ListMusic,
+  Merge,
   Play,
   Plus,
   Square,
@@ -15,7 +17,10 @@ import {
 } from 'lucide-react';
 import {
   computeSongTotalBars,
+  getStackLengthSteps,
   getStepDurationMs,
+  resolveLayerStack,
+  type LayerSlot,
   type PadAccentColor,
   type SequencePattern,
   type SongBlock,
@@ -53,12 +58,85 @@ interface SequencerScreenProps {
   onAddSelectedPadTrack: () => void;
   onClearPattern: () => void;
   onAuditionTrack: (trackId: string) => void;
+  liveLayers: LayerSlot[];
+  onToggleLiveLayer: (seqId: string) => void;
+  onUpdateLiveLayer: (seqId: string, changes: Partial<Pick<LayerSlot, 'muted' | 'volume'>>) => void;
+  onClearLiveLayers: () => void;
+  onMergeLayersDown: () => void;
+  onToggleSongBlockLayer: (blockId: string, seqId: string) => void;
+  onUpdateSongBlockLayer: (
+    blockId: string,
+    seqId: string,
+    changes: Partial<Pick<LayerSlot, 'muted' | 'volume'>>
+  ) => void;
   onToggleSongPlay: () => void;
   onAddSongBlock: (seqId: string) => void;
   onUpdateSongBlock: (blockId: string, patch: Partial<Pick<SongBlock, 'seqId' | 'repeats'>>) => void;
   onMoveSongBlock: (blockId: string, dir: -1 | 1) => void;
   onRemoveSongBlock: (blockId: string) => void;
 }
+
+interface LayerChipProps {
+  label: string;
+  title: string;
+  slot: LayerSlot | undefined;
+  onToggle: () => void;
+  onUpdate: (changes: Partial<Pick<LayerSlot, 'muted' | 'volume'>>) => void;
+}
+
+/** One sequence in a layer picker: tap to layer it, then mute or set its level. */
+const LayerChip: React.FC<LayerChipProps> = ({ label, title, slot, onToggle, onUpdate }) => {
+  const on = Boolean(slot);
+  return (
+    <div
+      className={`flex items-center gap-1 rounded border text-[11px] ${
+        on
+          ? slot!.muted
+            ? 'border-teal-500/30 bg-teal-950/20 opacity-60'
+            : 'border-teal-400/70 bg-teal-950/50'
+          : 'border-[#262e40] bg-[#0f131c]'
+      }`}
+    >
+      <button
+        type="button"
+        onClick={onToggle}
+        aria-pressed={on}
+        title={title}
+        className={`px-2 py-1 font-medium whitespace-nowrap cursor-pointer ${
+          on ? 'text-teal-200' : 'text-[#8e9ab0] hover:text-white'
+        }`}
+      >
+        {label}
+      </button>
+      {on && (
+        <>
+          <button
+            type="button"
+            onClick={() => onUpdate({ muted: !slot!.muted })}
+            aria-label={`${slot!.muted ? 'Unmute' : 'Mute'} layer ${label}`}
+            className="p-0.5 text-[#8c97ad] hover:text-white cursor-pointer"
+          >
+            {slot!.muted ? (
+              <VolumeX className="w-3 h-3 text-rose-400" />
+            ) : (
+              <Volume2 className="w-3 h-3" />
+            )}
+          </button>
+          <input
+            type="range"
+            min={0}
+            max={1.2}
+            step={0.05}
+            value={slot!.volume}
+            aria-label={`Layer ${label} level`}
+            onChange={(e) => onUpdate({ volume: Number(e.target.value) })}
+            className="w-14 accent-teal-400 cursor-pointer mr-1.5"
+          />
+        </>
+      )}
+    </div>
+  );
+};
 
 const STEP_COLOR: Record<PadAccentColor, string> = {
   rose: 'bg-rose-500 border-rose-400',
@@ -105,6 +183,13 @@ export const SequencerScreen: React.FC<SequencerScreenProps> = ({
   onUpdateSongBlock,
   onMoveSongBlock,
   onRemoveSongBlock,
+  liveLayers,
+  onToggleLiveLayer,
+  onUpdateLiveLayer,
+  onClearLiveLayers,
+  onMergeLayersDown,
+  onToggleSongBlockLayer,
+  onUpdateSongBlockLayer,
 }) => {
   const [subView, setSubView] = useState<'grid' | 'song'>('grid');
   const [viewedBar, setViewedBar] = useState<number>(0);
@@ -146,6 +231,10 @@ export const SequencerScreen: React.FC<SequencerScreenProps> = ({
         )
         .filter(Boolean)
     : [];
+
+  const liveStack = resolveLayerStack(seq.id, liveLayers, sequences);
+  const liveLayerCount = liveStack.length - 1;
+  const liveStackBars = Math.max(1, Math.round(getStackLengthSteps(liveStack) / 16));
 
   const totalSongBars = computeSongTotalBars(songBlocks, sequences);
   const songEstSeconds = Number(
@@ -318,7 +407,7 @@ export const SequencerScreen: React.FC<SequencerScreenProps> = ({
         <div className="flex-1 flex flex-col gap-2.5 rounded-md border border-[#212736] bg-[#0a0d14] p-3 overflow-y-auto">
           <div className="flex flex-wrap items-center justify-between gap-2 pb-2 border-b border-[#1c2230]">
             <p className="text-xs text-[#9aa5ba]">
-              Chain your sequences into a full beat arrangement (Intro → Verse → Hook) and bounce the whole Song to WAV.
+              Chain your sequences into a full beat arrangement (Intro → Verse → Hook) and bounce the whole Song to WAV. Layer extra sequences on any block to stack drums, bass and chords.
             </p>
             <button
               type="button"
@@ -337,8 +426,9 @@ export const SequencerScreen: React.FC<SequencerScreenProps> = ({
           ) : (
             <div className="flex flex-col gap-1.5">
               {songBlocks.map((blk, idx) => {
-                const matchedSeq = sequences.find((s) => s.id === blk.seqId) ?? sequences[0];
-                const seqBarsCount = Math.max(1, Math.round((matchedSeq.stepsCount || 16) / 16));
+                const blockStack = resolveLayerStack(blk.seqId, blk.layers, sequences);
+                const seqBarsCount = Math.max(1, Math.round(getStackLengthSteps(blockStack) / 16));
+                const blockLayerCount = Math.max(0, blockStack.length - 1);
                 const isActiveBlock = songModePlaying && activeSongBlockIndex === idx;
 
                 return (
@@ -395,6 +485,7 @@ export const SequencerScreen: React.FC<SequencerScreenProps> = ({
 
                       <span className="font-mono text-[11px] text-[#7f8ba3] hidden sm:inline">
                         {seqBarsCount * blk.repeats} {seqBarsCount * blk.repeats === 1 ? 'bar' : 'bars'}
+                        {blockLayerCount > 0 ? ` · +${blockLayerCount} layer${blockLayerCount > 1 ? 's' : ''}` : ''}
                         {isActiveBlock ? ` · Pass ${activeSongRepeat + 1}/${blk.repeats}` : ''}
                       </span>
                     </div>
@@ -427,6 +518,32 @@ export const SequencerScreen: React.FC<SequencerScreenProps> = ({
                         <Trash2 className="w-3.5 h-3.5" />
                       </button>
                     </div>
+
+                    {sequences.length > 1 && (
+                      <div
+                        className="basis-full flex flex-wrap items-center gap-1 pt-1"
+                        role="group"
+                        aria-label={`Song Block ${idx + 1} Layers`}
+                      >
+                        <span className="flex items-center gap-1 text-[10px] font-mono uppercase tracking-wide text-teal-300/80 mr-0.5">
+                          <Layers className="w-3 h-3" />
+                          Layers
+                        </span>
+                        {sequences.map((s, sIdx) => {
+                          if (s.id === blk.seqId) return null;
+                          return (
+                            <LayerChip
+                              key={s.id}
+                              label={`Seq ${sIdx + 1}`}
+                              title={`Play "${s.name}" together with this block`}
+                              slot={blk.layers?.find((l) => l.seqId === s.id)}
+                              onToggle={() => onToggleSongBlockLayer(blk.id, s.id)}
+                              onUpdate={(changes) => onUpdateSongBlockLayer(blk.id, s.id, changes)}
+                            />
+                          );
+                        })}
+                      </div>
+                    )}
                   </div>
                 );
               })}
@@ -452,6 +569,10 @@ export const SequencerScreen: React.FC<SequencerScreenProps> = ({
                   }`}
                 >
                   Seq {idx + 1}: {s.name}
+                  {idx !== activeSeqIndex &&
+                    liveLayers.some((l) => l.seqId === s.id && !l.muted) && (
+                      <Layers className="inline w-3 h-3 ml-1 text-teal-300" aria-label="layered" />
+                    )}
                 </button>
               ))}
               <button
@@ -501,6 +622,60 @@ export const SequencerScreen: React.FC<SequencerScreenProps> = ({
               </button>
             </div>
           </div>
+
+          {/* Live Layer Stack: sequences that play together with the one being edited */}
+          {sequences.length > 1 && (
+            <div
+              role="group"
+              aria-label="Live Layers"
+              data-testid="live-layers"
+              className="flex flex-wrap items-center gap-1.5 px-2 py-1.5 rounded border border-teal-500/25 bg-[#0b1214]"
+            >
+              <span className="flex items-center gap-1 text-[11px] font-semibold text-teal-200 mr-1">
+                <Layers className="w-3.5 h-3.5" />
+                Layer with:
+              </span>
+              {sequences.map((s, idx) => {
+                if (idx === activeSeqIndex) return null;
+                return (
+                  <LayerChip
+                    key={s.id}
+                    label={`Seq ${idx + 1}`}
+                    title={`Play "${s.name}" together with ${seq.name}`}
+                    slot={liveLayers.find((l) => l.seqId === s.id)}
+                    onToggle={() => onToggleLiveLayer(s.id)}
+                    onUpdate={(changes) => onUpdateLiveLayer(s.id, changes)}
+                  />
+                );
+              })}
+              <div className="flex items-center gap-1 ml-auto">
+                {liveLayerCount > 0 && (
+                  <span className="font-mono text-[10px] text-teal-300/80" data-testid="live-stack-label">
+                    {liveLayerCount + 1} playing · {liveStackBars} {liveStackBars === 1 ? 'bar' : 'bars'} loop
+                  </span>
+                )}
+                <button
+                  type="button"
+                  onClick={onMergeLayersDown}
+                  disabled={liveLayerCount === 0}
+                  title="Copy this sequence and its layers into one new sequence"
+                  className="px-2 py-1 rounded bg-teal-700/40 hover:bg-teal-600/50 disabled:opacity-40 border border-teal-500/40 text-teal-100 text-[11px] font-semibold flex items-center gap-1 whitespace-nowrap cursor-pointer"
+                >
+                  <Merge className="w-3 h-3" />
+                  <span>Merge Down</span>
+                </button>
+                {liveLayers.length > 0 && (
+                  <button
+                    type="button"
+                    onClick={onClearLiveLayers}
+                    className="px-2 py-1 rounded text-[11px] text-[#8e9ab0] hover:text-white cursor-pointer"
+                  >
+                    Clear
+                  </button>
+                )}
+              </div>
+            </div>
+          )}
 
           {/* Multi-Bar Pager + Chord Step-Rec Jump Strip */}
           {(seqBars > 1 || chordStepRec) && (

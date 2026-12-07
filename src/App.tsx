@@ -42,14 +42,21 @@ import {
   getNextChordStepCursor,
   getNoteRepeatIntervalMs,
   getStepDurationMs,
+  getLayerStepIndex,
+  getStackLengthSteps,
   getSwingOffsetMs,
+  mergeLayerStack,
   PAD_KEYBOARD_SHORTCUTS,
+  resolveLayerStack,
+  toggleLayerSlot,
+  updateLayerSlot,
   recordChordToSequence,
   recordPadStepToSequence,
   setSequenceBarLength,
   toggleChordProgStep,
   toggleTrackStep,
   type ChordStepEvent,
+  type LayerSlot,
   type NoteRepeatDivision,
   type PadBankId,
   type PadConfig,
@@ -140,6 +147,8 @@ export default function App() {
   const [songModePlaying, setSongModePlaying] = useState(false);
   const [activeSongBlockIndex, setActiveSongBlockIndex] = useState(0);
   const [activeSongRepeat, setActiveSongRepeat] = useState(0);
+  // Sequences layered live under the one being edited (MPC-style layer stack)
+  const [liveLayers, setLiveLayers] = useState<LayerSlot[]>([]);
 
   // Synth, AI, Mirror, Lydian, Torus & Keybed State
   const [patch, setPatch] = useState<SynthPatch>(() => JSON.parse(JSON.stringify(DEFAULT_PATCH)));
@@ -219,13 +228,18 @@ export default function App() {
   activeSongBlockIndexRef.current = activeSongBlockIndex;
   const activeSongRepeatRef = useRef(activeSongRepeat);
   activeSongRepeatRef.current = activeSongRepeat;
+  const liveLayersRef = useRef(liveLayers);
+  liveLayersRef.current = liveLayers;
+  // Position inside the whole layer stack (the active sequence's own step is currentStep)
+  const stackStepRef = useRef(0);
   const lastChordRef = useRef<ChordStepEvent>({
     symbol: CHORD_PAD_BANK[0].symbol,
     notes: CHORD_PAD_BANK[0].notes.slice(),
     padIndex: 0,
   });
-  const activeSeqChordNotesRef = useRef<string[]>([]);
-  const seqChordReleaseTimerRef = useRef<number | null>(null);
+  // One chord voice per layer so stacked chord tracks don't cut each other off
+  const activeSeqChordNotesRef = useRef<Map<string, string[]>>(new Map());
+  const seqChordReleaseTimerRef = useRef<Map<string, number>>(new Map());
   const noteRepeatTimersRef = useRef<Map<number, number>>(new Map());
   const sourceNoteMapRef = useRef<Map<string, string[]>>(new Map());
   const activeChordPadRef = useRef<Map<number, string[]>>(new Map());
@@ -481,8 +495,12 @@ export default function App() {
     setIsExportingWav(true);
     try {
       const seq = sequencesRef.current[activeSeqIndexRef.current];
+      const layers = resolveLayerStack(seq.id, liveLayersRef.current, sequencesRef.current).filter(
+        (l) => !l.isMain
+      );
       const result = await renderSequenceToWavBlob({
         sequence: seq,
+        layers,
         bpm: bpmRef.current,
         swing: swingRef.current,
         bars: exportBars,
@@ -688,16 +706,27 @@ export default function App() {
   // -------------------------
   // STEP SEQUENCER CLOCK (WITH MPC SWING)
   // -------------------------
-  const releaseActiveSeqChord = useCallback(() => {
-    if (seqChordReleaseTimerRef.current !== null) {
-      window.clearTimeout(seqChordReleaseTimerRef.current);
-      seqChordReleaseTimerRef.current = null;
+  const releaseSeqChordVoice = useCallback((voiceKey: string) => {
+    const timer = seqChordReleaseTimerRef.current.get(voiceKey);
+    if (timer !== undefined) {
+      window.clearTimeout(timer);
+      seqChordReleaseTimerRef.current.delete(voiceKey);
     }
-    if (activeSeqChordNotesRef.current.length > 0) {
-      activeSeqChordNotesRef.current.forEach((n) => mpcAudio.releaseSynthNote(n));
-      activeSeqChordNotesRef.current = [];
+    const notes = activeSeqChordNotesRef.current.get(voiceKey);
+    if (notes && notes.length > 0) {
+      notes.forEach((n) => mpcAudio.releaseSynthNote(n, false, voiceKey));
     }
+    activeSeqChordNotesRef.current.delete(voiceKey);
   }, []);
+
+  const releaseActiveSeqChord = useCallback(() => {
+    Array.from(
+      new Set([
+        ...activeSeqChordNotesRef.current.keys(),
+        ...seqChordReleaseTimerRef.current.keys(),
+      ])
+    ).forEach((key) => releaseSeqChordVoice(key));
+  }, [releaseSeqChordVoice]);
 
   const stopSequencer = useCallback(() => {
     setIsPlaying(false);
@@ -709,6 +738,7 @@ export default function App() {
       seqTimerRef.current = null;
     }
     releaseActiveSeqChord();
+    stackStepRef.current = 0;
     setCurrentStep(0);
   }, [releaseActiveSeqChord]);
 
@@ -732,6 +762,7 @@ export default function App() {
     activeSongRepeatRef.current = 0;
     setActiveSongRepeat(0);
     currentStepRef.current = 0;
+    stackStepRef.current = 0;
     setCurrentStep(0);
     songModePlayingRef.current = true;
     setSongModePlaying(true);
@@ -749,31 +780,52 @@ export default function App() {
     }
 
     let cancelled = false;
-    let stepIdx = currentStepRef.current;
+    let stepIdx = stackStepRef.current;
+
+    // The sequences that sound right now: the song block's stack in Song Mode,
+    // otherwise the sequence being edited plus any live layers.
+    const getPlayingStack = () => {
+      const seqs = sequencesRef.current;
+      if (songModePlayingRef.current && songBlocksRef.current.length > 0) {
+        const blocks = songBlocksRef.current;
+        const blk = blocks[activeSongBlockIndexRef.current % blocks.length];
+        const stack = resolveLayerStack(blk.seqId, blk.layers, seqs);
+        if (stack.length > 0) return stack;
+      }
+      const active = seqs[activeSeqIndexRef.current];
+      return resolveLayerStack(active?.id, liveLayersRef.current, seqs);
+    };
 
     const runStep = () => {
       if (cancelled) return;
-      const seq = sequencesRef.current[activeSeqIndexRef.current];
-      const seqSteps = Math.max(16, seq?.stepsCount || 16);
-      if (stepIdx >= seqSteps) stepIdx = 0;
+      const stack = getPlayingStack();
+      const stackSteps = getStackLengthSteps(stack);
+      if (stepIdx >= stackSteps) stepIdx = 0;
 
-      setCurrentStep(stepIdx);
-      currentStepRef.current = stepIdx;
+      const activeSeq = sequencesRef.current[activeSeqIndexRef.current];
+      const activeLocal = activeSeq ? getLayerStepIndex(stepIdx, activeSeq) : stepIdx;
+      stackStepRef.current = stepIdx;
+      setCurrentStep(activeLocal);
+      currentStepRef.current = activeLocal;
 
       if (metronomeRef.current && stepIdx % 4 === 0) {
         mpcAudio.triggerMetronomeClick(stepIdx % 16 === 0);
       }
 
-      if (seq) {
+      for (const layer of stack) {
+        const seq = layer.seq;
+        const layerStep = getLayerStepIndex(stepIdx, seq);
+        const layerVol = layer.volume;
+        if (layerVol <= 0) continue;
         for (const track of seq.tracks) {
           if (track.muted) continue;
-          const vel = track.steps[stepIdx] || 0;
+          const vel = Math.min(1.2, (track.steps[layerStep] || 0) * layerVol);
           if (vel <= 0) continue;
 
           if (track.type === 'pad' && track.padId) {
             const pad = findPadById(track.padId);
-            const stepTune = track.stepTunes?.[stepIdx];
-            const stepCutoff = track.stepCutoffs?.[stepIdx];
+            const stepTune = track.stepTunes?.[layerStep];
+            const stepCutoff = track.stepCutoffs?.[layerStep];
             mpcAudio.triggerPad(
               pad,
               vel,
@@ -786,39 +838,43 @@ export default function App() {
             );
             flashPadVisual(pad.id);
           } else if (track.type === 'chordProg') {
-            const stepChord = track.stepChords?.[stepIdx];
+            const stepChord = track.stepChords?.[layerStep];
             if (stepChord && stepChord.notes.length > 0) {
-              releaseActiveSeqChord();
-              const gateSteps = getChordGateSteps(track, stepIdx);
+              const voiceKey = `${seq.id}:${track.id}`;
+              releaseSeqChordVoice(voiceKey);
+              const gateSteps = track.stepGates?.[layerStep] ?? getChordGateSteps(track, layerStep);
               const gateMs = Math.max(120, Math.round(getStepDurationMs(bpmRef.current, 4) * gateSteps * 0.92));
               const resolvedNotes = Array.from(
                 new Set(stepChord.notes.flatMap((n) => resolveMirroredNotes(n, mirrorModeRef.current)))
               );
               const gainScale = resolvedNotes.length > stepChord.notes.length ? 0.56 : 0.72;
               resolvedNotes.forEach((note) => {
-                mpcAudio.triggerSynthNoteOn(note, vel * gainScale);
+                mpcAudio.triggerSynthNoteOn(note, vel * gainScale, voiceKey);
               });
-              activeSeqChordNotesRef.current = resolvedNotes;
+              activeSeqChordNotesRef.current.set(voiceKey, resolvedNotes);
               flashPadVisual(`chords-${stepChord.padIndex}`);
-              seqChordReleaseTimerRef.current = window.setTimeout(() => {
-                resolvedNotes.forEach((note) => mpcAudio.releaseSynthNote(note));
-                if (activeSeqChordNotesRef.current === resolvedNotes) {
-                  activeSeqChordNotesRef.current = [];
+              const timer = window.setTimeout(() => {
+                seqChordReleaseTimerRef.current.delete(voiceKey);
+                if (activeSeqChordNotesRef.current.get(voiceKey) === resolvedNotes) {
+                  resolvedNotes.forEach((note) => mpcAudio.releaseSynthNote(note, false, voiceKey));
+                  activeSeqChordNotesRef.current.delete(voiceKey);
                 }
               }, gateMs);
+              seqChordReleaseTimerRef.current.set(voiceKey, timer);
             }
           } else if (track.type === 'synth' && track.synthNotes?.length) {
             const gateMs = Math.max(90, getStepDurationMs(bpmRef.current, 4) * 1.6);
+            const synthVoiceId = `${seq.id}:${track.id}`;
             track.synthNotes.forEach((note) => {
-              mpcAudio.triggerSynthNoteOn(note, vel * 0.72);
-              window.setTimeout(() => mpcAudio.releaseSynthNote(note), gateMs);
+              mpcAudio.triggerSynthNoteOn(note, vel * 0.72, synthVoiceId);
+              window.setTimeout(() => mpcAudio.releaseSynthNote(note, false, synthVoiceId), gateMs);
             });
           }
         }
       }
 
       let nextStep = stepIdx + 1;
-      if (nextStep >= seqSteps) {
+      if (nextStep >= stackSteps) {
         nextStep = 0;
         if (songModePlayingRef.current && songBlocksRef.current.length > 0) {
           const blocks = songBlocksRef.current;
@@ -865,7 +921,7 @@ export default function App() {
       }
       releaseActiveSeqChord();
     };
-  }, [isPlaying, ensureAudioReady, findPadById, flashPadVisual, releaseActiveSeqChord]);
+  }, [isPlaying, ensureAudioReady, findPadById, flashPadVisual, releaseActiveSeqChord, releaseSeqChordVoice]);
 
   // -------------------------
   // CHOP FLIP LIVE ARRANGER LOOP
@@ -2220,11 +2276,60 @@ export default function App() {
                   chordStepCursorRef.current = 0;
                   notify('Cleared all steps in current sequence.', 'info');
                 }}
+                liveLayers={liveLayers}
+                onToggleLiveLayer={(seqId) => {
+                  setLiveLayers((prev) => toggleLayerSlot(prev, seqId));
+                }}
+                onUpdateLiveLayer={(seqId, changes) => {
+                  setLiveLayers((prev) => updateLayerSlot(prev, seqId, changes));
+                }}
+                onClearLiveLayers={() => setLiveLayers([])}
+                onMergeLayersDown={() => {
+                  const active = sequences[activeSeqIndex];
+                  const stack = resolveLayerStack(active?.id, liveLayers, sequences);
+                  if (stack.length < 2) {
+                    notify('Layer at least one other sequence before merging down.', 'info');
+                    return;
+                  }
+                  const merged = mergeLayerStack(stack, {
+                    name: `${active.name} + ${stack.length - 1} Layer${stack.length > 2 ? 's' : ''}`,
+                  });
+                  if (!merged) return;
+                  const nextIdx = sequences.length;
+                  setSequences((prev) => [...prev, merged]);
+                  setActiveSeqIndex(nextIdx);
+                  setLiveLayers([]);
+                  notify(
+                    `Merged ${stack.length} sequences into "${merged.name}" (${merged.tracks.length} tracks). Originals kept.`,
+                    'success'
+                  );
+                }}
+                onToggleSongBlockLayer={(blockId, seqId) => {
+                  setSongBlocks((prev) =>
+                    prev.map((b) =>
+                      b.id === blockId ? { ...b, layers: toggleLayerSlot(b.layers, seqId) } : b
+                    )
+                  );
+                }}
+                onUpdateSongBlockLayer={(blockId, seqId, changes) => {
+                  setSongBlocks((prev) =>
+                    prev.map((b) =>
+                      b.id === blockId ? { ...b, layers: updateLayerSlot(b.layers, seqId, changes) } : b
+                    )
+                  );
+                }}
                 onToggleSongPlay={handleToggleSongPlay}
                 onAddSongBlock={(seqId) => {
+                  // A new block starts with whatever is layered live right now
+                  const layers = liveLayers.filter((l) => l.seqId !== seqId).map((l) => ({ ...l }));
                   setSongBlocks((prev) => [
                     ...prev,
-                    { id: `song-b-${Date.now()}`, seqId, repeats: 1 },
+                    {
+                      id: `song-b-${Date.now()}`,
+                      seqId,
+                      repeats: 1,
+                      ...(layers.length > 0 ? { layers } : {}),
+                    },
                   ]);
                 }}
                 onUpdateSongBlock={(blockId, patchObj) => {
