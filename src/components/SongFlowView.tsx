@@ -109,14 +109,19 @@ export const SongFlowView: React.FC<SongFlowViewProps> = ({
   const [menuNodeId, setMenuNodeId] = useState<string | null>(null);
   const viewportRef = useRef<HTMLDivElement | null>(null);
   const [viewportW, setViewportW] = useState(0);
+  const [viewportH, setViewportH] = useState(0);
 
   // Wrap the chain into rows that fit the canvas at a readable zoom
   useLayoutEffect(() => {
     const el = viewportRef.current;
     if (!el) return;
     setViewportW(el.clientWidth);
+    setViewportH(el.clientHeight);
     if (typeof ResizeObserver === 'undefined') return;
-    const ro = new ResizeObserver(() => setViewportW(el.clientWidth));
+    const ro = new ResizeObserver(() => {
+      setViewportW(el.clientWidth);
+      setViewportH(el.clientHeight);
+    });
     ro.observe(el);
     return () => ro.disconnect();
   }, []);
@@ -154,7 +159,7 @@ export const SongFlowView: React.FC<SongFlowViewProps> = ({
   // Re-fit when the chain changes shape
   const shapeKey = `${mode}:${perRow}:${graph.nodes.length}:${graph.nodes.map((n) => n.layers.length).join(',')}`;
   useLayoutEffect(() => {
-    fit(0.6);
+    fit(0.75);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [shapeKey]);
 
@@ -269,8 +274,8 @@ export const SongFlowView: React.FC<SongFlowViewProps> = ({
     const el = viewportRef.current;
     if (!node || !el) return;
     setView((v) => {
-      const panX = panToShowNode(node, v, el.clientWidth);
-      return panX === null ? v : { ...v, panX };
+      const pan = panToShowNode(node, v, el.clientWidth, el.clientHeight);
+      return pan === null ? v : { ...v, ...pan };
     });
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [playingNodeId]);
@@ -314,7 +319,7 @@ export const SongFlowView: React.FC<SongFlowViewProps> = ({
           </div>
           <span className="font-mono text-[11px] text-[#7f8ba3]" data-testid="flow-summary">
             {mode === 'song'
-              ? `${graph.nodes.length} ${graph.nodes.length === 1 ? 'node' : 'nodes'} · ${graph.totalBars} bars · loops to start`
+              ? `${graph.nodes.length} ${graph.nodes.length === 1 ? 'node' : 'nodes'} · ${graph.totalBars} ${graph.totalBars === 1 ? 'bar' : 'bars'} · loops to start`
               : `${activeSeq?.name ?? ''} · ${graph.nodes[0]?.bars ?? 1} bar loop`}
           </span>
         </div>
@@ -466,7 +471,7 @@ export const SongFlowView: React.FC<SongFlowViewProps> = ({
                   onPointerCancel={() => setDrag(null)}
                   title={mode === 'song' ? 'Click to edit this sequence · drag to reorder' : 'Click to edit this sequence'}
                   className={`absolute rounded-lg border flex flex-col overflow-hidden shadow-lg transition-shadow ${
-                    isDragging ? 'z-30 cursor-grabbing opacity-90 shadow-2xl' : 'z-10 cursor-pointer'
+                    isDragging ? 'z-30 cursor-grabbing opacity-70 shadow-2xl' : 'z-10 cursor-pointer'
                   } ${
                     node.missing
                       ? 'border-rose-500/60 bg-[#1a0f14]'
@@ -587,15 +592,32 @@ export const SongFlowView: React.FC<SongFlowViewProps> = ({
                 <Plus className="w-4 h-4" />
               </button>
             )}
+          </div>
+        )}
 
-            {/* Node options menu */}
-            {menuNode && (
+        {/* Node options menu (screen-space, outside the zoomed layer) */}
+            {menuNode && (() => {
+              const nodeLeft = menuNode.x * view.zoom + view.panX;
+              const nodeTop = menuNode.y * view.zoom + view.panY;
+              const nodeBottom = (menuNode.y + menuNode.height) * view.zoom + view.panY;
+              const menuLeft = Math.max(8, Math.min(nodeLeft, viewportW - 268));
+              const spaceBelow = viewportH - (nodeBottom + 8) - 8;
+              const spaceAbove = nodeTop - 8 - 8;
+              // Flip above only when the menu doesn't fit below and there is more room above
+              const above = nodeBottom + 8 + 230 > viewportH && spaceAbove > spaceBelow;
+              const menuMaxH = Math.max(80, Math.min(viewportH - 16, above ? spaceAbove : spaceBelow));
+              return (
               <div
                 data-flow-ui
                 data-testid="flow-node-menu"
                 onPointerDown={(e) => e.stopPropagation()}
                 className="absolute z-40 w-[260px] rounded-lg border border-[#2f3a52] bg-[#0f131c] shadow-2xl p-2.5 flex flex-col gap-2 text-xs"
-                style={{ left: menuNode.x, top: menuNode.y + menuNode.height + 10 }}
+                style={{
+                  left: menuLeft,
+                  ...(above ? { bottom: Math.max(8, viewportH - nodeTop + 8) } : { top: nodeBottom + 8 }),
+                  maxHeight: menuMaxH,
+                  overflowY: 'auto',
+                }}
               >
                 <div className="flex items-center justify-between">
                   <span className="font-semibold text-[#e5ebf5]">
@@ -697,9 +719,8 @@ export const SongFlowView: React.FC<SongFlowViewProps> = ({
                   )}
                 </div>
               </div>
-            )}
-          </div>
-        )}
+              );
+            })()}
 
         <div className="absolute left-2 bottom-2 font-mono text-[10px] text-[#55607a] pointer-events-none">
           Drag empty space to pan · scroll to zoom{mode === 'song' ? ' · drag a node to reorder' : ''}

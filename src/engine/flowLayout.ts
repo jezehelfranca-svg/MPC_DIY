@@ -345,14 +345,22 @@ export function fitFlowToViewport(
   };
 }
 
-/** Pan offset that brings a node into view (a third in from the left), or null if it is already visible. */
+/** Pan offsets that bring a node into view, or null if it is already visible. */
 export function panToShowNode(
-  node: { x: number; width: number },
-  view: { zoom: number; panX: number },
-  viewportW: number
-): number | null {
+  node: { x: number; y: number; width: number; height: number },
+  view: { zoom: number; panX: number; panY: number },
+  viewportW: number,
+  viewportH: number
+): { panX: number; panY: number } | null {
   const left = node.x * view.zoom + view.panX;
   const right = (node.x + node.width) * view.zoom + view.panX;
-  if (left >= 8 && right <= viewportW - 8) return null;
-  return Math.round(viewportW / 3 - node.x * view.zoom);
+  const top = node.y * view.zoom + view.panY;
+  const bottom = (node.y + node.height) * view.zoom + view.panY;
+  const xOk = left >= 8 && right <= viewportW - 8;
+  const yOk = top >= 8 && bottom <= viewportH - 8;
+  if (xOk && yOk) return null;
+  return {
+    panX: xOk ? view.panX : Math.round(viewportW / 3 - node.x * view.zoom),
+    panY: yOk ? view.panY : Math.round(viewportH / 2 - (node.y + node.height / 2) * view.zoom),
+  };
 }

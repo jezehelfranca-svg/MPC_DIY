@@ -533,6 +533,8 @@ test('Song flow graph chains blocks in play order, shows layers and loops back',
   const readable = fitFlowToViewport({ width: 2000, height: 400 }, 1000, 400, 0.75);
   assert.equal(readable.zoom, 0.75);
   assert.equal(readable.panX, 16);
-  assert.equal(panToShowNode({ x: 100, width: 200 }, { zoom: 1, panX: 0 }, 900), null);
-  assert.equal(panToShowNode({ x: 1500, width: 200 }, { zoom: 1, panX: 0 }, 900), 300 - 1500);
+  const v0 = { zoom: 1, panX: 0, panY: 0 };
+  assert.equal(panToShowNode({ x: 100, y: 50, width: 200, height: 100 }, v0, 900, 400), null);
+  assert.deepEqual(panToShowNode({ x: 1500, y: 50, width: 200, height: 100 }, v0, 900, 400), { panX: 300 - 1500, panY: 0 });
+  assert.deepEqual(panToShowNode({ x: 100, y: 600, width: 200, height: 100 }, v0, 900, 400), { panX: 0, panY: 200 - 650 });
 });
