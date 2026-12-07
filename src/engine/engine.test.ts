@@ -538,3 +538,11 @@ test('Song flow graph chains blocks in play order, shows layers and loops back',
   assert.deepEqual(panToShowNode({ x: 1500, y: 50, width: 200, height: 100 }, v0, 900, 400), { panX: 300 - 1500, panY: 0 });
   assert.deepEqual(panToShowNode({ x: 100, y: 600, width: 200, height: 100 }, v0, 900, 400), { panX: 0, panY: 200 - 650 });
 });
+
+test('Live recording filename uses bpm and local timestamp', async () => {
+  const { buildLiveRecordingFilename } = await import('./wavExporter');
+  assert.equal(
+    buildLiveRecordingFilename(92.4, new Date(2026, 0, 5, 7, 8, 9)),
+    'mpc-live-92bpm-20260105-070809.wav'
+  );
+});

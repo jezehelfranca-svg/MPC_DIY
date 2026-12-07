@@ -20,6 +20,12 @@ interface TransportBarProps {
   onBpmChange: (bpm: number) => void;
   onSwingChange: (swing: number) => void;
   onPanic: () => void;
+  isMasterRecording: boolean;
+  masterRecArmed: boolean;
+  masterRecElapsedSec: number;
+  masterRecStartOnBar: boolean;
+  onToggleMasterRecording: () => void;
+  onMasterRecStartOnBarChange: (v: boolean) => void;
 }
 
 export const TransportBar: React.FC<TransportBarProps> = ({
@@ -41,7 +47,15 @@ export const TransportBar: React.FC<TransportBarProps> = ({
   onBpmChange,
   onSwingChange,
   onPanic,
+  isMasterRecording,
+  masterRecArmed,
+  masterRecElapsedSec,
+  masterRecStartOnBar,
+  onToggleMasterRecording,
+  onMasterRecStartOnBarChange,
 }) => {
+  const recSecs = Math.floor(masterRecElapsedSec);
+  const recClock = `${String(Math.floor(recSecs / 60)).padStart(2, '0')}:${String(recSecs % 60).padStart(2, '0')}`;
   const bar = Math.floor(currentStep / 16) + 1;
   const beat = Math.floor((currentStep % 16) / 4) + 1;
   const sub = (currentStep % 4) + 1;
@@ -104,6 +118,34 @@ export const TransportBar: React.FC<TransportBarProps> = ({
           >
             Overdub
           </button>
+
+          <button
+            type="button"
+            onClick={onToggleMasterRecording}
+            aria-pressed={isMasterRecording || masterRecArmed}
+            aria-label="Record master output to WAV"
+            className={`px-2.5 py-2 rounded-md text-xs font-semibold flex items-center gap-1.5 transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+              isMasterRecording
+                ? 'bg-rose-600 text-white animate-pulse'
+                : masterRecArmed
+                  ? 'bg-rose-900/60 text-rose-200 border border-rose-500/60 animate-pulse'
+                  : 'bg-[#1c212e] hover:bg-[#2b1f28] text-rose-300 border border-[#3a2630]'
+            }`}
+          >
+            <span aria-hidden="true">●</span>
+            <span>
+              {isMasterRecording ? `Rec ${recClock}` : masterRecArmed ? 'Armed...' : 'Rec WAV'}
+            </span>
+          </button>
+          <label className="flex items-center gap-1 text-[10px] text-[#9aa5ba] whitespace-nowrap shrink-0 cursor-pointer">
+            <input
+              type="checkbox"
+              checked={masterRecStartOnBar}
+              onChange={(e) => onMasterRecStartOnBarChange(e.target.checked)}
+              disabled={isMasterRecording}
+            />
+            <span>Next bar</span>
+          </label>
 
           <button
             type="button"

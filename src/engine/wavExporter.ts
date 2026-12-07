@@ -176,6 +176,13 @@ export function buildWavFilename(sequenceName: string, bpm: number, bars: number
   return `mpc-${slug}-${Math.round(bpm)}bpm-${bars}bar.wav`;
 }
 
+/** mpc-live-<bpm>bpm-<YYYYMMDD-HHMMSS>.wav (local time). */
+export function buildLiveRecordingFilename(bpm: number, date: Date = new Date()): string {
+  const p = (n: number) => String(n).padStart(2, '0');
+  const stamp = `${date.getFullYear()}${p(date.getMonth() + 1)}${p(date.getDate())}-${p(date.getHours())}${p(date.getMinutes())}${p(date.getSeconds())}`;
+  return `mpc-live-${Math.round(bpm)}bpm-${stamp}.wav`;
+}
+
 function makeOfflineDistortionCurve(amount: number): Float32Array<ArrayBuffer> {
   const k = Math.max(0, amount) * 80;
   const samples = 1024;
@@ -244,6 +251,7 @@ export interface RenderedWavResult {
   filename: string;
   durationSec: number;
   byteLength: number;
+  buffer: AudioBuffer;
 }
 
 async function renderEventsToWavBlob(params: {
@@ -531,6 +539,7 @@ async function renderEventsToWavBlob(params: {
     filename,
     durationSec: Number(renderDurationSec.toFixed(2)),
     byteLength: wavBytes.byteLength,
+    buffer: rendered,
   };
 }
 
@@ -747,6 +756,7 @@ export async function renderChopFlipToWav(
 
   return {
     audioBuffer: rendered,
+    buffer: rendered,
     blob,
     filename: buildWavFilename(`${pad.shortLabel}-chop-flip`, bpm, bars),
     durationSec: Number(renderDurSec.toFixed(2)),
