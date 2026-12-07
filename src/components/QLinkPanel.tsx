@@ -1,6 +1,6 @@
 import React from 'react';
 
-export type QLinkBank = 'pad' | 'synth' | 'fx';
+export type QLinkBank = 'pad' | 'synth' | 'fx' | 'perform';
 
 export interface QLinkParam {
   id: string;
@@ -30,7 +30,7 @@ export const QLinkPanel: React.FC<QLinkPanelProps> = ({ bank, onBankChange, para
           Q-Links
         </span>
         <div className="flex items-center bg-[#0b0d14] border border-[#222836] rounded p-0.5">
-          {(['pad', 'synth', 'fx'] as QLinkBank[]).map((b) => (
+          {(['pad', 'synth', 'fx', 'perform'] as QLinkBank[]).map((b) => (
             <button
               key={b}
               type="button"
@@ -41,7 +41,7 @@ export const QLinkPanel: React.FC<QLinkPanelProps> = ({ bank, onBankChange, para
                   : 'text-[#8c97ad] hover:text-white'
               }`}
             >
-              {b === 'pad' ? 'Pad' : b === 'synth' ? 'Synth' : 'FX'}
+              {b === 'pad' ? 'Pad' : b === 'synth' ? 'Synth' : b === 'fx' ? 'FX' : 'Perform'}
             </button>
           ))}
         </div>

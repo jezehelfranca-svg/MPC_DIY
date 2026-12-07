@@ -11,6 +11,8 @@ import { MixerScreen } from './components/MixerScreen';
 import { HarmonyLabScreen } from './components/HarmonyLabScreen';
 import { MpcKeybed, type KeybedTarget } from './components/MpcKeybed';
 import { mpcAudio } from './engine/audioEngine';
+import { PerformFxStrip } from './components/PerformFxStrip';
+import { EMPTY_PERFORM_FX, PERFORM_FX, type PerformFxId, type PerformFxValues } from './engine/performFx';
 import {
   CHORD_PAD_BANK,
   getArpPoolForChord,
@@ -137,6 +139,8 @@ export default function App() {
   const [noteRepeatDiv, setNoteRepeatDiv] = useState<NoteRepeatDivision>('16n');
   const [keyFocus, setKeyFocus] = useState<'pads' | 'piano'>('pads');
   const [qLinkBank, setQLinkBank] = useState<QLinkBank>('pad');
+  const [performFx, setPerformFx] = useState<PerformFxValues>(EMPTY_PERFORM_FX);
+  const [performHold, setPerformHold] = useState(false);
 
   // Sequencer & Transport State
   const [sequences, setSequences] = useState<SequencePattern[]>(() =>
@@ -339,6 +343,22 @@ export default function App() {
     }
     return ok;
   }, [findPadById]);
+
+  const handlePerformFx = useCallback(
+    (id: PerformFxId, value: number) => {
+      ensureAudioReady();
+      mpcAudio.setPerformFx(id, value);
+      setPerformFx((prev) => ({ ...prev, [id]: value }));
+    },
+    [ensureAudioReady]
+  );
+  const handlePerformFxRef = useRef(handlePerformFx);
+  handlePerformFxRef.current = handlePerformFx;
+
+  const handlePerformReset = useCallback(() => {
+    mpcAudio.resetPerformFx();
+    setPerformFx({ ...EMPTY_PERFORM_FX });
+  }, []);
 
   // Subscribe to real AudioContext state and unlock audio on the first trusted browser gesture
   useEffect(() => {
@@ -1725,6 +1745,8 @@ export default function App() {
         }
       } else if (command === 0x80 || (command === 0x90 && data2 === 0)) {
         triggerNoteOff(midiNumberToNoteName(data1));
+      } else if (command === 0xb0 && data1 >= 20 && data1 < 20 + PERFORM_FX.length) {
+        handlePerformFxRef.current(PERFORM_FX[data1 - 20].id, data2 / 127);
       } else if (command === 0xb0 && data1 === 1) {
         const norm = data2 / 127;
         setModWheel(norm);
@@ -1845,6 +1867,18 @@ export default function App() {
   };
 
   const qLinkParams: QLinkParam[] = useMemo(() => {
+    if (qLinkBank === 'perform') {
+      return PERFORM_FX.map((fx) => ({
+        id: `q-perform-${fx.id}`,
+        label: fx.name,
+        value: performFx[fx.id],
+        min: 0,
+        max: 1,
+        step: 0.01,
+        display: `${Math.round(performFx[fx.id] * 100)}%`,
+        onChange: (v: number) => handlePerformFx(fx.id, v),
+      }));
+    }
     if (qLinkBank === 'pad') {
       return [
         {
@@ -1980,7 +2014,7 @@ export default function App() {
         onChange: (v) => applyNewPatch({ ...patch, effects: { ...patch.effects, distortion: v } }),
       },
     ];
-  }, [applyNewPatch, handleUpdatePad, patch, qLinkBank, selectedPadConfig]);
+  }, [applyNewPatch, handleUpdatePad, handlePerformFx, patch, performFx, qLinkBank, selectedPadConfig]);
 
   const navItems: { id: ActiveScreen; label: string }[] = [
     { id: 'sampler', label: 'Sampler' },
@@ -2591,6 +2625,16 @@ export default function App() {
                   });
                 }}
                 onUpdatePad={handleUpdatePad}
+              />
+            )}
+
+            {(activeScreen === 'sampler' || activeScreen === 'sequencer') && (
+              <PerformFxStrip
+                values={performFx}
+                hold={performHold}
+                onChange={handlePerformFx}
+                onHoldChange={setPerformHold}
+                onReset={handlePerformReset}
               />
             )}
           </section>
