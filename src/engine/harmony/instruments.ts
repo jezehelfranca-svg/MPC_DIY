@@ -70,7 +70,7 @@ export function playNote(
 
   switch (instrument) {
     case 'keys': {
-      peak = 0.26 * vel;
+      peak = 0.18 * vel;
       const car = trackOsc(osc(ctx, 'sine', f));
       const mod = trackOsc(osc(ctx, 'sine', f));
       const modGain = track(gain(ctx, 0));
@@ -80,7 +80,7 @@ export function playNote(
       mod.connect(modGain).connect(car.frequency);
       const tine = trackOsc(osc(ctx, 'sine', f * 14));
       const tineGain = track(gain(ctx, 0));
-      tineGain.gain.setValueAtTime(0.18 * vel, when);
+      tineGain.gain.setValueAtTime(0.12 * vel, when);
       tineGain.gain.exponentialRampToValueAtTime(0.0005, when + 0.05);
       tine.connect(tineGain).connect(amp);
       car.connect(amp);

@@ -131,3 +131,17 @@ test('bass', () => {
     }
   }
 });
+
+test('ninth chords never stack a harsh diatonic flat-9 on the root', async () => {
+  const { diatonicChords } = await import('./theory');
+  for (const scaleId of ['major', 'minor', 'dorian', 'phrygian', 'harmonicMinor']) {
+    for (const ext of ['ninth', 'eleventh', 'add9'] as const) {
+      for (const c of diatonicChords(0, scaleId, ext)) {
+        assert.ok(!c.intervals.includes(13), `${scaleId} ${ext} ${c.symbol}`);
+      }
+    }
+  }
+  const minor9 = diatonicChords(0, 'minor', 'ninth').map((c) => c.symbol);
+  assert.equal(minor9[4], 'Gm7');
+  assert.equal(minor9[1], 'Dm7b5');
+});

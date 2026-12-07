@@ -8,6 +8,7 @@ import { SequencerScreen } from './components/SequencerScreen';
 import { SynthAiScreen } from './components/SynthAiScreen';
 import { TorusMatrixScreen } from './components/TorusMatrixScreen';
 import { MixerScreen } from './components/MixerScreen';
+import { HarmonyLabScreen } from './components/HarmonyLabScreen';
 import { MpcKeybed, type KeybedTarget } from './components/MpcKeybed';
 import { mpcAudio } from './engine/audioEngine';
 import {
@@ -64,7 +65,7 @@ import {
 } from './engine/wavExporter';
 import { applyChopArrangementToSequence, type ChopSlot } from './engine/chopArranger';
 
-type ActiveScreen = 'sampler' | 'sequencer' | 'synth' | 'torus' | 'mixer';
+type ActiveScreen = 'sampler' | 'sequencer' | 'synth' | 'torus' | 'mixer' | 'harmony';
 
 interface ToastMessage {
   id: number;
@@ -1839,6 +1840,7 @@ export default function App() {
     { id: 'synth', label: 'Synth & AI' },
     { id: 'torus', label: 'Torus Matrix' },
     { id: 'mixer', label: 'Mixer' },
+    { id: 'harmony', label: 'Harmony Lab' },
   ];
 
   return (
@@ -2333,6 +2335,8 @@ export default function App() {
                 onNoteOff={triggerNoteOff}
               />
             )}
+
+            {activeScreen === 'harmony' && <HarmonyLabScreen onNotify={notify} ensureAudioReady={ensureAudioReady} />}
 
             {activeScreen === 'mixer' && (
               <MixerScreen

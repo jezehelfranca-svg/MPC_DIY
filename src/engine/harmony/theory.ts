@@ -232,6 +232,10 @@ export function diatonicChord(
     default:
       intervals = stackThirds(cs, degree, 3);
   }
+  // A diatonic flat-9 (e.g. iii in major, v in minor) clashes hard with the root: leave it out.
+  if (extension === 'ninth' || extension === 'eleventh' || extension === 'add9') {
+    intervals = intervals.filter((i) => i !== 13);
+  }
   const flats = keyPrefersFlats(keyRootPc, scaleId);
   return makeChord(rootPc, intervals, romanFor(degree, intervals), flats);
 }
