@@ -991,8 +991,11 @@ export default function App() {
       }
     };
 
-    /** Schedules everything on one stack step at audio time `time`; returns the next step index. */
-    const scheduleStep = (time: number): number => {
+    /**
+     * Schedules everything on one stack step at audio time `time`; returns the next step index.
+     * `silent` steps (already too late to play) only move the song position along.
+     */
+    const scheduleStep = (time: number, silent = false): number => {
       if (pendingSongAdvance) {
         pendingSongAdvance = false;
         advanceSongPass(time);
@@ -1007,6 +1010,15 @@ export default function App() {
       const thisStack = stepIdx;
       recordTimelineRef.current.push({ time, localStep: activeLocal });
       const flashes: string[] = [];
+
+      if (silent) {
+        let nextSilent = stepIdx + 1;
+        if (nextSilent >= stackSteps) {
+          nextSilent = 0;
+          pendingSongAdvance = true;
+        }
+        return nextSilent;
+      }
 
       if (metronomeRef.current && stepIdx % 4 === 0) {
         mpcAudio.triggerMetronomeClick(stepIdx % 16 === 0, time);
@@ -1080,11 +1092,17 @@ export default function App() {
     const tick = () => {
       if (cancelled) return;
       const now = ctx.currentTime;
-      // Page was asleep (background tab): jump ahead instead of firing a burst of late notes.
-      if (gridTime < now - 0.25) gridTime = now + START_OFFSET_SEC;
+      const stepSec = stepDurationSec(bpmRef.current);
+      // Page slept for a long time (background tab): jump whole steps so the groove keeps its phase.
+      if (gridTime < now - 2) {
+        const skip = Math.floor((now - gridTime) / stepSec);
+        gridTime += skip * stepSec;
+        stepIdx += skip;
+      }
       while (isDue(gridTime, now)) {
         const playAt = stepPlayTime(gridTime, stepIdx, bpmRef.current, swingRef.current);
-        stepIdx = scheduleStep(playAt);
+        // A step that is already late (the page was blocked) is skipped, not played out of time
+        stepIdx = scheduleStep(playAt, playAt < now - 0.03);
         gridTime += stepDurationSec(bpmRef.current);
       }
       recordTimelineRef.current = pruneTimeline(recordTimelineRef.current, now);
@@ -1185,7 +1203,8 @@ export default function App() {
     const tick = () => {
       if (cancelled) return;
       const now = ctx.currentTime;
-      if (gridTime < now - 0.25) gridTime = now + START_OFFSET_SEC;
+      const slotSec = stepDurationSec(bpmRef.current);
+      if (gridTime < now - 0.25) gridTime += Math.ceil((now - gridTime) / slotSec) * slotSec;
       while (isDue(gridTime, now)) {
         const len = scheduleSlot();
         if (len === null) {
