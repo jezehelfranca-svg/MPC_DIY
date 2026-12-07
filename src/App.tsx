@@ -569,6 +569,7 @@ export default function App() {
         synthMuted,
         findPadById,
         getLivePadBuffer: (padId) => mpcAudio.getPadBuffer(padId),
+        performFx: mpcAudio.getPerformFx(),
       });
 
       const url = URL.createObjectURL(result.blob);
@@ -702,6 +703,7 @@ export default function App() {
         synthMuted,
         findPadById,
         getLivePadBuffer: (padId) => mpcAudio.getPadBuffer(padId),
+        performFx: mpcAudio.getPerformFx(),
       });
 
       const url = URL.createObjectURL(result.blob);
@@ -1511,6 +1513,7 @@ export default function App() {
           synthMuted,
           findPadById,
           getLivePadBuffer: (padId) => mpcAudio.getPadBuffer(padId),
+          performFx: mpcAudio.getPerformFx(),
         });
         mpcAudio.setPadBuffer(targetPadId, result.buffer);
         const cleanName = `RS ${seq.name}`.slice(0, 20);
