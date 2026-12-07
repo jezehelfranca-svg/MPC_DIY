@@ -3,6 +3,14 @@ import { DEFAULT_PATCH, sanitizePatch, type SynthPatch } from './patchDesigner';
 import { getPreviewPadBuffer, synthesizePadBuffer } from './sampleFactory';
 import type { PadConfig } from './sequencerLogic';
 
+import {
+  EMPTY_PERFORM_FX,
+  PerformFxChain,
+  tapeStopRate,
+  type PerformFxId,
+  type PerformFxValues,
+} from './performFx';
+
 const SILENT_WAV_URI =
   'data:audio/wav;base64,UklGRigAAABXQVZFZm10IBIAAAABAAEARKwAAIhYAQACABAAAABkYXRhAgAAAAEA';
 
@@ -49,12 +57,24 @@ export function encodePcmToWavDataUri(samples: Float32Array, sampleRate: number)
 
 interface ActiveSynthVoice {
   oscillators: OscillatorNode[];
+  /** Per-oscillator detune in cents before tape stop. */
+  detunes?: number[];
   filter: BiquadFilterNode;
   ampGain: GainNode;
   baseFreq: number;
 }
 
+interface ScheduledSynthVoice extends ActiveSynthVoice {
+  voiceId?: string;
+  startAt: number;
+  endAt: number;
+}
+
 interface ActivePadVoice {
+  /** Audio time the voice starts (set for sequencer hits scheduled ahead). */
+  startAt?: number;
+  /** Playback rate before tape stop is applied. */
+  baseRate?: number;
   source: AudioBufferSourceNode;
   gain: GainNode;
   filter: BiquadFilterNode;
@@ -95,6 +115,23 @@ function createReverbImpulse(ctx: AudioContext, duration = 2.2, decay = 2.4): Au
   return impulse;
 }
 
+/**
+ * Fades an AudioParam to silence starting at audio time `at`, keeping whatever value
+ * the param has at that moment (works for times in the future, unlike reading .value).
+ */
+function fadeOutAt(param: AudioParam, at: number, fadeSec: number): void {
+  try {
+    const holder = param as AudioParam & { cancelAndHoldAtTime?: (t: number) => AudioParam };
+    if (typeof holder.cancelAndHoldAtTime === 'function') {
+      holder.cancelAndHoldAtTime(at);
+    } else {
+      param.cancelScheduledValues(at);
+      param.setValueAtTime(Math.max(0.0001, param.value), at);
+    }
+    param.exponentialRampToValueAtTime(0.0001, at + fadeSec);
+  } catch (_) {}
+}
+
 function synthVoiceKey(noteName: string, voiceId?: string): string {
   return voiceId ? `${voiceId}|${noteName}` : noteName;
 }
@@ -120,6 +157,12 @@ export class MpcAudioEngine {
 
   private patch: SynthPatch = JSON.parse(JSON.stringify(DEFAULT_PATCH));
   private synthVoices = new Map<string, ActiveSynthVoice>();
+  private performFx: PerformFxChain | null = null;
+  private performGateTimer: number | null = null;
+  private tempoBpm = 90;
+  private tapeRate = 1;
+  private scheduledSynthVoices = new Set<ScheduledSynthVoice>();
+  private scheduledSynthByKey = new Map<string, ScheduledSynthVoice>();
   private keygroupVoices = new Map<string, ActivePadVoice>();
   private activePadVoices = new Set<ActivePadVoice>();
   private padBuffers = new Map<string, AudioBuffer>();
@@ -228,7 +271,11 @@ export class MpcAudioEngine {
       this.analyser.fftSize = 512;
       this.waveformData = new Float32Array(new ArrayBuffer(this.analyser.fftSize * 4));
 
-      this.masterGain.connect(this.compressor);
+      // Performance FX strip sits between the mix and the master compressor
+      this.performFx = new PerformFxChain(ctx);
+      this.performFx.setTempo(this.tempoBpm, 0);
+      this.masterGain.connect(this.performFx.input);
+      this.performFx.output.connect(this.compressor);
       this.compressor.connect(this.analyser);
       this.analyser.connect(ctx.destination);
 
@@ -553,6 +600,8 @@ export class MpcAudioEngine {
       keygroupNote?: string;
       reverse?: boolean;
       chokeGroupOverride?: number;
+      /** Audio-clock time to start at (sequencer lookahead). Omit to play now. */
+      when?: number;
     }
   ): void {
     if (pad.muted) return;
@@ -573,6 +622,8 @@ export class MpcAudioEngine {
       keygroupNote?: string;
       reverse?: boolean;
       chokeGroupOverride?: number;
+      /** Audio-clock time to start at (sequencer lookahead). Omit to play now. */
+      when?: number;
     }
   ): void {
     if (pad.muted || !this.ctx || !this.drumBus) return;
@@ -581,16 +632,16 @@ export class MpcAudioEngine {
 
     const effectiveChokeGroup = overrides?.chokeGroupOverride ?? pad.chokeGroup;
 
+    const startAt = Math.max(this.ctx.currentTime, overrides?.when ?? 0);
+
     // Enforce choke group (e.g., Closed Hat chokes Open Hat, Slices choke each other)
     if (effectiveChokeGroup > 0) {
-      const now = this.ctx.currentTime;
       for (const active of Array.from(this.activePadVoices)) {
-        if (active.chokeGroup === effectiveChokeGroup) {
+        // Only voices that start before this hit; a sequencer hit scheduled later chokes us instead
+        if (active.chokeGroup === effectiveChokeGroup && (active.startAt ?? 0) < startAt) {
+          fadeOutAt(active.gain.gain, startAt, 0.018);
           try {
-            active.gain.gain.cancelScheduledValues(now);
-            active.gain.gain.setValueAtTime(Math.max(0.0001, active.gain.gain.value), now);
-            active.gain.gain.exponentialRampToValueAtTime(0.0001, now + 0.018);
-            active.source.stop(now + 0.025);
+            active.source.stop(startAt + 0.025);
           } catch (_) {}
           this.activePadVoices.delete(active);
         }
@@ -599,13 +650,14 @@ export class MpcAudioEngine {
 
     const useReverse = overrides?.reverse !== undefined ? overrides.reverse : pad.reverse;
     const buffer = useReverse ? this.getReversedBuffer(rawBuffer) : rawBuffer;
-    const now = this.ctx.currentTime;
+    const now = startAt;
 
     const source = this.ctx.createBufferSource();
     source.buffer = buffer;
 
     const tuneSt = overrides?.tuneSemitones ?? pad.tune;
-    source.playbackRate.setValueAtTime(semitonesToPlaybackRate(tuneSt, pad.fineTune), now);
+    const baseRate = semitonesToPlaybackRate(tuneSt, pad.fineTune);
+    source.playbackRate.setValueAtTime(baseRate * this.tapeRate, now);
 
     const filter = this.ctx.createBiquadFilter();
     filter.type = 'lowpass';
@@ -640,6 +692,8 @@ export class MpcAudioEngine {
     }
 
     const voiceRecord: ActivePadVoice = {
+      startAt: now,
+      baseRate,
       source,
       gain,
       filter,
@@ -667,7 +721,7 @@ export class MpcAudioEngine {
       } catch (_) {}
     };
 
-    const effectiveRate = source.playbackRate.value;
+    const effectiveRate = baseRate * this.tapeRate;
     const realDuration = playDurSec / Math.max(0.15, effectiveRate);
     if (pad.triggerMode === 'oneshot' && !overrides?.keygroupNote) {
       const decayTime = Math.min(realDuration, Math.max(0.05, pad.decay));
@@ -702,10 +756,10 @@ export class MpcAudioEngine {
     } catch (_) {}
   }
 
-  public triggerMetronomeClick(accent = false): void {
+  public triggerMetronomeClick(accent = false, when?: number): void {
     this.runWhenRunning(() => {
       if (!this.ctx || !this.masterGain) return;
-      const now = this.ctx.currentTime;
+      const now = Math.max(this.ctx.currentTime, when ?? 0);
       const osc = this.ctx.createOscillator();
       const gain = this.ctx.createGain();
       osc.type = 'triangle';
@@ -765,7 +819,7 @@ export class MpcAudioEngine {
     this.distDryGain.gain.setTargetAtTime(1.0, now, 0.04);
     this.distWetGain.gain.setTargetAtTime(distAmt > 0.01 ? 0.55 : 0.0, now, 0.04);
 
-    for (const voice of this.synthVoices.values()) {
+    for (const voice of [...this.synthVoices.values(), ...this.scheduledSynthVoices]) {
       voice.filter.type = clean.filter.type;
       voice.filter.frequency.setTargetAtTime(clean.filter.frequency, now, 0.03);
       voice.filter.Q.setTargetAtTime(clean.filter.Q, now, 0.03);
@@ -777,7 +831,7 @@ export class MpcAudioEngine {
     if (!this.ctx) return;
     const now = this.ctx.currentTime;
     const ratio = semitonesToPlaybackRate(this.pitchBendSemitones);
-    for (const voice of this.synthVoices.values()) {
+    for (const voice of [...this.synthVoices.values(), ...this.scheduledSynthVoices]) {
       for (const osc of voice.oscillators) {
         osc.frequency.setTargetAtTime(voice.baseFreq * ratio, now, 0.015);
       }
@@ -805,8 +859,13 @@ export class MpcAudioEngine {
       const oldest = this.synthVoices.keys().next().value;
       if (oldest) this.releaseSynthNote(oldest, true);
     }
+    const voice = this.buildSynthVoice(noteName, velocity, this.ctx.currentTime);
+    if (voice) this.synthVoices.set(voiceKey, voice);
+  }
 
-    const now = this.ctx.currentTime;
+  /** Creates and starts one synth voice at audio time `now` with the current patch. */
+  private buildSynthVoice(noteName: string, velocity: number, now: number): ActiveSynthVoice | null {
+    if (!this.ctx || !this.synthBus) return null;
     const baseFreq = noteNameToFreq(noteName);
     const bentFreq = baseFreq * semitonesToPlaybackRate(this.pitchBendSemitones);
     const oscType = this.patch.oscillator.type;
@@ -848,13 +907,118 @@ export class MpcAudioEngine {
       const osc = this.ctx!.createOscillator();
       osc.type = baseWave;
       osc.frequency.setValueAtTime(bentFreq, now);
-      if (cents !== 0) osc.detune.setValueAtTime(cents, now);
+      const tapeCents = this.tapeRate < 1 ? 1200 * Math.log2(this.tapeRate) : 0;
+      if (cents !== 0 || tapeCents !== 0) osc.detune.setValueAtTime(cents + tapeCents, now);
       osc.connect(filter);
       osc.start(now);
       return osc;
     });
 
-    this.synthVoices.set(voiceKey, { oscillators, filter, ampGain, baseFreq });
+    return { oscillators, filter, ampGain, baseFreq, detunes };
+  }
+
+  /**
+   * Sequencer note with a known start and length, both on the audio clock, so chords,
+   * arps and synth steps stay in time however busy the page is. A new note with the same
+   * note name and voiceId cuts the previous one at its own start time.
+   */
+  public scheduleSynthNote(
+    noteName: string,
+    velocity: number,
+    when: number,
+    durationSec: number,
+    voiceId?: string
+  ): void {
+    if (this.htmlAudioFallback || !this.ctx || this.ctx.state !== 'running') {
+      this.triggerSynthNoteOn(noteName, velocity, voiceId);
+      window.setTimeout(() => this.releaseSynthNote(noteName, false, voiceId), durationSec * 1000);
+      return;
+    }
+    const startAt = Math.max(this.ctx.currentTime, when);
+    const key = synthVoiceKey(noteName, voiceId);
+
+    const previous = this.scheduledSynthByKey.get(key);
+    if (previous && previous.endAt > startAt) {
+      this.endScheduledVoice(previous, startAt, 0.02);
+    }
+
+    // Polyphony guard: fade the oldest overlapping scheduled voices
+    const live = Array.from(this.scheduledSynthVoices).filter((v) => v.endAt > startAt);
+    if (live.length >= 16) {
+      live
+        .sort((a, b) => a.startAt - b.startAt)
+        .slice(0, live.length - 15)
+        .forEach((v) => this.endScheduledVoice(v, startAt, 0.02));
+    }
+
+    const voice = this.buildSynthVoice(noteName, velocity, startAt);
+    if (!voice) return;
+    const scheduled: ScheduledSynthVoice = { ...voice, voiceId, startAt, endAt: Infinity };
+    this.scheduledSynthVoices.add(scheduled);
+    this.scheduledSynthByKey.set(key, scheduled);
+    voice.oscillators[0].onended = () => {
+      this.scheduledSynthVoices.delete(scheduled);
+      if (this.scheduledSynthByKey.get(key) === scheduled) this.scheduledSynthByKey.delete(key);
+      try {
+        voice.filter.disconnect();
+        voice.ampGain.disconnect();
+      } catch (_) {}
+    };
+    const releaseSec = Math.max(0.04, this.patch.envelope.release);
+    this.endScheduledVoice(scheduled, startAt + Math.max(0.02, durationSec), releaseSec);
+  }
+
+  /** Ends every scheduled note of one voice group (e.g. one chord track) at audio time `at`. */
+  public cutScheduledVoiceGroup(voiceId: string, at: number): void {
+    for (const v of this.scheduledSynthVoices) {
+      if (v.voiceId === voiceId && v.startAt < at && v.endAt > at) {
+        this.endScheduledVoice(v, at, 0.03);
+      }
+    }
+  }
+
+  private endScheduledVoice(voice: ScheduledSynthVoice, at: number, releaseSec: number): void {
+    if (at >= voice.endAt) return;
+    voice.endAt = at;
+    fadeOutAt(voice.ampGain.gain, at, releaseSec);
+    const stopAt = at + releaseSec + 0.05;
+    voice.oscillators.forEach((osc) => {
+      try {
+        osc.stop(stopAt);
+      } catch (_) {}
+    });
+  }
+
+  /** Silences every scheduled sequencer note, including ones that have not started yet. */
+  public cancelScheduledNotes(): void {
+    if (!this.ctx) return;
+    const now = this.ctx.currentTime;
+    for (const v of Array.from(this.scheduledSynthVoices)) {
+      if (v.startAt > now) {
+        v.endAt = now;
+        try {
+          v.ampGain.gain.cancelScheduledValues(0);
+          v.ampGain.gain.setValueAtTime(0, now);
+        } catch (_) {}
+        v.oscillators.forEach((osc) => {
+          try {
+            osc.stop(now);
+          } catch (_) {}
+        });
+      } else {
+        this.endScheduledVoice(v, now, 0.03);
+      }
+    }
+    for (const active of Array.from(this.activePadVoices)) {
+      if (active.startAt !== undefined && active.startAt > now) {
+        try {
+          active.gain.gain.cancelScheduledValues(0);
+          active.gain.gain.setValueAtTime(0, now);
+          active.source.stop(now);
+        } catch (_) {}
+        this.activePadVoices.delete(active);
+      }
+    }
   }
 
   public releaseSynthNote(noteName: string, immediate = false, voiceId?: string): void {
@@ -957,6 +1121,7 @@ export class MpcAudioEngine {
   }
 
   public stopAll(): void {
+    this.cancelScheduledNotes();
     for (const note of Array.from(this.synthVoices.keys())) {
       this.releaseSynthNote(note, true);
     }
@@ -973,6 +1138,75 @@ export class MpcAudioEngine {
       this.activePadVoices.clear();
     }
     this.stopAumDrone(true);
+  }
+
+  // -------------------------
+  // PERFORMANCE FX STRIP
+  // -------------------------
+  public getPerformFx(): PerformFxValues {
+    return this.performFx ? this.performFx.getValues() : { ...EMPTY_PERFORM_FX, tapestop: 1 - this.tapeRate };
+  }
+
+  public setPerformFx(id: PerformFxId, value: number): void {
+    this.init();
+    if (!this.ctx || !this.performFx) return;
+    const now = this.ctx.currentTime;
+    this.performFx.set(id, value, now);
+    if (id === 'tapestop') this.applyTapeStop(value, now);
+    this.updatePerformGateTimer();
+  }
+
+  public resetPerformFx(): void {
+    if (!this.ctx || !this.performFx) return;
+    const now = this.ctx.currentTime;
+    this.performFx.reset(now);
+    this.applyTapeStop(0, now);
+    this.updatePerformGateTimer();
+  }
+
+  /** Keeps the dub delay and the stutter/cutter gates in tempo. */
+  public setTempo(bpm: number): void {
+    this.tempoBpm = Math.max(40, Math.min(240, bpm));
+    if (this.ctx && this.performFx) this.performFx.setTempo(this.tempoBpm, this.ctx.currentTime);
+  }
+
+  /** Audio time of the transport's first step, so FX gates line up with the beat. */
+  public setTransportAnchor(time: number): void {
+    this.performFx?.setAnchor(time);
+  }
+
+  private applyTapeStop(amount: number, now: number): void {
+    this.tapeRate = tapeStopRate(amount);
+    // Slower glide down than up, like a real deck spinning down
+    const tc = amount > 0 ? 0.12 : 0.04;
+    for (const v of this.activePadVoices) {
+      if (v.baseRate === undefined) continue;
+      try {
+        v.source.playbackRate.setTargetAtTime(v.baseRate * this.tapeRate, now, tc);
+      } catch (_) {}
+    }
+    const tapeCents = this.tapeRate < 1 ? 1200 * Math.log2(this.tapeRate) : 0;
+    for (const voice of [...this.synthVoices.values(), ...this.scheduledSynthVoices]) {
+      voice.oscillators.forEach((osc, i) => {
+        try {
+          osc.detune.setTargetAtTime((voice.detunes?.[i] ?? 0) + tapeCents, now, tc);
+        } catch (_) {}
+      });
+    }
+  }
+
+  private updatePerformGateTimer(): void {
+    const needs = !!this.performFx?.needsGateScheduling();
+    if (needs && this.performGateTimer === null) {
+      const tick = () => {
+        if (this.ctx && this.performFx) this.performFx.scheduleGates(this.ctx.currentTime + 0.12);
+      };
+      tick();
+      this.performGateTimer = window.setInterval(tick, 25);
+    } else if (!needs && this.performGateTimer !== null) {
+      window.clearInterval(this.performGateTimer);
+      this.performGateTimer = null;
+    }
   }
 
   // -------------------------
@@ -1062,6 +1296,85 @@ export class MpcAudioEngine {
     const decoded = await this.ctx.decodeAudioData(arrayBuffer);
     this.padBuffers.set(padId, decoded);
     return decoded;
+  }
+
+  // -------------------------
+  // LIVE MASTER RECORDING (not loaded into a pad)
+  // -------------------------
+  private masterRecorder: MediaRecorder | null = null;
+  private masterChunks: Blob[] = [];
+
+  public isMasterRecording(): boolean {
+    return this.masterRecorder !== null;
+  }
+
+  /** Starts recording the master output; resolves with the audio-clock time capture began. */
+  public async startMasterRecording(): Promise<number> {
+    if (this.masterRecorder) throw new Error('Master recording already in progress.');
+    if (this.mediaRecorder) throw new Error('A pad recording is in progress. Stop it first.');
+    this.init();
+    if (!this.ctx) throw new Error('Audio engine not initialized');
+    if (
+      typeof this.ctx.createMediaStreamDestination !== 'function' ||
+      typeof MediaRecorder === 'undefined' ||
+      !this.compressor
+    ) {
+      throw new Error('Master recording is not supported in this browser.');
+    }
+    if (!this.resampleDest) {
+      this.resampleDest = this.ctx.createMediaStreamDestination();
+      this.compressor.connect(this.resampleDest);
+    }
+    this.masterChunks = [];
+    const recorder = new MediaRecorder(this.resampleDest.stream);
+    recorder.ondataavailable = (ev) => {
+      if (ev.data.size > 0) this.masterChunks.push(ev.data);
+    };
+    this.masterRecorder = recorder;
+    const ctx = this.ctx;
+    return new Promise<number>((resolve) => {
+      let done = false;
+      const finish = () => {
+        if (!done) {
+          done = true;
+          resolve(ctx.currentTime);
+        }
+      };
+      recorder.onstart = finish;
+      recorder.start();
+      window.setTimeout(finish, 500);
+    });
+  }
+
+  /** Stops the master recording; resolves with the decoded audio. */
+  public async stopMasterRecording(): Promise<AudioBuffer> {
+    const recorder = this.masterRecorder;
+    if (!recorder || !this.ctx) throw new Error('No active master recording');
+    this.masterRecorder = null;
+    const blob = await new Promise<Blob>((resolve) => {
+      recorder.onstop = () => {
+        resolve(new Blob(this.masterChunks, { type: recorder.mimeType || 'audio/webm' }));
+      };
+      recorder.stop();
+    });
+    this.masterChunks = [];
+    const arrayBuffer = await blob.arrayBuffer();
+    return this.ctx.decodeAudioData(arrayBuffer);
+  }
+
+  /** Stops and throws away any in-flight master recording (e.g. on unmount). */
+  public discardMasterRecording(): void {
+    const recorder = this.masterRecorder;
+    this.masterRecorder = null;
+    this.masterChunks = [];
+    if (recorder && recorder.state !== 'inactive') {
+      recorder.ondataavailable = null;
+      try {
+        recorder.stop();
+      } catch {
+        /* ignore */
+      }
+    }
   }
 }
 

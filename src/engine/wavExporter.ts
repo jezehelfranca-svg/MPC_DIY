@@ -1,3 +1,4 @@
+import { PerformFxChain, type PerformFxId, type PerformFxValues } from './performFx';
 import {
   noteNameToFreq,
   resolveMirroredNotes,
@@ -176,6 +177,13 @@ export function buildWavFilename(sequenceName: string, bpm: number, bars: number
   return `mpc-${slug}-${Math.round(bpm)}bpm-${bars}bar.wav`;
 }
 
+/** mpc-live-<bpm>bpm-<YYYYMMDD-HHMMSS>.wav (local time). */
+export function buildLiveRecordingFilename(bpm: number, date: Date = new Date()): string {
+  const p = (n: number) => String(n).padStart(2, '0');
+  const stamp = `${date.getFullYear()}${p(date.getMonth() + 1)}${p(date.getDate())}-${p(date.getHours())}${p(date.getMinutes())}${p(date.getSeconds())}`;
+  return `mpc-live-${Math.round(bpm)}bpm-${stamp}.wav`;
+}
+
 function makeOfflineDistortionCurve(amount: number): Float32Array<ArrayBuffer> {
   const k = Math.max(0, amount) * 80;
   const samples = 1024;
@@ -237,6 +245,8 @@ export interface RenderSequenceWavOptions {
   synthMuted: boolean;
   findPadById: (padId: string) => PadConfig;
   getLivePadBuffer: (padId: string) => AudioBuffer | null;
+  /** Perform FX knob settings to bake into the render (tape stop is live-only). */
+  performFx?: PerformFxValues;
 }
 
 export interface RenderedWavResult {
@@ -244,6 +254,7 @@ export interface RenderedWavResult {
   filename: string;
   durationSec: number;
   byteLength: number;
+  buffer: AudioBuffer;
 }
 
 async function renderEventsToWavBlob(params: {
@@ -259,6 +270,8 @@ async function renderEventsToWavBlob(params: {
   synthMuted: boolean;
   findPadById: (padId: string) => PadConfig;
   getLivePadBuffer: (padId: string) => AudioBuffer | null;
+  bpm?: number;
+  performFx?: PerformFxValues;
 }): Promise<RenderedWavResult> {
   if (typeof window === 'undefined' || typeof OfflineAudioContext === 'undefined') {
     throw new Error('Offline audio rendering is not supported in this browser.');
@@ -297,7 +310,22 @@ async function renderEventsToWavBlob(params: {
   compressor.attack.value = 0.003;
   compressor.release.value = 0.12;
 
-  masterGain.connect(compressor);
+  // Bake the perform FX strip in, so a bounce matches what was heard
+  const fx = params.performFx;
+  const fxActive = !!fx && (Object.keys(fx) as PerformFxId[]).some((id) => id !== 'tapestop' && fx[id] > 0);
+  if (fx && fxActive) {
+    const chain = new PerformFxChain(offlineCtx);
+    chain.setTempo(params.bpm ?? 90, 0);
+    chain.setAnchor(0);
+    (Object.keys(fx) as PerformFxId[]).forEach((id) => {
+      if (id !== 'tapestop') chain.set(id, fx[id], 0);
+    });
+    chain.scheduleGates(renderDurationSec);
+    masterGain.connect(chain.input);
+    chain.output.connect(compressor);
+  } else {
+    masterGain.connect(compressor);
+  }
   compressor.connect(offlineCtx.destination);
 
   // Drum Bus
@@ -531,6 +559,7 @@ async function renderEventsToWavBlob(params: {
     filename,
     durationSec: Number(renderDurationSec.toFixed(2)),
     byteLength: wavBytes.byteLength,
+    buffer: rendered,
   };
 }
 
@@ -557,6 +586,8 @@ export async function renderSequenceToWavBlob(
     synthMuted: options.synthMuted,
     findPadById: options.findPadById,
     getLivePadBuffer: options.getLivePadBuffer,
+    bpm: options.bpm,
+    performFx: options.performFx,
   });
 }
 
@@ -574,6 +605,7 @@ export interface RenderSongWavOptions {
   synthMuted: boolean;
   findPadById: (padId: string) => PadConfig;
   getLivePadBuffer: (padId: string) => AudioBuffer | null;
+  performFx?: PerformFxValues;
 }
 
 export async function renderSongToWavBlob(
@@ -601,6 +633,8 @@ export async function renderSongToWavBlob(
     synthMuted: options.synthMuted,
     findPadById: options.findPadById,
     getLivePadBuffer: options.getLivePadBuffer,
+    bpm: options.bpm,
+    performFx: options.performFx,
   });
 }
 
@@ -747,6 +781,7 @@ export async function renderChopFlipToWav(
 
   return {
     audioBuffer: rendered,
+    buffer: rendered,
     blob,
     filename: buildWavFilename(`${pad.shortLabel}-chop-flip`, bpm, bars),
     durationSec: Number(renderDurSec.toFixed(2)),
