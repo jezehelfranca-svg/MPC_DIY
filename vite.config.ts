@@ -3,12 +3,27 @@ import react from '@vitejs/plugin-react';
 import fs from 'fs';
 import path from 'path';
 import {defineConfig} from 'vite';
+import {viteSingleFile} from 'vite-plugin-singlefile';
 
-export default defineConfig(() => {
+export default defineConfig(({mode}) => {
+  // `npm run build:single` -> dist-single/index.html: one minified, self-contained
+  // file (JS, CSS, fonts inlined) that runs offline from file://.
+  const single = mode === 'single';
   return {
     plugins: [
       react(),
       tailwindcss(),
+      ...(single
+        ? [
+            viteSingleFile({removeViteModuleLoader: true}),
+            {
+              name: 'strip-remote-fonts',
+              transformIndexHtml(html: string): string {
+                return html.replace(/\s*<link[^>]*fonts\.(googleapis|gstatic)\.com[^>]*>/g, '');
+              },
+            },
+          ]
+        : []),
       // Copies src/assets into dist/ so root-relative URLs like
       // "/src/assets/images/..." (e.g. generate_image output) still resolve
       // in production builds. Do not remove.
@@ -16,7 +31,7 @@ export default defineConfig(() => {
         name: 'copy-unbundled-src-assets',
         apply: 'build',
         closeBundle(error?: Error): void {
-          if (error) {
+          if (error || single) {
             return;
           }
           const distDir = path.resolve(__dirname, 'dist');
@@ -28,6 +43,7 @@ export default defineConfig(() => {
         },
       },
     ],
+    ...(single ? {build: {outDir: 'dist-single', copyPublicDir: false, minify: true, cssMinify: true}} : {}),
     resolve: {
       alias: {
         '@': path.resolve(__dirname, '.'),

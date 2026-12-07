@@ -1491,10 +1491,18 @@ export default function App() {
       ensureAudioReady();
       setIsDesigning(true);
       try {
-        if (aiEngineMode === 'builtin') {
+        // The Gemini endpoint needs the Express server; the single-file build
+        // (opened from file://) has none, so it falls back to the built-in designer.
+        const serverless = import.meta.env.MODE === 'single' || window.location.protocol === 'file:';
+        if (aiEngineMode === 'builtin' || serverless) {
           const designed = runOfflineSoundDesigner(promptText, patch);
           applyNewPatch(designed);
-          notify(`Loaded patch "${designed.name}".`, 'success');
+          notify(
+            serverless && aiEngineMode !== 'builtin'
+              ? `Gemini needs the server, which the offline file doesn't have. Used the built-in designer: "${designed.name}".`
+              : `Loaded patch "${designed.name}".`,
+            serverless && aiEngineMode !== 'builtin' ? 'info' : 'success'
+          );
           if (!isLydianLatched && !isPlaying) handleAuditionChord();
         } else {
           const res = await fetch('/api/ai/design-patch', {
