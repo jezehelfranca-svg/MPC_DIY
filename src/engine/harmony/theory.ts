@@ -17,8 +17,8 @@ export function pitchName(pc: number, preferFlats = false): string {
 export function keyPrefersFlats(rootPc: number, scaleId: string): boolean {
   const def = SCALES[scaleId];
   // Minor-ish keys borrow the flat spelling of their relative major.
-  const relMajor = def && def.intervals[2] === 3 ? (rootPc + 3) % 12 : rootPc;
-  return FLAT_ROOTS.has(relMajor) || relMajor === 5;
+  const relMajor = def && def.chordScale[2] === 3 ? (rootPc + 3) % 12 : rootPc;
+  return FLAT_ROOTS.has(relMajor);
 }
 
 export interface ScaleDef {
@@ -102,7 +102,7 @@ export const CHORD_QUALITIES: ChordQuality[] = [
   { id: 'm9', suffix: 'm9', intervals: [0, 3, 7, 10, 14] },
   { id: '9', suffix: '9', intervals: [0, 4, 7, 10, 14] },
   { id: '7b9', suffix: '7b9', intervals: [0, 4, 7, 10, 13] },
-  { id: 'm7b5b9', suffix: 'm9b5', intervals: [0, 3, 6, 10, 13] },
+  { id: 'm7b5b9', suffix: 'm7b5b9', intervals: [0, 3, 6, 10, 13] },
   { id: 'm9b5', suffix: 'm9b5', intervals: [0, 3, 6, 10, 14] },
   { id: 'mMaj9', suffix: 'm(maj9)', intervals: [0, 3, 7, 11, 14] },
   { id: 'm7b9', suffix: 'm7b9', intervals: [0, 3, 7, 10, 13] },
