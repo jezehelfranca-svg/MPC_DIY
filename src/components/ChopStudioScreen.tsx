@@ -580,7 +580,7 @@ export const ChopStudioScreen: React.FC<ChopStudioScreenProps> = ({
 
   return (
     <div
-      className="relative flex flex-col lg:flex-row gap-3 p-2 text-[#e2e8f4]"
+      className="relative flex flex-col gap-3 p-2 text-[#e2e8f4]"
       onDragEnter={(e) => {
         if (!hasFiles(e)) return;
         e.preventDefault();
@@ -610,11 +610,11 @@ export const ChopStudioScreen: React.FC<ChopStudioScreenProps> = ({
       )}
 
       {/* Sample pool */}
-      <aside className="lg:w-64 shrink-0 flex flex-col gap-2" aria-label="Sample pool">
+      <aside className="shrink-0 flex flex-col sm:flex-row gap-2" aria-label="Sample pool">
         <button
           type="button"
           onClick={() => fileRef.current?.click()}
-          className="w-full py-3 rounded-md bg-sky-600 hover:bg-sky-500 text-white text-sm font-bold flex items-center justify-center gap-2 cursor-pointer"
+          className="w-full sm:w-44 shrink-0 py-3 rounded-md bg-sky-600 hover:bg-sky-500 text-white text-sm font-bold flex items-center justify-center gap-2 cursor-pointer"
         >
           <Upload className="w-4 h-4" />
           Import Audio
@@ -632,7 +632,7 @@ export const ChopStudioScreen: React.FC<ChopStudioScreenProps> = ({
             void importFiles(files);
           }}
         />
-        <div className={`${panel} flex flex-col gap-1 max-h-72 lg:max-h-none overflow-y-auto`}>
+        <div className={`${panel} flex-1 min-w-0 flex flex-col gap-1 max-h-44 overflow-y-auto`}>
           <span className="text-xs font-bold uppercase tracking-wider">Sample Pool</span>
           {store.pool.length === 0 && (
             <p className="text-xs text-[#7d889e] py-4 text-center">
@@ -690,7 +690,7 @@ export const ChopStudioScreen: React.FC<ChopStudioScreenProps> = ({
       </aside>
 
       {/* Editor */}
-      <main className="flex-1 min-w-0 flex flex-col gap-2">
+      <section className="flex-1 min-w-0 flex flex-col gap-2" aria-label="Sample editor">
         {!entry || !sample ? (
           <div className={`${panel} py-16 flex flex-col items-center gap-2 text-[#7d889e]`}>
             <FileAudio className="w-8 h-8" />
@@ -1154,7 +1154,7 @@ export const ChopStudioScreen: React.FC<ChopStudioScreenProps> = ({
             />
           </>
         )}
-      </main>
+      </section>
 
       {modalOpen && sample && (
         <div

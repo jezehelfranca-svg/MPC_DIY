@@ -138,9 +138,19 @@ export function setTrim(id: string, start: number, end: number): void {
   });
 }
 
+/** True when the arrangement is still the untouched 1,2,3... order for `count` slices. */
+function isLinear(arr: ArrangeSlot[], count: number): boolean {
+  return arr.every((s, k) => s.sliceIndex === (count > 0 ? k % count : null));
+}
+
 export function setSlices(id: string, slices: SliceMarker[]): void {
   mapEntry(id, (e) => {
     const next = renormalize(slices, e.sample);
-    return { ...e, slices: next, arrangement: clampArrangement(e.arrangement, next.length) };
+    // Follow the new chops while the user hasn't rearranged anything yet.
+    const arrangement =
+      next.length !== e.slices.length && isLinear(e.arrangement, e.slices.length)
+        ? createLinearArrangement(next.length, e.arrangeLength)
+        : clampArrangement(e.arrangement, next.length);
+    return { ...e, slices: next, arrangement };
   });
 }

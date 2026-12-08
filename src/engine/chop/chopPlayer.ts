@@ -20,7 +20,8 @@ export interface ArrangementPlayback {
   stop(): void;
 }
 
-const bufferCache = new WeakMap<AudioSample, AudioBuffer>();
+// Keyed by the first channel array: trim edits keep the arrays, DSP edits make new ones.
+const bufferCache = new WeakMap<Float32Array, AudioBuffer>();
 let current: { stop: () => void } | null = null;
 
 function getCtx(): AudioContext | null {
@@ -32,15 +33,17 @@ function outputNode(ctx: AudioContext): AudioNode {
   return mpcAudio.getDrumInput() ?? ctx.destination;
 }
 
-/** AudioBuffer view of a sample (cached per sample object; samples are immutable). */
+/** AudioBuffer view of a sample (cached per channel data; channel arrays are never mutated). */
 export function sampleToAudioBuffer(sample: AudioSample): AudioBuffer | null {
-  const cached = bufferCache.get(sample);
-  if (cached) return cached;
+  const key = sample.channels[0];
+  if (!key) return null;
+  const cached = bufferCache.get(key);
+  if (cached && cached.length === sample.totalFrames) return cached;
   const ctx = getCtx();
   if (!ctx || sample.totalFrames < 1) return null;
   const buf = ctx.createBuffer(Math.max(1, sample.channels.length), sample.totalFrames, sample.sampleRate);
   sample.channels.forEach((c, i) => buf.copyToChannel(c as Float32Array<ArrayBuffer>, i));
-  bufferCache.set(sample, buf);
+  bufferCache.set(key, buf);
   return buf;
 }
 
@@ -63,7 +66,7 @@ export async function decodeFileToSample(file: File): Promise<AudioSample> {
     trimStartFrame: 0,
     trimEndFrame: decoded.length,
   };
-  if (decoded.numberOfChannels <= 2) bufferCache.set(sample, decoded);
+  if (decoded.numberOfChannels <= 2) bufferCache.set(channels[0], decoded);
   return sample;
 }
 
