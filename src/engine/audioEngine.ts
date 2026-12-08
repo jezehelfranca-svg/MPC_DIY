@@ -373,6 +373,11 @@ export class MpcAudioEngine {
     return true;
   }
 
+  /** Drum bus input (pads level + master FX), used by Chop Studio previews. */
+  public getDrumInput(): AudioNode | null {
+    return this.drumBus;
+  }
+
   public getSynthInput(): AudioNode | null {
     return this.synthBus;
   }
@@ -723,15 +728,26 @@ export class MpcAudioEngine {
 
     const effectiveRate = baseRate * this.tapeRate;
     const realDuration = playDurSec / Math.max(0.15, effectiveRate);
+    let decayScheduled = false;
     if (pad.triggerMode === 'oneshot' && !overrides?.keygroupNote) {
       const decayTime = Math.min(realDuration, Math.max(0.05, pad.decay));
       if (decayTime < realDuration) {
         gain.gain.setValueAtTime(targetGain, now + attack);
         gain.gain.exponentialRampToValueAtTime(0.0001, now + attack + decayTime);
+        decayScheduled = true;
       }
       source.start(now, offsetSec, playDurSec);
     } else {
       source.start(now, offsetSec, playDurSec);
+    }
+
+    // Non-destructive release fade at the end of the region (Chop Studio slices): no pop at endFrame.
+    const release = pad.release ?? 0;
+    if (release > 0 && !decayScheduled && realDuration > attack + 0.002) {
+      const relStart = Math.max(now + attack, now + realDuration - release);
+      gain.gain.cancelScheduledValues(relStart);
+      gain.gain.setValueAtTime(targetGain, relStart);
+      gain.gain.linearRampToValueAtTime(0.0001, now + realDuration);
     }
   }
 
