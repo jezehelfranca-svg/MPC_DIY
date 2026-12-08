@@ -504,6 +504,11 @@ async function renderEventsToWavBlob(params: {
         if (decayTime < realDuration) {
           gain.gain.setValueAtTime(targetGain, timeSec + attack);
           gain.gain.exponentialRampToValueAtTime(0.0001, timeSec + attack + decayTime);
+        } else if ((pad.release ?? 0) > 0 && realDuration > attack + 0.002) {
+          // Chop Studio slice release fade (matches the live engine)
+          const relStart = Math.max(timeSec + attack, timeSec + realDuration - (pad.release ?? 0));
+          gain.gain.setValueAtTime(targetGain, relStart);
+          gain.gain.linearRampToValueAtTime(0.0001, timeSec + realDuration);
         }
 
         if (typeof offlineCtx.createStereoPanner === 'function') {

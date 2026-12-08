@@ -29,6 +29,8 @@ export interface PadConfig {
   solo: boolean;
   hasCustomSample?: boolean;
   sourcePadId?: string; // If created via Slice from another pad
+  release?: number; // optional fade-out (s) at the end of the played region (Chop Studio slices)
+  chopSampleId?: string; // set when the pad plays a Chop Studio slice
 }
 
 export interface SampleSlice {
