@@ -9,6 +9,11 @@ import { SynthAiScreen } from './components/SynthAiScreen';
 import { TorusMatrixScreen } from './components/TorusMatrixScreen';
 import { MixerScreen } from './components/MixerScreen';
 import { HarmonyLabScreen } from './components/HarmonyLabScreen';
+import { ChopStudioScreen, type ProgramRequest } from './components/ChopStudioScreen';
+import { slicesToDrumProgram } from './engine/chop/drumProgram';
+import { sampleToAudioBuffer, stopChopPlayback } from './engine/chop/chopPlayer';
+import { addProgramTracks, arrangementToSequence, programToPadPatches } from './engine/chop/programBridge';
+import type { ArrangeSlot } from './engine/chop/arrangement';
 import { MpcKeybed, type KeybedTarget } from './components/MpcKeybed';
 import { mpcAudio } from './engine/audioEngine';
 import { PerformFxStrip } from './components/PerformFxStrip';
@@ -87,7 +92,7 @@ import {
 import { applyChopArrangementToSequence, type ChopSlot } from './engine/chopArranger';
 import { reorderSongBlocks } from './engine/flowLayout';
 
-type ActiveScreen = 'sampler' | 'sequencer' | 'synth' | 'torus' | 'mixer' | 'harmony';
+type ActiveScreen = 'sampler' | 'chop' | 'sequencer' | 'synth' | 'torus' | 'mixer' | 'harmony';
 
 interface ToastMessage {
   id: number;
@@ -217,6 +222,11 @@ export default function App() {
 
   // Refs for accurate timer loops without stale closures
   const padBanksRef = useRef(padBanks);
+  // Chop Studio real-time chopping: while armed, pad hits / MIDI notes / keys drop slice markers instead
+  const chopTapRef = useRef<(() => void) | null>(null);
+  const registerChopTap = useCallback((handler: (() => void) | null) => {
+    chopTapRef.current = handler;
+  }, []);
   padBanksRef.current = padBanks;
   const sequencesRef = useRef(sequences);
   sequencesRef.current = sequences;
@@ -833,6 +843,10 @@ export default function App() {
 
   const handlePadDown = useCallback(
     (padIndex: number, velocity: number) => {
+      if (chopTapRef.current) {
+        chopTapRef.current();
+        return;
+      }
       firePadOnce(padIndex, velocity);
       if (noteRepeatOn && performMode !== 'chords') {
         const existing = noteRepeatTimersRef.current.get(padIndex);
@@ -1854,6 +1868,91 @@ export default function App() {
     [ensureAudioReady, findPadById, notify, stopChopFlip]
   );
 
+  // -------------------------
+  // CHOP STUDIO: slices -> Drum Program -> pads (+ track)
+  // -------------------------
+  const applyChopProgram = useCallback(
+    (req: ProgramRequest) => {
+      ensureAudioReady();
+      const buffer = sampleToAudioBuffer(req.sample);
+      if (!buffer) {
+        notify('Audio is not ready yet. Tap any pad once, then try again.', 'error');
+        return null;
+      }
+      const program = slicesToDrumProgram(req.sample, req.slices, {
+        name: req.name,
+        attackMs: req.attackMs,
+        releaseMs: req.releaseMs,
+      });
+      const patches = programToPadPatches(req.sample, program, req.startBank);
+      if (patches.length === 0) {
+        notify('No slices to convert.', 'error');
+        return null;
+      }
+      const byId = new Map(patches.map((p) => [p.padId, p.patch]));
+      patches.forEach((p) => mpcAudio.setPadBuffer(p.padId, buffer));
+      const nextBanks = { ...padBanksRef.current };
+      (Object.keys(nextBanks) as PadBankId[]).forEach((bank) => {
+        if (!patches.some((p) => p.bank === bank)) return;
+        nextBanks[bank] = nextBanks[bank].map((pad) => {
+          const patch = byId.get(pad.id);
+          return patch ? { ...pad, ...patch } : pad;
+        });
+      });
+      padBanksRef.current = nextBanks;
+      setPadBanks(nextBanks);
+      setActiveBank(req.startBank);
+      setSelectedPadId(patches[0].padId);
+      setBufferRevision((r) => r + 1);
+      return { program, padIds: patches.map((p) => p.padId), dropped: program.pads.length - patches.length };
+    },
+    [ensureAudioReady, notify]
+  );
+
+  const handleCreateChopProgram = useCallback(
+    (req: ProgramRequest) => {
+      const res = applyChopProgram(req);
+      if (!res) return;
+      if (req.assignToTrack) {
+        const seqIdx = activeSeqIndexRef.current;
+        setSequences((prev) =>
+          prev.map((seq, idx) => (idx === seqIdx ? addProgramTracks(seq, res.padIds, res.program.name) : seq))
+        );
+      }
+      const first = res.padIds[0];
+      const last = res.padIds[res.padIds.length - 1];
+      notify(
+        `Program "${res.program.name}": ${res.padIds.length} slices on pads ${first}–${last}` +
+          (req.assignToTrack ? ', tracks added to the current sequence.' : '.') +
+          (res.dropped > 0 ? ` ${res.dropped} slices didn't fit.` : ''),
+        'success'
+      );
+    },
+    [applyChopProgram, notify]
+  );
+
+  const handleSendChopArrangement = useCallback(
+    (req: ProgramRequest & { slots: ArrangeSlot[]; stepsPerSlot: 1 | 2 | 4 }) => {
+      const res = applyChopProgram(req);
+      if (!res) return;
+      stopChopPlayback();
+      const padIdsBySlice: (string | null)[] = req.slices.map((_, i) => res.padIds[i] ?? null);
+      const nextIdx = sequencesRef.current.length;
+      const seq = arrangementToSequence(req.slots, req.stepsPerSlot, padIdsBySlice, {
+        id: `seq-chop-${Date.now().toString(36)}`,
+        name: `${res.program.name} Flip`,
+        bpm: bpmRef.current,
+        swing,
+      });
+      setSequences((prev) => [...prev, seq]);
+      setActiveSeqIndex(nextIdx);
+      setCurrentStep(0);
+      setActiveScreen('sequencer');
+      notify(`Sent the arrangement to new sequence "${seq.name}" (${seq.stepsCount / 16} bar${seq.stepsCount > 16 ? 's' : ''}).`, 'success');
+    },
+    [applyChopProgram, notify, swing]
+  );
+
   const handleBounceChopFlipToBankD = useCallback(
     async (slices: SampleSlice[], slots: ChopSlot[]) => {
       if (isBouncingFlip) return;
@@ -1971,6 +2070,10 @@ export default function App() {
       const [status, data1, data2] = event.data;
       const command = status & 0xf0;
 
+      if (command === 0x90 && data2 > 0 && chopTapRef.current) {
+        chopTapRef.current();
+        return;
+      }
       if (command === 0x90 && data2 > 0) {
         const velocity = Math.max(0.15, data2 / 127);
         // General MIDI MPC Drum Pad notes 36..51 trigger active bank pads when in drum mode
@@ -2032,6 +2135,12 @@ export default function App() {
       if (e.repeat) return;
       const tag = document.activeElement?.tagName;
       if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
+
+      if (chopTapRef.current && !e.metaKey && !e.ctrlKey && !e.altKey && e.key !== 'Escape' && e.key !== 'Tab') {
+        e.preventDefault();
+        chopTapRef.current();
+        return;
+      }
 
       if (e.code === 'Space') {
         e.preventDefault();
@@ -2255,6 +2364,7 @@ export default function App() {
 
   const navItems: { id: ActiveScreen; label: string }[] = [
     { id: 'sampler', label: 'Sampler' },
+    { id: 'chop', label: 'Chop Studio' },
     { id: 'sequencer', label: 'Sequencer' },
     { id: 'synth', label: 'Synth & AI' },
     { id: 'torus', label: 'Torus Matrix' },
@@ -2503,6 +2613,17 @@ export default function App() {
                 onSendChopFlipToSequencer={handleSendChopFlipToSequencer}
                 onBounceChopFlipToBankD={handleBounceChopFlipToBankD}
                 onExportChopFlipWav={handleExportChopFlipWav}
+              />
+            )}
+
+            {activeScreen === 'chop' && (
+              <ChopStudioScreen
+                projectBpm={bpm}
+                ensureAudioReady={ensureAudioReady}
+                notify={notify}
+                onCreateProgram={handleCreateChopProgram}
+                onSendArrangement={handleSendChopArrangement}
+                registerChopTap={registerChopTap}
               />
             )}
 
@@ -2876,7 +2997,7 @@ export default function App() {
               />
             )}
 
-            {(activeScreen === 'sampler' || activeScreen === 'sequencer') && (
+            {(activeScreen === 'sampler' || activeScreen === 'chop' || activeScreen === 'sequencer') && (
               <PerformFxStrip
                 values={performFx}
                 hold={performHold}

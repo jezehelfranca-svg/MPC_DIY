@@ -118,3 +118,32 @@ test('slices to drum program map sequentially across banks', () => {
   assert.equal(programPadId('C', 17), 'D02');
   assert.equal(programPadId('D', 16), null);
 });
+
+import { programToPadPatches, arrangementToSequence, addProgramTracks } from './programBridge';
+
+test('program pads become pad patches across banks with envelopes', () => {
+  const s = mk([new Float32Array(4000)]);
+  const slices = Array.from({ length: 18 }, (_, i) => ({ id: `x${i}`, startFrame: i * 200, endFrame: i * 200 + 200 }));
+  const prog = slicesToDrumProgram(s, slices, { name: 'Brk', attackMs: 2, releaseMs: 3 });
+  const patches = programToPadPatches(s, prog, 'C');
+  assert.equal(patches.length, 18);
+  assert.equal(patches[0].padId, 'C01');
+  assert.equal(patches[17].padId, 'D02');
+  assert.equal(patches[1].patch.startNorm, 200 / 4000);
+  assert.equal(patches[1].patch.endNorm, 400 / 4000);
+  assert.equal(patches[0].patch.attack, 0.002);
+  assert.equal(patches[0].patch.release, 0.003);
+  assert.equal(programToPadPatches(s, prog, 'D').length, 16); // past bank D dropped
+});
+
+test('arrangement becomes a sequence and program tracks are added once', () => {
+  const slots = [0, 1, null, 1, 2, 0].map((sliceIndex, i) => ({ id: `s${i}`, sliceIndex }));
+  const seq = arrangementToSequence(slots, 4, ['C01', 'C02', 'C03'], { id: 'q', name: 'Arr', bpm: 90, swing: 50 });
+  assert.equal(seq.stepsCount, 32);
+  const c02 = seq.tracks.find((t) => t.padId === 'C02')!;
+  assert.deepEqual(c02.steps.map((v, i) => (v > 0 ? i : -1)).filter((i) => i >= 0), [4, 12]);
+  assert.equal(seq.tracks.length, 3);
+  const withTracks = addProgramTracks(seq, ['C01', 'C04'], 'P');
+  assert.equal(withTracks.tracks.length, 4);
+  assert.equal(withTracks.tracks[3].steps.length, 32);
+});
