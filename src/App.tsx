@@ -12,7 +12,13 @@ import { HarmonyLabScreen } from './components/HarmonyLabScreen';
 import { ChopStudioScreen, type ProgramRequest } from './components/ChopStudioScreen';
 import { slicesToDrumProgram } from './engine/chop/drumProgram';
 import { sampleToAudioBuffer, stopChopPlayback } from './engine/chop/chopPlayer';
-import { addProgramTracks, arrangementToSequence, programToPadPatches } from './engine/chop/programBridge';
+import {
+  addProgramTracks,
+  arrangementToSequences,
+  bankForSliceCount,
+  clipSlicesToSlot,
+  programToPadPatches,
+} from './engine/chop/programBridge';
 import type { ArrangeSlot } from './engine/chop/arrangement';
 import { MpcKeybed, type KeybedTarget } from './components/MpcKeybed';
 import { mpcAudio } from './engine/audioEngine';
@@ -1933,22 +1939,36 @@ export default function App() {
 
   const handleSendChopArrangement = useCallback(
     (req: ProgramRequest & { slots: ArrangeSlot[]; stepsPerSlot: 1 | 2 | 4 }) => {
-      const res = applyChopProgram(req);
+      const bpmNow = bpmRef.current;
+      // Pads stop where the arrangement slot ends (like the preview), and the program
+      // starts on a bank with room for every slice.
+      const res = applyChopProgram({
+        ...req,
+        startBank: bankForSliceCount(req.slices.length, req.startBank),
+        slices: clipSlicesToSlot(req.slices, req.stepsPerSlot, bpmNow, req.sample.sampleRate),
+      });
       if (!res) return;
       stopChopPlayback();
       const padIdsBySlice: (string | null)[] = req.slices.map((_, i) => res.padIds[i] ?? null);
       const nextIdx = sequencesRef.current.length;
-      const seq = arrangementToSequence(req.slots, req.stepsPerSlot, padIdsBySlice, {
+      const seqs = arrangementToSequences(req.slots, req.stepsPerSlot, padIdsBySlice, {
         id: `seq-chop-${Date.now().toString(36)}`,
         name: `${res.program.name} Flip`,
-        bpm: bpmRef.current,
+        bpm: bpmNow,
         swing,
       });
-      setSequences((prev) => [...prev, seq]);
+      setSequences((prev) => [...prev, ...seqs]);
       setActiveSeqIndex(nextIdx);
       setCurrentStep(0);
       setActiveScreen('sequencer');
-      notify(`Sent the arrangement to new sequence "${seq.name}" (${seq.stepsCount / 16} bar${seq.stepsCount > 16 ? 's' : ''}).`, 'success');
+      const first = res.padIds[0];
+      const last = res.padIds[res.padIds.length - 1];
+      notify(
+        seqs.length === 1
+          ? `Sent the arrangement to new sequence "${seqs[0].name}" (pads ${first}–${last}).`
+          : `Sent the arrangement to ${seqs.length} new sequences "${seqs[0].name}"… (pads ${first}–${last}). Chain them in Song mode.`,
+        'success'
+      );
     },
     [applyChopProgram, notify, swing]
   );

@@ -103,3 +103,49 @@ export function arrangementToSequence(
   const ordered = Array.from(tracks.values()).sort((a, b) => (a.padId! < b.padId! ? -1 : 1));
   return { id: opts.id, name: opts.name, bpm: opts.bpm, swing: opts.swing, stepsCount, tracks: ordered };
 }
+
+/** Sequencer steps one sequence can hold (4 bars). */
+export const MAX_SEQUENCE_STEPS = 64;
+
+/**
+ * Splits an arrangement into as many sequences as needed (each at most 4 bars),
+ * so long arrangements (e.g. 64 slots x 4 steps) keep every hit.
+ */
+export function arrangementToSequences(
+  slots: ArrangeSlot[],
+  stepsPerSlot: 1 | 2 | 4,
+  padIds: (string | null)[],
+  opts: { id: string; name: string; bpm: number; swing: number }
+): SequencePattern[] {
+  const perSeq = Math.max(1, Math.floor(MAX_SEQUENCE_STEPS / stepsPerSlot));
+  const parts = Math.max(1, Math.ceil(slots.length / perSeq));
+  return Array.from({ length: parts }, (_, i) =>
+    arrangementToSequence(slots.slice(i * perSeq, (i + 1) * perSeq), stepsPerSlot, padIds, {
+      ...opts,
+      id: parts > 1 ? `${opts.id}-${i + 1}` : opts.id,
+      name: parts > 1 ? `${opts.name} ${i + 1}/${parts}` : opts.name,
+    })
+  );
+}
+
+/** Lowest-risk start bank that still fits `sliceCount` pads (C for up to 32, then B, then A). */
+export function bankForSliceCount(sliceCount: number, preferred: PadBankId = 'C'): PadBankId {
+  const order: PadBankId[] = ['A', 'B', 'C', 'D'];
+  const room = (b: PadBankId) => (4 - order.indexOf(b)) * 16;
+  if (room(preferred) >= sliceCount) return preferred;
+  return [...order].reverse().find((b) => room(b) >= sliceCount) ?? 'A';
+}
+
+/**
+ * Slices clipped to one arrangement slot, so sequencer playback of the pads matches the
+ * arrangement preview / WAV export (each chop stops at the end of its slot).
+ */
+export function clipSlicesToSlot<T extends { startFrame: number; endFrame: number }>(
+  slices: T[],
+  stepsPerSlot: 1 | 2 | 4,
+  bpm: number,
+  sampleRate: number
+): T[] {
+  const slotFrames = Math.max(1, Math.round((60 / Math.max(30, Math.min(300, bpm)) / 4) * stepsPerSlot * sampleRate));
+  return slices.map((s) => ({ ...s, endFrame: Math.min(s.endFrame, s.startFrame + slotFrames) }));
+}

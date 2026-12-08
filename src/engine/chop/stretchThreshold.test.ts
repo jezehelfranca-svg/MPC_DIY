@@ -119,7 +119,7 @@ test('slices to drum program map sequentially across banks', () => {
   assert.equal(programPadId('D', 16), null);
 });
 
-import { programToPadPatches, arrangementToSequence, addProgramTracks } from './programBridge';
+import { programToPadPatches, arrangementToSequence, addProgramTracks, arrangementToSequences, bankForSliceCount, clipSlicesToSlot } from './programBridge';
 
 test('program pads become pad patches across banks with envelopes', () => {
   const s = mk([new Float32Array(4000)]);
@@ -146,4 +146,24 @@ test('arrangement becomes a sequence and program tracks are added once', () => {
   const withTracks = addProgramTracks(seq, ['C01', 'C04'], 'P');
   assert.equal(withTracks.tracks.length, 4);
   assert.equal(withTracks.tracks[3].steps.length, 32);
+});
+
+test('long arrangements split into 4-bar sequences without losing hits', () => {
+  const slots = Array.from({ length: 64 }, (_, i) => ({ id: `s${i}`, sliceIndex: i % 4 }));
+  const seqs = arrangementToSequences(slots, 4, ['A01', 'A02', 'A03', 'A04'], { id: 'q', name: 'Arr', bpm: 90, swing: 50 });
+  assert.equal(seqs.length, 4);
+  const hits = seqs.reduce((n, sq) => n + sq.tracks.reduce((m, t) => m + t.steps.filter((v) => v > 0).length, 0), 0);
+  assert.equal(hits, 64);
+  assert.ok(seqs.every((sq) => sq.stepsCount === 64));
+  assert.equal(arrangementToSequences(slots.slice(0, 16), 1, ['A01', 'A02', 'A03', 'A04'], { id: 'q', name: 'A', bpm: 90, swing: 50 }).length, 1);
+});
+
+test('bank choice fits every slice and slices clip to the slot length', () => {
+  assert.equal(bankForSliceCount(20, 'C'), 'C');
+  assert.equal(bankForSliceCount(40, 'C'), 'B');
+  assert.equal(bankForSliceCount(64, 'C'), 'A');
+  // 120 BPM, 1 step = 0.125 s = 5512.5 -> 5513 frames
+  const clipped = clipSlicesToSlot([{ startFrame: 0, endFrame: 20000 }, { startFrame: 20000, endFrame: 21000 }], 1, 120, SR);
+  assert.equal(clipped[0].endFrame, 5513);
+  assert.equal(clipped[1].endFrame, 21000);
 });
