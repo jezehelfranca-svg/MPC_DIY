@@ -8,8 +8,25 @@ import {
 } from '../engine/patchDesigner';
 import type { ArpPattern, ArpRate, MirrorMode } from '../engine/musicTheory';
 import { mpcAudio } from '../engine/audioEngine';
+import type { PadBankId } from '../engine/sequencerLogic';
+import {
+  buildPadScaleNotes,
+  PITCH_CLASSES,
+  SYNTH_PAD_SCALES,
+  type SynthPadScaleId,
+} from '../engine/synthToPads';
 
 interface SynthAiScreenProps {
+  selectedPadId?: string;
+  isBouncingToPads?: boolean;
+  onBounceSynthToPads?: (opts: {
+    mode: 'single' | 'scale8' | 'scale16';
+    bank: PadBankId;
+    rootPitchClass: string;
+    startOctave: number;
+    scale: SynthPadScaleId;
+    holdSec: number;
+  }) => Promise<void> | void;
   patch: SynthPatch;
   aiEngineMode: 'builtin' | 'gemini';
   isDesigning: boolean;
@@ -52,7 +69,33 @@ const KEYS_PRESETS = [
   { key: 'torusAum', label: 'Torus AUM Drone' },
 ];
 
+const EDM_PRESETS = [
+  { key: 'electronight', label: 'Electronight', genres: 'Retrowave · Dark Synthwave · Cyber Trance' },
+  { key: 'acidParty', label: 'Acid Party', genres: 'Future Rave · Electro House · Techno · Acid Big Room' },
+  { key: 'aliveMau5', label: 'Alive Mau5', genres: 'Progressive House · Electro Pop · Deadmau5-style' },
+  { key: 'angryMan', label: 'Angry Man', genres: 'Dubstep · Neuro Bass · Dark Electro' },
+  { key: 'asperasHelix', label: 'Asperas Helix', genres: 'Melodic Techno · Progressive EDM · Cinematic Electronica' },
+  { key: 'blackAshes', label: 'Black Ashes', genres: 'Darkwave Bass · Techno · Industrial EDM' },
+  { key: 'brassCarnival', label: 'Brass Carnival', genres: 'Funk House · Electro Swing · Brass EDM' },
+  { key: 'brazilianFlow', label: 'Brazilian Flow', genres: 'Bass House · Funk Carioca · Tribal Groove' },
+  { key: 'brokenBits', label: 'Broken Bits', genres: 'Glitch Hop · IDM · Experimental Bass' },
+  { key: 'catchMe', label: 'Catch Me', genres: 'Future Bass · Chill EDM · Popwave' },
+  { key: 'chasingCar', label: 'Chasing Car', genres: 'Progressive EDM · Melodic House · Festival Anthem' },
+  { key: 'coinSweeper', label: 'Coin Sweeper', genres: '8-Bit EDM · Chiptune · Electro Pop' },
+];
+
+const BOUNCE_OCTAVES = [2, 3, 4];
+const BOUNCE_LENGTHS_SEC = [0.5, 0.9, 1.6];
+const BOUNCE_BANKS: PadBankId[] = ['A', 'B', 'C', 'D'];
+const BOUNCE_SELECT_CLASS =
+  'bg-[#141924] border border-[#293145] rounded px-1.5 py-1 text-xs text-[#e2e8f0] cursor-pointer';
+const BOUNCE_BUTTON_CLASS =
+  'px-2.5 py-1.5 rounded bg-amber-500 hover:bg-amber-400 disabled:opacity-50 disabled:cursor-not-allowed text-slate-950 text-xs font-semibold whitespace-nowrap shrink-0 cursor-pointer';
+
 export const SynthAiScreen: React.FC<SynthAiScreenProps> = ({
+  selectedPadId,
+  isBouncingToPads,
+  onBounceSynthToPads,
   patch,
   aiEngineMode,
   isDesigning,
@@ -81,6 +124,17 @@ export const SynthAiScreen: React.FC<SynthAiScreenProps> = ({
   const [showJson, setShowJson] = useState(false);
   const [copied, setCopied] = useState(false);
   const scopeCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const [rootPitchClass, setRootPitchClass] = useState('C');
+  const [startOctave, setStartOctave] = useState(3);
+  const [scale, setScale] = useState<SynthPadScaleId>('major');
+  const [holdSec, setHoldSec] = useState(0.9);
+  const [targetBank, setTargetBank] = useState<PadBankId>('D');
+  const previewNotes = buildPadScaleNotes({ rootPitchClass, startOctave, scale, count: 8 });
+  const bounceDisabled = isBouncingToPads || !onBounceSynthToPads;
+
+  const handleBounce = (mode: 'single' | 'scale8' | 'scale16') => {
+    onBounceSynthToPads?.({ mode, bank: targetBank, rootPitchClass, startOctave, scale, holdSec });
+  };
 
   useEffect(() => {
     setJsonDraft(JSON.stringify(patch, null, 2));
@@ -279,6 +333,28 @@ export const SynthAiScreen: React.FC<SynthAiScreenProps> = ({
             );
           })}
         </div>
+
+        <div className="flex flex-wrap items-center gap-1.5 pt-1 border-t border-[#1e2432]">
+          <span className="text-[11px] font-medium text-[#8b96ac] mr-1">EDM &amp; Electronic:</span>
+          {EDM_PRESETS.map((pr) => {
+            const isActive = PRESET_PATCHES[pr.key]?.name === patch.name;
+            return (
+              <button
+                key={pr.key}
+                type="button"
+                title={pr.genres}
+                onClick={() => onLoadPreset(pr.key)}
+                className={`px-2.5 py-1 rounded text-[11px] font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                  isActive
+                    ? 'bg-sky-500 text-slate-950 font-semibold'
+                    : 'bg-[#191d28] hover:bg-[#242a3a] border border-sky-500/25 text-sky-200'
+                }`}
+              >
+                {pr.label}
+              </button>
+            );
+          })}
+        </div>
       </div>
 
       {/* Performance Strip: Mirror, Lydian Latch, Lydian Arp, Audition + Oscilloscope */}
@@ -385,6 +461,133 @@ export const SynthAiScreen: React.FC<SynthAiScreenProps> = ({
           </span>
         </div>
       </div>
+
+      {/* Send Synth to Pads: render the current patch onto MPC pads */}
+      <section
+        aria-labelledby="send-synth-heading"
+        aria-busy={isBouncingToPads}
+        className="bg-[#0d1018] border border-[#1f2533] rounded-md p-2.5 flex flex-col gap-2"
+      >
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <h3 id="send-synth-heading" className="text-xs font-semibold text-[#f1f5f9]">
+            Send Synth to Pads
+          </h3>
+          <span
+            data-testid="bounce-synth-preview"
+            className="rounded-full border border-amber-500/30 bg-[#090c12] px-2.5 py-0.5 font-mono text-[11px] text-amber-200"
+          >
+            {previewNotes.join(' · ')}
+          </span>
+        </div>
+
+        <div className="flex flex-wrap items-center gap-2.5 text-xs">
+          <label className="flex items-center gap-1.5 text-[#8c97ad]">
+            <span>Key</span>
+            <select
+              value={rootPitchClass}
+              onChange={(e) => setRootPitchClass(e.target.value)}
+              className={BOUNCE_SELECT_CLASS}
+            >
+              {PITCH_CLASSES.map((pc) => (
+                <option key={pc} value={pc}>
+                  {pc}
+                </option>
+              ))}
+            </select>
+          </label>
+
+          <label className="flex items-center gap-1.5 text-[#8c97ad]">
+            <span>Octave</span>
+            <select
+              value={startOctave}
+              onChange={(e) => setStartOctave(Number(e.target.value))}
+              className={BOUNCE_SELECT_CLASS}
+            >
+              {BOUNCE_OCTAVES.map((o) => (
+                <option key={o} value={o}>
+                  {o}
+                </option>
+              ))}
+            </select>
+          </label>
+
+          <label className="flex items-center gap-1.5 text-[#8c97ad]">
+            <span>Scale</span>
+            <select
+              value={scale}
+              onChange={(e) => setScale(e.target.value as SynthPadScaleId)}
+              className={BOUNCE_SELECT_CLASS}
+            >
+              {SYNTH_PAD_SCALES.map((s) => (
+                <option key={s.id} value={s.id}>
+                  {s.label}
+                </option>
+              ))}
+            </select>
+          </label>
+
+          <label className="flex items-center gap-1.5 text-[#8c97ad]">
+            <span>Length</span>
+            <select value={holdSec} onChange={(e) => setHoldSec(Number(e.target.value))} className={BOUNCE_SELECT_CLASS}>
+              {BOUNCE_LENGTHS_SEC.map((len) => (
+                <option key={len} value={len}>
+                  {len}s
+                </option>
+              ))}
+            </select>
+          </label>
+
+          <label className="flex items-center gap-1.5 text-[#8c97ad]">
+            <span>Target Bank</span>
+            <select
+              value={targetBank}
+              onChange={(e) => setTargetBank(e.target.value as PadBankId)}
+              className={BOUNCE_SELECT_CLASS}
+            >
+              {BOUNCE_BANKS.map((b) => (
+                <option key={b} value={b}>
+                  {b}
+                </option>
+              ))}
+            </select>
+          </label>
+        </div>
+
+        <div className="flex flex-wrap items-center gap-1.5">
+          <button
+            type="button"
+            data-testid="bounce-synth-single"
+            disabled={bounceDisabled}
+            onClick={() => handleBounce('single')}
+            className={BOUNCE_BUTTON_CLASS}
+          >
+            1 Pad ({selectedPadId ?? 'A01'})
+          </button>
+          <button
+            type="button"
+            data-testid="bounce-synth-8"
+            disabled={bounceDisabled}
+            onClick={() => handleBounce('scale8')}
+            className={BOUNCE_BUTTON_CLASS}
+          >
+            8 Pads ({previewNotes[0]}–{previewNotes[7]})
+          </button>
+          <button
+            type="button"
+            data-testid="bounce-synth-16"
+            disabled={bounceDisabled}
+            onClick={() => handleBounce('scale16')}
+            className={BOUNCE_BUTTON_CLASS}
+          >
+            16 Pads (Bank {targetBank})
+          </button>
+          {isBouncingToPads && (
+            <span role="status" className="text-[11px] text-[#8c97ad]">
+              Rendering...
+            </span>
+          )}
+        </div>
+      </section>
 
       {/* Bottom Area: Synth Engine Sliders OR Editable JSON Patch Schema */}
       {showJson ? (

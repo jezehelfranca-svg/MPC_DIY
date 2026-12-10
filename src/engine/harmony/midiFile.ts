@@ -14,7 +14,7 @@ export interface MidiFileSpec {
   tracks: MidiTrackSpec[];
 }
 
-export const DEFAULT_PROGRAMS = { chords: 4, arp: 81, bass: 38 } as const;
+export const DEFAULT_PROGRAMS = { chords: 4, arp: 81, bass: 38, drums: 0 } as const;
 
 export function encodeVlq(n: number): number[] {
   let v = Math.max(0, Math.floor(n));

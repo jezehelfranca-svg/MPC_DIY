@@ -5,9 +5,10 @@ import { createRng } from './random';
 export type ArpOrder =
   | 'up' | 'down' | 'updown' | 'downup' | 'converge' | 'diverge'
   | 'thumb' | 'pinky' | 'brokenThirds' | 'alberti'
-  | 'randomWalk' | 'random' | 'chord' | 'octavePump';
+  | 'randomWalk' | 'random' | 'chord' | 'octavePump'
+  | 'stepBack' | 'stepBackDown' | 'octaveJump' | 'spiral' | 'pairDyads';
 
-export type ArpCategory = 'Classic' | 'Rhythmic' | 'Dance' | 'Urban' | 'Cinematic';
+export type ArpCategory = 'Classic' | 'Strumming' | 'Passages' | 'Rhythmic' | 'Dance' | 'Urban' | 'Cinematic';
 
 export interface ArpPatternDef {
   id: string;
@@ -20,12 +21,13 @@ export interface ArpPatternDef {
   /** 'X' accent, 'x' note, '.' rest, '-' tie (extend previous note). */
   rhythm: string;
   gate: number;
-  strum?: boolean;
+  /** Chord patterns only. `true` = 'up' (low to high), 'down' = high to low, 'alt' = down, up, down... */
+  strum?: boolean | 'up' | 'down' | 'alt';
 }
 
 function p(
   id: string, name: string, category: ArpCategory, order: ArpOrder,
-  division: number, octaves: number, rhythm: string, gate: number, strum?: boolean
+  division: number, octaves: number, rhythm: string, gate: number, strum?: ArpPatternDef['strum']
 ): ArpPatternDef {
   return { id, name, category, order, division, octaves, rhythm, gate, strum };
 }
@@ -55,6 +57,28 @@ export const ARP_PATTERNS: ArpPatternDef[] = [
   p('lazyLoFi', 'Lazy Afternoon', 'Urban', 'updown', 2, 1, 'Xxx.xXxx', 0.7),
   p('neonPump', 'Neon Pump', 'Dance', 'octavePump', 2, 2, 'Xxxx', 0.7),
   p('sextupletCascade', 'Sextuplet Shimmer', 'Cinematic', 'updown', 6, 2, 'Xxxxxx', 0.8),
+  // Strumming
+  p('strumDown', 'Strum Down', 'Strumming', 'chord', 2, 1, 'X.......', 1, 'down'),
+  p('folkStrum', 'Folk Guitar Strum', 'Strumming', 'chord', 2, 1, 'X.Xx.xXx', 0.85, 'alt'),
+  p('rnbSyncStrum', 'Syncopated R&B Strum', 'Strumming', 'chord', 4, 1, 'X-.x..X-..x.X...', 0.8, 'alt'),
+  p('harpGliss', 'Harp Glissando', 'Strumming', 'up', 8, 2, 'Xxxxxxxx', 0.95),
+  p('balladBrush', '12/8 Ballad Brush', 'Strumming', 'chord', 3, 1, 'X..x.x', 0.9, 'alt'),
+  // Passages
+  p('weavingPassage', 'Weaving Passage', 'Passages', 'stepBack', 4, 2, 'Xxxx', 0.85),
+  p('reverseCascade', 'Reverse Cascade', 'Passages', 'stepBackDown', 4, 2, 'Xxxx', 0.85),
+  p('octaveLeapfrog', 'Octave Leapfrog', 'Passages', 'octaveJump', 4, 2, 'XxXx', 0.75),
+  p('infiniteSpiral', 'Infinite Spiral', 'Passages', 'spiral', 4, 2, 'Xxxx', 0.85),
+  p('baroqueEtude', 'Baroque Etude', 'Passages', 'stepBack', 4, 2, 'X-xxXxxx', 0.9),
+  // Rhythmic & Cinematic
+  p('berlinSchool', 'Berlin School 16th', 'Rhythmic', 'up', 4, 2, 'XxxxXxXx', 0.65),
+  p('melodicTresillo', 'Melodic Tresillo', 'Rhythmic', 'updown', 4, 2, 'X..x..x.', 0.7),
+  p('cinematicOstinato', 'Cinematic Ostinato', 'Cinematic', 'downup', 4, 2, 'XxxXxxXx', 0.8),
+  p('polyThreeOverFour', 'Polyrhythm 3-over-4', 'Rhythmic', 'up', 4, 2, 'Xxx', 0.7),
+  p('divisiDyads', 'Divisi Dyads', 'Cinematic', 'pairDyads', 4, 2, 'Xxxx', 0.85),
+  // Dance & Urban
+  p('acid303Seq', 'Acid 303 Sequence', 'Dance', 'octaveJump', 4, 2, 'X-x.X.x-X.x.Xx..', 0.6),
+  p('futureBassFlutter', 'Future Bass Flutter', 'Dance', 'chord', 4, 1, 'Xxx.Xxx.X.x.X...', 0.45, 'up'),
+  p('neoSoulRoll', 'Neo-Soul Roll', 'Urban', 'up', 6, 2, 'Xxxx--', 0.95),
 ];
 
 export function getArpPattern(id: string): ArpPatternDef {
@@ -106,6 +130,28 @@ function cycleFor(order: ArpOrder, n: number, base: number): number[][] {
     case 'alberti': return single([0, n - 1, Math.floor(n / 2), n - 1]);
     case 'octavePump': return single(base < n ? [0, base] : [0]);
     case 'chord': return [range(0, n - 1)];
+    case 'stepBack':
+    case 'stepBackDown': {
+      // Overlapping three-note runs (0 1 2, 1 2 3, ...); the descending form is its mirror image.
+      const runs: number[] = [];
+      for (let i = 0; i + 2 < n; i++) runs.push(i, i + 1, i + 2);
+      const seq = n < 3 ? up : runs;
+      return single(order === 'stepBack' ? seq : seq.map((x) => n - 1 - x));
+    }
+    case 'octaveJump': {
+      const r: number[] = [];
+      for (let i = 0; i < Math.min(base, n); i++) r.push(i, Math.min(base + i, n - 1));
+      return single(r);
+    }
+    case 'spiral': {
+      const inward = cycleFor('converge', n, base).map((x) => x[0]);
+      // Trim both ends of the way back so neither the turnaround nor the loop point repeats a note.
+      return single([...inward, ...[...inward].reverse().slice(1, -1)]);
+    }
+    case 'pairDyads': {
+      const gap = n >= 4 ? 2 : 1;
+      return range(0, n - 1 - gap).map((i) => [i, i + gap]);
+    }
     default: return single(up);
   }
 }
@@ -115,6 +161,12 @@ export interface ArpOptions {
   gate?: number;
   swing?: number;
   humanize?: number;
+  /** 1..3, replaces the pattern's octave span. Ignored by chord patterns. */
+  octavesOverride?: number;
+  /** 0.25..1 (default 1): chance that each off-beat hit survives. On-beat hits are always kept. */
+  density?: number;
+  /** 0..15 (default 0): starts reading the rhythm and note cycle this many steps in. */
+  rotate?: number;
   seed: number;
 }
 
@@ -129,16 +181,21 @@ export function generateArp(
   const gate = Math.min(1, Math.max(0.05, opts.gate ?? pattern.gate));
   const swing = Math.min(0.5, Math.max(0, opts.swing ?? 0));
   const hum = Math.min(1, Math.max(0, opts.humanize ?? 0));
+  const density = Math.min(1, Math.max(0.25, opts.density ?? 1));
+  // Separate stream so thinning only removes hits and never changes the pitch or feel of the survivors.
+  const densityRng = createRng(opts.seed ^ 0x5eed);
+  const rotate = Math.min(15, Math.max(0, Math.round(opts.rotate ?? 0)));
   const stepLen = 1 / division;
   const events: NoteEvent[] = [];
   const isChord = pattern.order === 'chord';
+  const strumMode = isChord && pattern.strum ? (pattern.strum === true ? 'up' : pattern.strum) : null;
   let chordStart = 0;
 
   for (let c = 0; c < voicedChords.length; c++) {
     const beats = beatsPerChord[c] ?? 4;
     const chordEnd = chordStart + beats;
     const baseNotes = [...new Set(voicedChords[c])].sort((a, b) => a - b);
-    const octaves = isChord ? 1 : Math.min(3, Math.max(1, pattern.octaves));
+    const octaves = isChord ? 1 : Math.min(3, Math.max(1, Math.round(opts.octavesOverride ?? pattern.octaves)));
     const pool: number[] = [];
     for (let o = 0; o < octaves; o++) for (const m of baseNotes) if (m + 12 * o <= 120) pool.push(m + 12 * o);
     const uniquePool = [...new Set(pool)].sort((a, b) => a - b);
@@ -150,10 +207,10 @@ export function generateArp(
     const cycle = cycleFor(pattern.order, n, baseNotes.length);
     const steps = Math.floor(beats * division + 1e-9);
     let walk = 0;
-    const groups: { notes: NoteEvent[]; startStep: number; len: number; onset: number }[] = [];
+    const groups: { notes: NoteEvent[]; startStep: number; len: number; onset: number; keep: boolean }[] = [];
 
     for (let s = 0; s < steps; s++) {
-      const rc = pattern.rhythm[s % pattern.rhythm.length];
+      const rc = pattern.rhythm[(s + rotate) % pattern.rhythm.length];
       if (rc === '-') {
         const g = groups[groups.length - 1];
         if (g && g.startStep + g.len === s) g.len++;
@@ -170,7 +227,7 @@ export function generateArp(
       } else if (pattern.order === 'random') {
         idxs = [Math.floor(rng() * n)];
       } else {
-        idxs = cycle[s % cycle.length];
+        idxs = cycle[(s + rotate) % cycle.length];
       }
       const accent = rc === 'X';
       const swingShift = s % 2 === 1 ? swing * stepLen : 0;
@@ -178,17 +235,21 @@ export function generateArp(
       if (hum > 0) t += (rng() - 0.5) * 0.12 * stepLen * hum;
       t = Math.max(chordStart, t);
       const vel = Math.min(1, Math.max(0.05, (accent ? 0.9 : 0.68) + (hum > 0 ? (rng() - 0.5) * 0.24 * hum : 0)));
-      const strum = isChord && pattern.strum;
+      // groups.length is this hit's index within the chord, so 'alt' starts every chord on a down-strum.
+      const strum = strumMode === 'alt' ? (groups.length % 2 === 0 ? 'down' : 'up') : strumMode;
       const notes: NoteEvent[] = idxs.map((ix, k) => ({
         midi: uniquePool[ix],
-        time: t + (strum ? k * 0.02 : 0),
+        time: t + (strum === 'up' ? k : strum === 'down' ? idxs.length - 1 - k : 0) * 0.02,
         duration: 0,
         velocity: vel,
       }));
-      groups.push({ notes, startStep: s, len: 1, onset: t });
+      const keep = density >= 1 || s % division === 0 || densityRng() < density;
+      groups.push({ notes, startStep: s, len: 1, onset: t, keep });
     }
 
-    for (const g of groups) {
+    const kept = groups.filter((g) => g.keep);
+    // Thinning must never silence a chord that has hits.
+    for (const g of kept.length > 0 ? kept : groups.slice(0, 1)) {
       // End follows the (swung/humanized) onset so swing keeps the gate length instead of shortening notes.
       const endTime = g.onset + (g.len - 1) * stepLen + gate * stepLen;
       for (const note of g.notes) {

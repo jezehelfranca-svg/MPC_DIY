@@ -1,18 +1,115 @@
-import type { InstrumentId } from './types';
+import { PRESET_PATCHES, sanitizePatch, type SynthPatch } from '../patchDesigner';
+import { DRUM_MIDI } from './drums';
+import type { DrumInstrumentId, EdmInstrumentId, InstrumentId } from './types';
 
 export interface InstrumentInfo {
   id: InstrumentId;
   name: string;
   description: string;
+  group: 'classic' | 'edm' | 'drums';
 }
 
+/** Per-kit synthesis settings. Frequencies in Hz, times in seconds. */
+interface DrumKit {
+  name: string;
+  description: string;
+  level: number;
+  /** Optional lowpass over the whole kit. */
+  tone?: number;
+  kick: { from: number; to: number; sweep: number; decay: number; drive: number };
+  snare: { tone: number; toneDecay: number; highpass: number; noiseDecay: number };
+  clap: { freq: number; spacing: number; decay: number };
+  hat: { highpass: number; closed: number; open: number };
+  rim: { freq: number; q: number; decay: number };
+}
+
+const DRUM_KITS: Record<DrumInstrumentId, DrumKit> = {
+  kitMpc808: {
+    name: 'MPC 808 Kit',
+    description: 'Long booming kick, snappy snare and crisp analog hats.',
+    level: 0.5,
+    kick: { from: 140, to: 45, sweep: 0.12, decay: 0.7, drive: 0 },
+    snare: { tone: 180, toneDecay: 0.12, highpass: 1200, noiseDecay: 0.18 },
+    clap: { freq: 1100, spacing: 0.011, decay: 0.22 },
+    hat: { highpass: 8000, closed: 0.045, open: 0.35 },
+    rim: { freq: 1700, q: 9, decay: 0.05 },
+  },
+  kitElectro: {
+    name: 'EDM / Electro Kit',
+    description: 'Hard driven kick with bright, sharp snare and hats.',
+    level: 0.45,
+    kick: { from: 230, to: 52, sweep: 0.07, decay: 0.38, drive: 0.4 },
+    snare: { tone: 230, toneDecay: 0.08, highpass: 2200, noiseDecay: 0.22 },
+    clap: { freq: 1600, spacing: 0.009, decay: 0.26 },
+    hat: { highpass: 9500, closed: 0.035, open: 0.28 },
+    rim: { freq: 2500, q: 12, decay: 0.04 },
+  },
+  kitLofi: {
+    name: 'Lo-Fi / Dusty Kit',
+    description: 'Muffled, soft-edged hits with a worn tape tone.',
+    level: 0.5,
+    tone: 4800,
+    kick: { from: 110, to: 48, sweep: 0.09, decay: 0.3, drive: 0.15 },
+    snare: { tone: 165, toneDecay: 0.1, highpass: 800, noiseDecay: 0.13 },
+    clap: { freq: 900, spacing: 0.014, decay: 0.15 },
+    hat: { highpass: 3500, closed: 0.05, open: 0.22 },
+    rim: { freq: 1150, q: 6, decay: 0.07 },
+  },
+  kitHouse: {
+    name: '909 House Kit',
+    description: 'Punchy club kick, wide clap and sizzling open hat.',
+    level: 0.48,
+    kick: { from: 180, to: 50, sweep: 0.055, decay: 0.45, drive: 0.22 },
+    snare: { tone: 200, toneDecay: 0.1, highpass: 1700, noiseDecay: 0.17 },
+    clap: { freq: 1250, spacing: 0.012, decay: 0.3 },
+    hat: { highpass: 7200, closed: 0.055, open: 0.48 },
+    rim: { freq: 2050, q: 10, decay: 0.045 },
+  },
+};
+
+function isDrumInstrument(id: InstrumentId): id is DrumInstrumentId {
+  return id in DRUM_KITS;
+}
+
+// Explicit list: PRESET_PATCHES also has `pad`, `keys` and `pluck`, which must stay classic here.
+const EDM_PATCHES: Record<EdmInstrumentId, SynthPatch> = {
+  electronight: sanitizePatch(PRESET_PATCHES.electronight),
+  acidParty: sanitizePatch(PRESET_PATCHES.acidParty),
+  aliveMau5: sanitizePatch(PRESET_PATCHES.aliveMau5),
+  angryMan: sanitizePatch(PRESET_PATCHES.angryMan),
+  asperasHelix: sanitizePatch(PRESET_PATCHES.asperasHelix),
+  blackAshes: sanitizePatch(PRESET_PATCHES.blackAshes),
+  brassCarnival: sanitizePatch(PRESET_PATCHES.brassCarnival),
+  brazilianFlow: sanitizePatch(PRESET_PATCHES.brazilianFlow),
+  brokenBits: sanitizePatch(PRESET_PATCHES.brokenBits),
+  catchMe: sanitizePatch(PRESET_PATCHES.catchMe),
+  chasingCar: sanitizePatch(PRESET_PATCHES.chasingCar),
+  coinSweeper: sanitizePatch(PRESET_PATCHES.coinSweeper),
+};
+
 export const INSTRUMENTS: InstrumentInfo[] = [
-  { id: 'keys', name: 'Keys', description: 'Soft FM electric piano with a short tine attack.' },
-  { id: 'pluck', name: 'Pluck', description: 'Bright filtered saw pluck with fast decay.' },
-  { id: 'pad', name: 'Pad', description: 'Slow, detuned saw pad with a long release.' },
-  { id: 'subBass', name: 'Sub Bass', description: 'Round, punchy sine bass with a touch of grit.' },
-  { id: 'bell', name: 'Bell', description: 'Inharmonic FM bell with a long decay.' },
-  { id: 'stab', name: 'Stab', description: 'Short detuned square/saw chord stab.' },
+  { id: 'keys', name: 'Keys', description: 'Soft FM electric piano with a short tine attack.', group: 'classic' },
+  { id: 'pluck', name: 'Pluck', description: 'Bright filtered saw pluck with fast decay.', group: 'classic' },
+  { id: 'pad', name: 'Pad', description: 'Slow, detuned saw pad with a long release.', group: 'classic' },
+  { id: 'subBass', name: 'Sub Bass', description: 'Round, punchy sine bass with a touch of grit.', group: 'classic' },
+  { id: 'bell', name: 'Bell', description: 'Inharmonic FM bell with a long decay.', group: 'classic' },
+  { id: 'stab', name: 'Stab', description: 'Short detuned square/saw chord stab.', group: 'classic' },
+  ...(Object.keys(EDM_PATCHES) as EdmInstrumentId[]).map(
+    (id): InstrumentInfo => ({
+      id,
+      name: PRESET_PATCHES[id].name,
+      description: PRESET_PATCHES[id].description,
+      group: 'edm',
+    }),
+  ),
+  ...(Object.keys(DRUM_KITS) as DrumInstrumentId[]).map(
+    (id): InstrumentInfo => ({
+      id,
+      name: DRUM_KITS[id].name,
+      description: DRUM_KITS[id].description,
+      group: 'drums',
+    }),
+  ),
 ];
 
 export interface Voice {
@@ -36,6 +133,199 @@ function gain(ctx: BaseAudioContext, v: number): GainNode {
   return g;
 }
 
+const softClipCurves = new Map<number, Float32Array<ArrayBuffer>>();
+
+/** Normalised tanh transfer curve (output stays within -1..1); `amount` 0..1 sets the drive. */
+function softClipCurve(amount: number): Float32Array<ArrayBuffer> {
+  let curve = softClipCurves.get(amount);
+  if (!curve) {
+    const drive = 1 + amount * 8;
+    curve = new Float32Array(257);
+    for (let i = 0; i < curve.length; i++) {
+      const x = (i / 256) * 2 - 1;
+      curve[i] = Math.tanh(x * drive) / Math.tanh(drive);
+    }
+    softClipCurves.set(amount, curve);
+  }
+  return curve;
+}
+
+/** Starts the sources, frees the graph when they end, and returns a handle that can fade them out early. */
+function startVoice(
+  ctx: BaseAudioContext,
+  amp: GainNode,
+  sources: AudioScheduledSourceNode[],
+  nodes: AudioNode[],
+  when: number,
+  endTime: number,
+): Voice {
+  for (const s of sources) {
+    s.start(when);
+    s.stop(endTime);
+  }
+  const first = sources[0];
+  if (first) {
+    first.onended = () => {
+      for (const n of nodes) {
+        try {
+          n.disconnect();
+        } catch {
+          /* already disconnected */
+        }
+      }
+    };
+  }
+  let stopped = false;
+  const voice: Voice = {
+    endTime,
+    stop(at?: number) {
+      if (stopped) return;
+      stopped = true;
+      const t = Math.max(at ?? ctx.currentTime, when);
+      const fade = 0.03;
+      try {
+        amp.gain.cancelScheduledValues(t);
+        amp.gain.setTargetAtTime(0, t, fade / 3);
+        for (const s of sources) s.stop(t + fade);
+      } catch {
+        /* source may already be stopped */
+      }
+      voice.endTime = Math.min(voice.endTime, t + fade);
+    },
+  };
+  return voice;
+}
+
+const noiseBuffers = new WeakMap<BaseAudioContext, AudioBuffer>();
+
+/** One second of white noise, shared by every drum hit on a context. */
+function noiseBuffer(ctx: BaseAudioContext): AudioBuffer {
+  let buffer = noiseBuffers.get(ctx);
+  if (!buffer) {
+    buffer = ctx.createBuffer(1, Math.ceil(ctx.sampleRate), ctx.sampleRate);
+    const data = buffer.getChannelData(0);
+    for (let i = 0; i < data.length; i++) data[i] = Math.random() * 2 - 1;
+    noiseBuffers.set(ctx, buffer);
+  }
+  return buffer;
+}
+
+/** One-shot drum hit. Length comes from the kit, not the note duration. Unmapped notes play the rim/perc voice. */
+function playDrum(
+  ctx: BaseAudioContext,
+  destination: AudioNode,
+  kit: DrumKit,
+  midi: number,
+  when: number,
+  velocity: number,
+): Voice {
+  // Level is scheduled at `when` (not set immediately) so stopping a not-yet-started hit keeps it silent.
+  const amp = gain(ctx, 0);
+  amp.gain.setValueAtTime(kit.level * velocity, when);
+  const nodes: AudioNode[] = [amp];
+  const sources: AudioScheduledSourceNode[] = [];
+  let length = 0;
+
+  const track = <T extends AudioNode>(n: T): T => {
+    nodes.push(n);
+    return n;
+  };
+  const tone = (type: OscillatorType, freq: number) => {
+    const o = track(osc(ctx, type, freq));
+    sources.push(o);
+    return o;
+  };
+  const noise = () => {
+    const s = track(ctx.createBufferSource());
+    s.buffer = noiseBuffer(ctx);
+    s.loop = true;
+    sources.push(s);
+    return s;
+  };
+  const filter = (type: BiquadFilterType, freq: number, q = 0.7) => {
+    const f = track(ctx.createBiquadFilter());
+    f.type = type;
+    f.frequency.value = freq;
+    f.Q.value = q;
+    return f;
+  };
+  /** Percussive envelope: jumps to `peak` at `when`, then decays to silence. */
+  const env = (peak: number, decay: number) => {
+    const g = track(gain(ctx, 0));
+    g.gain.setValueAtTime(peak, when);
+    g.gain.exponentialRampToValueAtTime(0.0001, when + decay);
+    length = Math.max(length, decay);
+    return g;
+  };
+  const hat = (decay: number, peak: number) => {
+    noise().connect(filter('highpass', kit.hat.highpass)).connect(env(peak, decay)).connect(amp);
+  };
+
+  switch (midi) {
+    case DRUM_MIDI.kick: {
+      const { from, to, sweep, decay, drive } = kit.kick;
+      const body = tone('sine', from);
+      body.frequency.setValueAtTime(from, when);
+      body.frequency.exponentialRampToValueAtTime(to, when + sweep);
+      const shaped = body.connect(env(1, decay));
+      if (drive > 0) {
+        const shaper = track(ctx.createWaveShaper());
+        shaper.curve = softClipCurve(drive);
+        shaper.oversample = '2x';
+        shaped.connect(shaper).connect(amp);
+      } else {
+        shaped.connect(amp);
+      }
+      break;
+    }
+    case DRUM_MIDI.snare: {
+      const { tone: freq, toneDecay, highpass, noiseDecay } = kit.snare;
+      const body = tone('triangle', freq);
+      body.frequency.setValueAtTime(freq * 1.5, when);
+      body.frequency.exponentialRampToValueAtTime(freq, when + 0.03);
+      body.connect(env(0.6, toneDecay)).connect(amp);
+      noise().connect(filter('highpass', highpass)).connect(env(0.7, noiseDecay)).connect(amp);
+      break;
+    }
+    case DRUM_MIDI.clap: {
+      const { freq, spacing, decay } = kit.clap;
+      const burst = track(gain(ctx, 0));
+      // Three quick slaps followed by the tail.
+      for (let i = 0; i < 3; i++) {
+        burst.gain.setValueAtTime(1, when + i * spacing);
+        burst.gain.exponentialRampToValueAtTime(0.1, when + (i + 0.85) * spacing);
+      }
+      burst.gain.setValueAtTime(0.9, when + 3 * spacing);
+      burst.gain.exponentialRampToValueAtTime(0.0001, when + 3 * spacing + decay);
+      length = 3 * spacing + decay;
+      noise().connect(filter('bandpass', freq, 1.4)).connect(burst).connect(amp);
+      break;
+    }
+    case DRUM_MIDI.closedHat:
+      hat(kit.hat.closed, 0.45);
+      break;
+    case DRUM_MIDI.openHat:
+      hat(kit.hat.open, 0.35);
+      break;
+    case DRUM_MIDI.rim:
+    default: {
+      const { freq, q, decay } = kit.rim;
+      const band = filter('bandpass', freq, q);
+      tone('square', freq).connect(band);
+      noise().connect(band);
+      band.connect(env(0.9, decay)).connect(amp);
+      break;
+    }
+  }
+
+  if (kit.tone) {
+    amp.connect(filter('lowpass', kit.tone)).connect(destination);
+  } else {
+    amp.connect(destination);
+  }
+  return startVoice(ctx, amp, sources, nodes, when, when + length + 0.02);
+}
+
 export function playNote(
   ctx: BaseAudioContext,
   destination: AudioNode,
@@ -46,6 +336,9 @@ export function playNote(
   velocity: number,
 ): Voice {
   const vel = Math.max(0, Math.min(1, velocity));
+  if (isDrumInstrument(instrument)) {
+    return playDrum(ctx, destination, DRUM_KITS[instrument], midi, when, vel);
+  }
   const dur = Math.max(0.02, durationSec);
   const f = mtof(midi);
   const amp = gain(ctx, 0);
@@ -183,6 +476,44 @@ export function playNote(
       release = 0.1;
       break;
     }
+    default: {
+      // EDM patches (chorus/delay/reverb sends are not rendered per voice).
+      const patch = EDM_PATCHES[instrument];
+      const { type, spread } = patch.oscillator;
+      const fat = type.startsWith('fat');
+      const wave = (fat ? type.slice(3) : type) as OscillatorType;
+      const detunes = fat ? [-spread, 0, spread] : [0];
+      peak = (0.2 * vel) / Math.sqrt(detunes.length);
+
+      const { frequency, Q, envOctaves, envAttack, envDecay } = patch.filter;
+      const filter = track(ctx.createBiquadFilter());
+      filter.type = patch.filter.type;
+      filter.Q.value = Q;
+      const topCutoff = Math.min(20000, frequency * Math.pow(2, envOctaves));
+      filter.frequency.setValueAtTime(frequency, when);
+      filter.frequency.exponentialRampToValueAtTime(topCutoff, when + envAttack);
+      filter.frequency.exponentialRampToValueAtTime(frequency, when + envAttack + envDecay);
+      for (const d of detunes) {
+        trackOsc(osc(ctx, wave, f, d)).connect(filter);
+      }
+
+      const { distortion } = patch.effects;
+      if (distortion > 0.01) {
+        // Scale the oscillator stack into the curve's range, then restore its level.
+        const stack = Math.sqrt(detunes.length);
+        const pre = track(gain(ctx, 1 / stack));
+        const shaper = track(ctx.createWaveShaper());
+        shaper.curve = softClipCurve(distortion);
+        shaper.oversample = '2x';
+        const post = track(gain(ctx, stack));
+        filter.connect(pre).connect(shaper).connect(post).connect(amp);
+      } else {
+        filter.connect(amp);
+      }
+
+      ({ attack, sustain, release, decay: decayTime } = patch.envelope);
+      break;
+    }
   }
 
   // Amp envelope (all times relative to `when`)
@@ -203,42 +534,6 @@ export function playNote(
   g.setValueAtTime(levelAtEnd, relStart);
   g.exponentialRampToValueAtTime(0.0001, relStart + release);
 
-  let endTime = relStart + release + 0.02;
   amp.connect(destination);
-  for (const o of oscs) {
-    o.start(when);
-    o.stop(endTime);
-  }
-  let stopped = false;
-  const last = oscs[0];
-  if (last) {
-    last.onended = () => {
-      for (const n of nodes) {
-        try {
-          n.disconnect();
-        } catch {
-          /* already disconnected */
-        }
-      }
-    };
-  }
-  const voice: Voice = {
-    endTime,
-    stop(at?: number) {
-      if (stopped) return;
-      stopped = true;
-      const t = Math.max(at ?? ctx.currentTime, when);
-      const fade = 0.03;
-      try {
-        g.cancelScheduledValues(t);
-        g.setTargetAtTime(0, t, fade / 3);
-        for (const o of oscs) o.stop(t + fade);
-      } catch {
-        /* oscillator may already be stopped */
-      }
-      endTime = Math.min(endTime, t + fade);
-      voice.endTime = endTime;
-    },
-  };
-  return voice;
+  return startVoice(ctx, amp, oscs, nodes, when, relStart + release + 0.02);
 }

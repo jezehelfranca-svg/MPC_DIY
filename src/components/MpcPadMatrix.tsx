@@ -1,4 +1,4 @@
-import React from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   MPC_PAD_VISUAL_ORDER,
   PAD_INDEX_TO_KEY_LABEL,
@@ -13,7 +13,13 @@ import {
   type SixteenLevelsMode,
 } from '../engine/musicTheory';
 
-export type PadPerformMode = 'drums' | '16levels' | 'chords';
+export type PadPerformMode = 'drums' | '16levels' | 'chords' | 'mute';
+
+type PadUtilityKind = 'copy' | 'swap' | 'clear';
+interface PendingPadUtility {
+  kind: PadUtilityKind;
+  sourcePadId: string;
+}
 
 interface MpcPadMatrixProps {
   activeBank: PadBankId;
@@ -41,6 +47,20 @@ interface MpcPadMatrixProps {
   onToggleChordStepRec: () => void;
   onPadDown: (padIndex: number, velocity: number) => void;
   onPadUp: (padIndex: number) => void;
+  /** Total muted pads across all banks; falls back to the visible bank's count. */
+  mutedPadCount?: number;
+  /** Toggles a pad's mute in PAD MUTE mode. The PAD MUTE button is disabled until provided. */
+  onTogglePadMute?: (padId: string) => void;
+  onUnmuteAll?: () => void;
+  /** Pad Utility: copy every setting of `sourcePadId` onto `targetPadId`. */
+  onCopyPad?: (sourcePadId: string, targetPadId: string) => void;
+  onSwapPads?: (padAId: string, padBId: string) => void;
+  /** Pad Utility CLEAR: restore the pad to its factory default. */
+  onResetPad?: (padId: string) => void;
+  /** Sequencer ERASE mode is active (status banner + Shift+Click clears a pad's track). */
+  eraseActive?: boolean;
+  /** Shift+Click a pad while ERASE is active clears that pad's whole track. */
+  onErasePadTrack?: (padId: string) => void;
 }
 
 const PAD_RIM_STYLES: Record<PadAccentColor, { idle: string; selected: string; active: string }> = {
@@ -106,7 +126,68 @@ export const MpcPadMatrix: React.FC<MpcPadMatrixProps> = ({
   onToggleChordStepRec,
   onPadDown,
   onPadUp,
+  mutedPadCount,
+  onTogglePadMute,
+  onUnmuteAll,
+  onCopyPad,
+  onSwapPads,
+  onResetPad,
+  eraseActive = false,
+  onErasePadTrack,
 }) => {
+  const [pendingUtility, setPendingUtility] = useState<PendingPadUtility | null>(null);
+  // Pads whose pointer-down was consumed by a utility/mute/erase action: their
+  // pointer-up must not reach onPadUp since no voice was started.
+  const interceptedPads = useRef<Set<number>>(new Set());
+  const mutedCount = mutedPadCount ?? pads.filter((p) => p.muted).length;
+  const muteModeAvailable = typeof onTogglePadMute === 'function';
+  const cancelUtility = useCallback(() => setPendingUtility(null), []);
+
+  // Pad utilities only target real pads, so drop a pending op when leaving drum mode.
+  useEffect(() => {
+    if (performMode !== 'drums') setPendingUtility(null);
+  }, [performMode]);
+
+  useEffect(() => {
+    if (!pendingUtility) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key !== 'Escape') return;
+      e.preventDefault();
+      e.stopPropagation();
+      setPendingUtility(null);
+    };
+    window.addEventListener('keydown', onKey, true);
+    return () => window.removeEventListener('keydown', onKey, true);
+  }, [pendingUtility]);
+
+  const startUtility = (kind: PadUtilityKind) => {
+    setPendingUtility((cur) =>
+      cur && cur.kind === kind ? null : { kind, sourcePadId: selectedPadConfig.id }
+    );
+  };
+
+  const completeUtility = (targetPadId: string) => {
+    if (!pendingUtility) return;
+    const { kind, sourcePadId } = pendingUtility;
+    setPendingUtility(null);
+    if (targetPadId === sourcePadId) return;
+    if (kind === 'copy') onCopyPad?.(sourcePadId, targetPadId);
+    else if (kind === 'swap') onSwapPads?.(sourcePadId, targetPadId);
+  };
+
+  const confirmClear = () => {
+    if (pendingUtility?.kind === 'clear') onResetPad?.(pendingUtility.sourcePadId);
+    setPendingUtility(null);
+  };
+
+  const awaitingDestination =
+    performMode === 'drums' && (pendingUtility?.kind === 'copy' || pendingUtility?.kind === 'swap');
+
+  const releasePad = (padIndex: number) => {
+    if (interceptedPads.current.delete(padIndex)) return;
+    onPadUp(padIndex);
+  };
+
   const computePointerVelocity = (e: React.PointerEvent<HTMLButtonElement>): number => {
     if (fullLevel) return 1.0;
     if (halfLevel) return 0.5;
@@ -163,6 +244,42 @@ export const MpcPadMatrix: React.FC<MpcPadMatrixProps> = ({
               {mode.label}
             </button>
           ))}
+        </div>
+
+        <div className="flex items-center gap-1" role="group" aria-label="Pad Mute">
+          <button
+            type="button"
+            onClick={() => onPerformModeChange(performMode === 'mute' ? 'drums' : 'mute')}
+            aria-pressed={performMode === 'mute'}
+            disabled={!muteModeAvailable}
+            title="PAD MUTE: tap pads to mute / unmute them"
+            className={`px-2 py-1 rounded text-[11px] font-semibold flex items-center gap-1.5 transition-colors whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed ${
+              performMode === 'mute'
+                ? 'bg-red-950/70 text-red-100 border border-red-500/70'
+                : 'bg-[#1a1f2b] hover:bg-[#2b1f28] text-[#b4bfd3] border border-[#2a3142]'
+            }`}
+          >
+            <span
+              aria-hidden="true"
+              className={`inline-block w-1.5 h-1.5 rounded-full ${
+                performMode === 'mute'
+                  ? 'bg-red-500 shadow-[0_0_6px_2px_rgba(239,68,68,0.75)]'
+                  : 'bg-red-950 border border-red-900'
+              }`}
+            />
+            PAD MUTE
+          </button>
+          {mutedCount > 0 && (
+            <button
+              type="button"
+              onClick={onUnmuteAll}
+              disabled={!onUnmuteAll}
+              title="Unmute every pad in all banks"
+              className="px-1.5 py-1 rounded text-[10px] font-mono font-semibold bg-red-600/20 hover:bg-red-600/35 text-red-200 border border-red-500/50 whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
+            >
+              Unmute All ({mutedCount})
+            </button>
+          )}
         </div>
       </div>
 
@@ -243,6 +360,90 @@ export const MpcPadMatrix: React.FC<MpcPadMatrixProps> = ({
         </button>
       </div>
 
+      {/* Pad Utility: COPY / SWAP / CLEAR the selected pad (two-step, Esc cancels) */}
+      {performMode === 'drums' && (
+        <div className="flex flex-wrap items-center gap-1 text-[11px]" role="group" aria-label="Pad Utility">
+          <span className="font-mono text-[10px] text-[#6d788f] uppercase tracking-wider mr-0.5">
+            Pad {selectedPadConfig.id}
+          </span>
+          {(
+            [
+              { kind: 'copy', label: 'COPY', handler: onCopyPad, title: 'Copy this pad\'s settings onto another pad' },
+              { kind: 'swap', label: 'SWAP', handler: onSwapPads, title: 'Swap settings with another pad' },
+              { kind: 'clear', label: 'CLEAR', handler: onResetPad, title: 'Reset this pad to its factory default' },
+            ] as const
+          ).map(({ kind, label, handler, title }) => (
+            <button
+              key={kind}
+              type="button"
+              onClick={() => startUtility(kind)}
+              aria-pressed={pendingUtility?.kind === kind}
+              disabled={!handler}
+              title={title}
+              className={`px-2 py-0.5 rounded font-mono text-[10px] font-semibold transition-colors whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed ${
+                pendingUtility?.kind === kind
+                  ? 'bg-sky-500 text-slate-950'
+                  : 'bg-[#1a1f2b] hover:bg-[#232a3b] text-[#b4bfd3] border border-[#2a3142]'
+              }`}
+            >
+              {label}
+            </button>
+          ))}
+        </div>
+      )}
+
+      {pendingUtility && performMode === 'drums' && (
+        <div
+          role="status"
+          aria-live="polite"
+          className="flex flex-wrap items-center gap-x-2 gap-y-1 rounded border border-sky-500/50 bg-sky-950/40 px-2 py-1 text-[11px] text-sky-100"
+        >
+          <span className="min-w-0 flex-1">
+            {pendingUtility.kind === 'clear' ? (
+              <>
+                Reset <strong className="font-mono">{pendingUtility.sourcePadId}</strong> to factory default?
+              </>
+            ) : (
+              <>
+                Select destination pad to {pendingUtility.kind}{' '}
+                <strong className="font-mono">{pendingUtility.sourcePadId} → …</strong>
+                <span className="text-sky-300/70"> (any bank)</span>
+              </>
+            )}
+          </span>
+          <span className="flex items-center gap-1 shrink-0">
+            {pendingUtility.kind === 'clear' && (
+              <button
+                type="button"
+                onClick={confirmClear}
+                className="px-2 py-0.5 rounded font-mono text-[10px] font-semibold bg-rose-600 hover:bg-rose-500 text-white cursor-pointer"
+              >
+                Confirm
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={cancelUtility}
+              className="px-2 py-0.5 rounded font-mono text-[10px] bg-[#1a1f2b] hover:bg-[#232a3b] text-[#c7d0e0] border border-[#2a3142] cursor-pointer"
+            >
+              Cancel <kbd className="text-[9px] text-[#7f8ba1]">Esc</kbd>
+            </button>
+          </span>
+        </div>
+      )}
+
+      {eraseActive && (
+        <div
+          role="status"
+          className="flex flex-wrap items-center gap-x-2 gap-y-0.5 rounded border border-amber-500/60 bg-amber-950/40 px-2 py-1 text-[11px] text-amber-100"
+        >
+          <strong className="font-mono text-[10px] font-semibold text-amber-300 tracking-wider shrink-0">
+            ● ERASE
+          </strong>
+          <span className="min-w-0">Hit pads while playing to clear hits · Shift+Click a pad clears its whole track</span>
+        </div>
+      )}
+
       {/* 4x4 Iconic MPC Tactile Pad Grid (Bottom-Left = Pad 01, Top-Right = Pad 16) */}
       <div
         data-testid="mpc-pad-grid"
@@ -252,16 +453,22 @@ export const MpcPadMatrix: React.FC<MpcPadMatrixProps> = ({
           const pad = pads[padIndex];
           if (!pad) return null;
 
-          const flashKey =
-            performMode === 'drums' ? pad.id : `${performMode}-${padIndex}`;
+          const isPadMode = performMode === 'drums' || performMode === 'mute';
+          const isMuteMode = performMode === 'mute';
+          const flashKey = isPadMode ? pad.id : `${performMode}-${padIndex}`;
           const isFlashing = flashingPads.has(flashKey);
           const isSelected = performMode === 'drums' && pad.id === selectedPadId;
+          const isUtilitySource = awaitingDestination && pad.id === pendingUtility?.sourcePadId;
+          const isUtilityTarget = awaitingDestination && !isUtilitySource;
 
           const rim = PAD_RIM_STYLES[pad.color];
           const keyHint = PAD_INDEX_TO_KEY_LABEL[padIndex];
 
           let primaryLabel = pad.shortLabel;
-          let secondaryLabel = pad.muted ? 'MUTE' : pad.chokeGroup > 0 ? `C${pad.chokeGroup}` : '';
+          // Choke badge reads `CHK<n>` so it is never mistaken for a musical note (C1–C4).
+          const chokeBadge = pad.chokeGroup > 0 ? `CHK${pad.chokeGroup}` : '';
+          const rootNoteBadge = isPadMode && pad.rootNote ? pad.rootNote : '';
+          let secondaryLabel = pad.muted ? 'MUTE' : chokeBadge;
 
           if (performMode === '16levels') {
             const ov = getSixteenLevelsOverride(
@@ -279,12 +486,17 @@ export const MpcPadMatrix: React.FC<MpcPadMatrixProps> = ({
             secondaryLabel = chord.label;
           }
 
-          const accessibleName =
-            performMode === 'drums'
-              ? `Pad ${pad.id} ${pad.name}`
-              : performMode === '16levels'
-                ? `16 Levels Pad ${padIndex + 1} ${secondaryLabel}`
-                : `Chord Pad ${padIndex + 1} ${primaryLabel}`;
+          if (isMuteMode) secondaryLabel = chokeBadge;
+
+          const accessibleName = isMuteMode
+            ? `Mute Pad ${pad.id} ${pad.name}, ${pad.muted ? 'muted' : 'live'}`
+            : isUtilityTarget
+              ? `${pendingUtility?.kind === 'copy' ? 'Copy' : 'Swap'} ${pendingUtility?.sourcePadId} to Pad ${pad.id} ${pad.name}`
+              : performMode === 'drums'
+                ? `Pad ${pad.id} ${pad.name}`
+                : performMode === '16levels'
+                  ? `16 Levels Pad ${padIndex + 1} ${secondaryLabel}`
+                  : `Chord Pad ${padIndex + 1} ${primaryLabel}`;
 
           return (
             <button
@@ -293,29 +505,74 @@ export const MpcPadMatrix: React.FC<MpcPadMatrixProps> = ({
               aria-label={accessibleName}
               data-pad-id={pad.id}
               data-active={isFlashing ? 'true' : 'false'}
+              data-muted={pad.muted ? 'true' : 'false'}
+              aria-pressed={isMuteMode ? pad.muted : undefined}
               onPointerDown={(e) => {
+                if (awaitingDestination) {
+                  e.preventDefault();
+                  interceptedPads.current.add(padIndex);
+                  completeUtility(pad.id);
+                  return;
+                }
+                if (isMuteMode && onTogglePadMute) {
+                  interceptedPads.current.add(padIndex);
+                  onTogglePadMute(pad.id);
+                  return;
+                }
+                if (eraseActive && e.shiftKey && performMode === 'drums' && onErasePadTrack) {
+                  interceptedPads.current.add(padIndex);
+                  onErasePadTrack(pad.id);
+                  return;
+                }
                 const vel = computePointerVelocity(e);
                 onPadDown(padIndex, vel);
               }}
-              onPointerUp={() => onPadUp(padIndex)}
-              onPointerLeave={() => onPadUp(padIndex)}
-              onPointerCancel={() => onPadUp(padIndex)}
+              onPointerUp={() => releasePad(padIndex)}
+              onPointerLeave={() => releasePad(padIndex)}
+              onPointerCancel={() => releasePad(padIndex)}
               className={`relative h-[68px] sm:h-[74px] rounded-md border-2 p-2 flex flex-col justify-between text-left transition-all duration-75 select-none cursor-pointer focus-visible:outline-2 focus-visible:outline-amber-400 ${
                 isFlashing
                   ? `${rim.active} scale-[0.97]`
-                  : isSelected
-                    ? `bg-[#212737] ${rim.selected}`
-                    : `bg-[#1b202c] hover:bg-[#222838] ${rim.idle}`
+                  : isUtilitySource
+                    ? 'bg-sky-950/50 border-sky-400 ring-1 ring-sky-400/70'
+                    : isUtilityTarget
+                      ? 'bg-[#1b202c] hover:bg-sky-950/40 border-dashed border-sky-500/60 hover:border-sky-300'
+                      : isMuteMode && pad.muted
+                        ? 'bg-red-950/45 border-red-600/70 hover:border-red-400'
+                        : isSelected
+                          ? `bg-[#212737] ${rim.selected}`
+                          : `bg-[#1b202c] hover:bg-[#222838] ${rim.idle}`
               } ${pad.muted && performMode === 'drums' ? 'opacity-45' : ''}`}
             >
               <div className="flex items-center justify-between w-full gap-1">
                 <span className="font-mono text-[10px] font-semibold text-[#9aa5ba]">
-                  {performMode === 'drums' ? pad.id : `P${String(padIndex + 1).padStart(2, '0')}`}
+                  {isPadMode ? pad.id : `P${String(padIndex + 1).padStart(2, '0')}`}
                 </span>
-                {keyFocus === 'pads' && keyHint && (
-                  <span className="font-mono text-[9px] text-[#6d788f] hidden sm:inline">
-                    {keyHint}
+                {isMuteMode ? (
+                  <span
+                    className={`flex items-center gap-1 rounded-sm px-1 font-mono text-[9px] font-bold leading-[14px] tracking-wider shrink-0 ${
+                      pad.muted ? 'bg-red-600/25 text-red-200' : 'bg-emerald-600/15 text-emerald-300'
+                    }`}
+                  >
+                    <span
+                      aria-hidden="true"
+                      className={`inline-block w-1.5 h-1.5 rounded-full ${
+                        pad.muted
+                          ? 'bg-red-500 shadow-[0_0_5px_1px_rgba(239,68,68,0.8)]'
+                          : 'bg-emerald-400 shadow-[0_0_5px_1px_rgba(52,211,153,0.6)]'
+                      }`}
+                    />
+                    {pad.muted ? 'MUTED' : 'LIVE'}
                   </span>
+                ) : isUtilitySource ? (
+                  <span className="font-mono text-[9px] font-bold text-sky-300">SRC</span>
+                ) : (
+                  keyFocus === 'pads' &&
+                  keyHint && (
+                    <span className="font-mono text-[9px] text-[#6d788f] hidden sm:inline">
+                      {keyHint}
+                    </span>
+                  )
                 )}
               </div>
 
@@ -323,9 +580,20 @@ export const MpcPadMatrix: React.FC<MpcPadMatrixProps> = ({
                 <div className="text-[11px] font-semibold text-[#eef2f9] leading-tight truncate">
                   {primaryLabel}
                 </div>
-                {secondaryLabel && (
-                  <div className="font-mono text-[10px] text-amber-300/90 leading-tight truncate mt-0.5">
-                    {secondaryLabel}
+                {(secondaryLabel || rootNoteBadge) && (
+                  <div className="flex items-center gap-1.5 min-w-0 overflow-hidden whitespace-nowrap font-mono text-[10px] leading-tight mt-0.5">
+                    {rootNoteBadge && (
+                      <span
+                        data-testid="pad-root-note-badge"
+                        title={`Keynote ${rootNoteBadge}`}
+                        className="shrink-0 font-semibold text-sky-300"
+                      >
+                        {rootNoteBadge}
+                      </span>
+                    )}
+                    {secondaryLabel && (
+                      <span className="min-w-0 truncate text-amber-300/90">{secondaryLabel}</span>
+                    )}
                   </div>
                 )}
               </div>
@@ -337,7 +605,12 @@ export const MpcPadMatrix: React.FC<MpcPadMatrixProps> = ({
       {/* Footer helper line */}
       <div className="flex items-center justify-between text-[11px] text-[#7f8ba1] pt-1 border-t border-[#1e2432] gap-2">
         <span className="truncate">
-          {performMode === 'chords' ? (
+          {performMode === 'mute' ? (
+            <>
+              Pad Mute ·{' '}
+              <strong className="text-red-300 font-medium">Tap pads to mute / unmute</strong>
+            </>
+          ) : performMode === 'chords' ? (
             <>
               Chord Mode ·{' '}
               <strong className="text-violet-300 font-medium">
@@ -370,7 +643,9 @@ export const MpcPadMatrix: React.FC<MpcPadMatrixProps> = ({
           <span className="font-mono shrink-0 ml-2">
             {performMode === '16levels'
               ? `16 Levels (${sixteenLevelsMode})`
-              : 'Velocity Pads'}
+              : performMode === 'mute'
+                ? `${mutedCount} muted`
+                : 'Velocity Pads'}
           </span>
         )}
       </div>

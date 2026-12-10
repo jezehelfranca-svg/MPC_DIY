@@ -7,11 +7,30 @@ export interface NoteEvent {
   velocity: number; // 0..1
 }
 
-export type PartId = 'chords' | 'arp' | 'bass';
+export type PartId = 'chords' | 'arp' | 'bass' | 'drums';
 
 export interface PartEvents {
   part: PartId;
   notes: NoteEvent[];
 }
 
-export type InstrumentId = 'keys' | 'pluck' | 'pad' | 'subBass' | 'bell' | 'stab';
+export type ClassicInstrumentId = 'keys' | 'pluck' | 'pad' | 'subBass' | 'bell' | 'stab';
+
+/** Keys into PRESET_PATCHES (patchDesigner.ts). */
+export type EdmInstrumentId =
+  | 'electronight'
+  | 'acidParty'
+  | 'aliveMau5'
+  | 'angryMan'
+  | 'asperasHelix'
+  | 'blackAshes'
+  | 'brassCarnival'
+  | 'brazilianFlow'
+  | 'brokenBits'
+  | 'catchMe'
+  | 'chasingCar'
+  | 'coinSweeper';
+
+export type DrumInstrumentId = 'kitMpc808' | 'kitElectro' | 'kitLofi' | 'kitHouse';
+
+export type InstrumentId = ClassicInstrumentId | EdmInstrumentId | DrumInstrumentId;

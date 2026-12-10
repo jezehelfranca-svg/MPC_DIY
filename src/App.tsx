@@ -21,7 +21,7 @@ import {
 } from './engine/chop/programBridge';
 import type { ArrangeSlot } from './engine/chop/arrangement';
 import { MpcKeybed, type KeybedTarget } from './components/MpcKeybed';
-import { mpcAudio } from './engine/audioEngine';
+import { mpcAudio, type PadBufferSnapshot } from './engine/audioEngine';
 import { PerformFxStrip } from './components/PerformFxStrip';
 import { EMPTY_PERFORM_FX, PERFORM_FX, type PerformFxId, type PerformFxValues } from './engine/performFx';
 import {
@@ -94,9 +94,203 @@ import {
   renderSongToWavBlob,
   encodeStereoPcmToWav,
   buildLiveRecordingFilename,
+  renderSynthNoteToBuffer,
 } from './engine/wavExporter';
+import { buildPadScaleNotes, buildSynthPadPatch, type SynthPadScaleId } from './engine/synthToPads';
 import { applyChopArrangementToSequence, type ChopSlot } from './engine/chopArranger';
 import { reorderSongBlocks } from './engine/flowLayout';
+import { ErrorBoundary } from './components/ErrorBoundary';
+import { ShortcutsModal } from './components/ShortcutsModal';
+import { detectSampleRootNote } from './engine/pitchDetect';
+import { getPreviewPadBuffer } from './engine/sampleFactory';
+import type { ProjectSaveStatus } from './components/TransportBar';
+import {
+  clearProjectStorage,
+  decodeProjectAudio,
+  loadProjectFromStorage,
+  parseProjectJsonString,
+  projectToJsonString,
+  saveProjectToStorage,
+  serializeProject,
+  type DecodedAudio,
+  type MpcProjectV1,
+  type PadAudioSource,
+  type ProjectMixer,
+  type ProjectSnapshot,
+} from './engine/projectStore';
+import {
+  canRedo,
+  canUndo,
+  createHistory,
+  pushHistory,
+  redoHistory,
+  undoHistory,
+  type HistoryState,
+} from './engine/history';
+import {
+  copyPadConfig,
+  countMutedPads,
+  erasePadStepInSequence,
+  erasePadTrackInSequence,
+  getCountInBeats,
+  isCountInAccentBeat,
+  resetPadConfig,
+  swapPadConfigs,
+  togglePadMute,
+  unmuteAllPads,
+  type CountInBars,
+} from './engine/mpcWorkflows';
+
+// ---------------------------------------------------------------------------
+// Project persistence helpers (module level so they survive an App crash)
+// ---------------------------------------------------------------------------
+
+const PAD_BANK_IDS: PadBankId[] = ['A', 'B', 'C', 'D'];
+const DEFAULT_PROJECT_NAME = 'Untitled Project';
+const AUTOSAVE_DEBOUNCE_MS = 1200;
+
+/**
+ * Stable content ids for AudioBuffers (and pending PCM not yet hydrated into one);
+ * shared buffers (slices, chop programs) share one id.
+ */
+const bufferAudioIds = new WeakMap<object, string>();
+let audioIdCounter = 0;
+
+function audioIdForBuffer(buffer: object): string {
+  let id = bufferAudioIds.get(buffer);
+  if (!id) {
+    audioIdCounter += 1;
+    id = `aud-${Date.now().toString(36)}-${audioIdCounter.toString(36)}-${Math.random().toString(36).slice(2, 7)}`;
+    bufferAudioIds.set(buffer, id);
+  }
+  return id;
+}
+
+/** Pads whose sound is not reproducible from their built-in recipe. */
+function padNeedsStoredAudio(pad: PadConfig): boolean {
+  return pad.hasCustomSample === true || pad.recipeId === 'custom' || !!pad.sourcePadId || !!pad.chopSampleId;
+}
+
+function collectPadAudioSources(padBanks: Record<PadBankId, PadConfig[]>): Record<string, PadAudioSource> {
+  const out: Record<string, PadAudioSource> = {};
+  for (const bank of PAD_BANK_IDS) {
+    for (const pad of padBanks[bank] ?? []) {
+      if (!padNeedsStoredAudio(pad)) continue;
+      // Live buffer first, else PCM still pending an AudioContext (restored before audio unlocked)
+      const data = mpcAudio.exportPadAudioData(pad.id);
+      if (!data) continue;
+      const identity: object = mpcAudio.getPadBuffer(pad.id) ?? data;
+      out[pad.id] = { audioId: audioIdForBuffer(identity), sampleRate: data.sampleRate, channels: data.channels };
+    }
+  }
+  return out;
+}
+
+/** Latest live project state (without audio, which is read from the engine on demand). */
+let latestProjectState: Omit<ProjectSnapshot, 'padAudio' | 'savedAt'> | null = null;
+
+/** Latest serializable project, with embedded audio, or null before the first render committed. */
+export function getLatestProjectSnapshot(): MpcProjectV1 | null {
+  if (!latestProjectState) return null;
+  return serializeProject({
+    ...latestProjectState,
+    padAudio: collectPadAudioSources(latestProjectState.padBanks),
+    savedAt: new Date(),
+  });
+}
+
+function safeFileStem(name: string): string {
+  const stem = name.trim().replace(/[^\w\- ]+/g, '').replace(/\s+/g, '_').slice(0, 60);
+  return stem || 'project';
+}
+
+function downloadBlob(blob: Blob, filename: string): void {
+  const url = URL.createObjectURL(blob);
+  const link = document.createElement('a');
+  link.href = url;
+  link.download = filename;
+  link.style.display = 'none';
+  document.body.appendChild(link);
+  link.click();
+  document.body.removeChild(link);
+  window.setTimeout(() => URL.revokeObjectURL(url), 4000);
+}
+
+/** Used by the top-level ErrorBoundary: works even after App has unmounted. */
+export function downloadEmergencyProjectBackup(): void {
+  const project = getLatestProjectSnapshot();
+  if (!project) throw new Error('No project state is available to back up.');
+  const stamp = new Date().toISOString().replace(/[:.]/g, '-');
+  downloadBlob(
+    new Blob([projectToJsonString(project)], { type: 'application/json' }),
+    `${safeFileStem(project.name)}_EMERGENCY_${stamp}.mpc.json`
+  );
+}
+
+// ---------------------------------------------------------------------------
+// Undo / redo entries
+// ---------------------------------------------------------------------------
+
+interface HistoryEntry {
+  padBanks: Record<PadBankId, PadConfig[]>;
+  sequences: SequencePattern[];
+  activeSeqId: string;
+  songBlocks: SongBlock[];
+  liveLayers: LayerSlot[];
+  patch: SynthPatch;
+  mixer: ProjectMixer;
+  padBufferRefs: PadBufferSnapshot;
+}
+
+interface CommitRequest {
+  /** Consecutive commits with the same key inside `windowMs` merge into one undo step. */
+  coalesceKey: string | null;
+  windowMs: number;
+}
+
+/** Undo/redo never changes mute state: keep the live pad mutes. */
+function carryPadMutes(
+  target: Record<PadBankId, PadConfig[]>,
+  live: Record<PadBankId, PadConfig[]>
+): Record<PadBankId, PadConfig[]> {
+  const out = { ...target };
+  for (const bank of PAD_BANK_IDS) {
+    const liveMuted = new Map((live[bank] ?? []).map((p) => [p.id, p.muted]));
+    out[bank] = (target[bank] ?? []).map((p) => {
+      const muted = liveMuted.get(p.id);
+      return muted === undefined || muted === p.muted ? p : { ...p, muted };
+    });
+  }
+  return out;
+}
+
+function carryTrackMutes(target: SequencePattern[], live: SequencePattern[]): SequencePattern[] {
+  const liveMuted = new Map<string, boolean>();
+  for (const seq of live) for (const tr of seq.tracks) liveMuted.set(`${seq.id}|${tr.id}`, tr.muted);
+  return target.map((seq) => {
+    let changed = false;
+    const tracks = seq.tracks.map((tr) => {
+      const muted = liveMuted.get(`${seq.id}|${tr.id}`);
+      if (muted === undefined || muted === tr.muted) return tr;
+      changed = true;
+      return { ...tr, muted };
+    });
+    return changed ? { ...seq, tracks } : seq;
+  });
+}
+
+/** Text inputs swallow keys; range faders, checkboxes and buttons do not. */
+function isTextEntryTarget(el: Element | null): boolean {
+  if (!el) return false;
+  if ((el as HTMLElement).isContentEditable) return true;
+  const tag = el.tagName;
+  if (tag === 'TEXTAREA' || tag === 'SELECT') return true;
+  if (tag === 'INPUT') {
+    const type = ((el as HTMLInputElement).type || 'text').toLowerCase();
+    return ['text', 'number', 'search', 'email', 'url', 'password', 'tel'].includes(type);
+  }
+  return false;
+}
 
 type ActiveScreen = 'sampler' | 'chop' | 'sequencer' | 'synth' | 'torus' | 'mixer' | 'harmony';
 
@@ -219,12 +413,28 @@ export default function App() {
   const [drumMuted, setDrumMuted] = useState(false);
   const [synthMuted, setSynthMuted] = useState(false);
 
+  // Project, persistence, history & classic MPC workflow state
+  const [projectName, setProjectName] = useState(DEFAULT_PROJECT_NAME);
+  const [restoreState, setRestoreState] = useState<'pending' | 'done'>('pending');
+  const [saveStatus, setSaveStatus] = useState<ProjectSaveStatus>('unsaved');
+  const [showShortcuts, setShowShortcuts] = useState(false);
+  const [eraseToggled, setEraseToggled] = useState(false);
+  const [eraseKeyHeld, setEraseKeyHeld] = useState(false);
+  const eraseActive = eraseToggled || eraseKeyHeld;
+  const [countInBars, setCountInBars] = useState<CountInBars>(0);
+  const [countInBeat, setCountInBeat] = useState<number | null>(null);
+  const [historyCounts, setHistoryCounts] = useState({ undo: 0, redo: 0 });
+  const [historyTick, setHistoryTick] = useState(0);
+
   // Sampling Recording & Chop Flip State
   const [isMicRecording, setIsMicRecording] = useState(false);
   const [isResampling, setIsResampling] = useState(false);
   const [isFlipPlaying, setIsFlipPlaying] = useState(false);
   const [playingFlipSlotIndex, setPlayingFlipSlotIndex] = useState(-1);
   const [isBouncingFlip, setIsBouncingFlip] = useState(false);
+  const [isBouncingSynthToPads, setIsBouncingSynthToPads] = useState(false);
+  // Bumped whenever the whole project is replaced, so an in-flight render never writes into the new one
+  const projectGenerationRef = useRef(0);
 
   // Refs for accurate timer loops without stale closures
   const padBanksRef = useRef(padBanks);
@@ -278,6 +488,36 @@ export default function App() {
   activeSongRepeatRef.current = activeSongRepeat;
   const liveLayersRef = useRef(liveLayers);
   liveLayersRef.current = liveLayers;
+  const patchRef = useRef(patch);
+  patchRef.current = patch;
+  const mixerRef = useRef<ProjectMixer>({ drumVolume, synthVolume, masterVolume, drumMuted, synthMuted });
+  mixerRef.current = { drumVolume, synthVolume, masterVolume, drumMuted, synthMuted };
+  const projectNameRef = useRef(projectName);
+  projectNameRef.current = projectName;
+  const performModeRef = useRef(performMode);
+  performModeRef.current = performMode;
+  const eraseActiveRef = useRef(eraseActive);
+  eraseActiveRef.current = eraseActive;
+  const countInBarsRef = useRef(countInBars);
+  countInBarsRef.current = countInBars;
+  const showShortcutsRef = useRef(showShortcuts);
+  showShortcutsRef.current = showShortcuts;
+  // Undo/redo: `present` always mirrors the state after the latest commit
+  const historyRef = useRef<HistoryState<HistoryEntry> | null>(null);
+  const pendingCommitRef = useRef<CommitRequest | null>(null);
+  const resetHistoryPendingRef = useRef(false);
+  const lastCommitRef = useRef<{ key: string | null; at: number }>({ key: null, at: 0 });
+  // Bumped by every user edit / import / New Project; a stale startup restore must not clobber them
+  const projectEpochRef = useRef(0);
+  // Live recording edits made since the last history commit
+  const recordDirtyRef = useRef(false);
+  // Hold-to-Erase: pads held while erasing (padIndex -> padId) and the current hold group
+  const erasingPadsRef = useRef<Map<number, string>>(new Map());
+  const eraseHoldIdRef = useRef(0);
+  // Count-in: bars requested for the next transport start, and whether a pre-roll is sounding
+  const countInPendingRef = useRef<CountInBars>(0);
+  const countingInRef = useRef(false);
+  const countInEndTimeRef = useRef(0);
   // Position inside the whole layer stack (the active sequence's own step is currentStep)
   const stackStepRef = useRef(0);
   const lastChordRef = useRef<ChordStepEvent>({
@@ -304,6 +544,20 @@ export default function App() {
     }
     return currentStepRef.current;
   }, []);
+  /**
+   * Step for a live-recorded hit, or null while a count-in is still sounding. A hit in the
+   * last half step of the count-in is early for the downbeat and lands on step 1.
+   */
+  const getLiveRecordStep = useCallback((): number | null => {
+    if (countingInRef.current) {
+      const ctx = mpcAudio.ctx;
+      const halfStep = stepDurationSec(bpmRef.current) / 2;
+      if (!ctx || ctx.currentTime < countInEndTimeRef.current - halfStep) return null;
+      // Pre-roll is over by the audio clock even if the scheduler tick has not caught up yet
+      if (ctx.currentTime < countInEndTimeRef.current) return 0;
+    }
+    return getRecordStep();
+  }, [getRecordStep]);
   const lydianStepTimerRef = useRef<number | null>(null);
   const lydianReleaseTimerRef = useRef<number | null>(null);
   const lydianNotesRef = useRef<string[]>([]);
@@ -356,6 +610,7 @@ export default function App() {
     }
     return padBanks.A[0];
   }, [padBanks, selectedPadId]);
+  const mutedPadCount = useMemo(() => countMutedPads(padBanks), [padBanks]);
 
   const ensureAudioReady = useCallback(() => {
     const ok = mpcAudio.init();
@@ -370,6 +625,285 @@ export default function App() {
     }
     return ok;
   }, [findPadById]);
+
+  // -------------------------
+  // GLOBAL UNDO / REDO
+  // -------------------------
+  const captureHistoryEntry = useCallback((): HistoryEntry => {
+    const seqs = sequencesRef.current;
+    const active = seqs[activeSeqIndexRef.current] ?? seqs[0];
+    return {
+      padBanks: padBanksRef.current,
+      sequences: seqs,
+      activeSeqId: active?.id ?? '',
+      songBlocks: songBlocksRef.current,
+      liveLayers: liveLayersRef.current,
+      patch: patchRef.current,
+      mixer: { ...mixerRef.current },
+      padBufferRefs: mpcAudio.snapshotPadBuffers(),
+    };
+  }, []);
+
+  const syncHistoryCounts = useCallback(() => {
+    const h = historyRef.current;
+    setHistoryCounts({ undo: h ? h.past.length : 0, redo: h ? h.future.length : 0 });
+  }, []);
+
+  /**
+   * Requests an undo checkpoint for the edit just made. The entry is captured
+   * after React commits the edit, so it always holds the post-edit state.
+   */
+  const commitHistory = useCallback((coalesceKey: string | null = null, windowMs = 800) => {
+    projectEpochRef.current += 1;
+    const prev = pendingCommitRef.current;
+    pendingCommitRef.current =
+      prev && prev.coalesceKey !== coalesceKey ? { coalesceKey: null, windowMs: 0 } : { coalesceKey, windowMs };
+    setHistoryTick((t) => t + 1);
+  }, []);
+
+  /** Starts a fresh history whose baseline is the state after the next commit. */
+  const resetHistory = useCallback(() => {
+    resetHistoryPendingRef.current = true;
+    pendingCommitRef.current = null;
+    setHistoryTick((t) => t + 1);
+  }, []);
+
+  useEffect(() => {
+    if (resetHistoryPendingRef.current) {
+      resetHistoryPendingRef.current = false;
+      pendingCommitRef.current = null;
+      recordDirtyRef.current = false;
+      historyRef.current = createHistory(captureHistoryEntry());
+      lastCommitRef.current = { key: null, at: 0 };
+      syncHistoryCounts();
+      return;
+    }
+    const req = pendingCommitRef.current;
+    if (!req) return;
+    pendingCommitRef.current = null;
+    const h = historyRef.current;
+    // Before startup restore finishes there is no baseline yet; the reset captures this state.
+    if (!h) return;
+    const entry = captureHistoryEntry();
+    const now = Date.now();
+    const last = lastCommitRef.current;
+    const coalesce =
+      req.coalesceKey !== null && last.key === req.coalesceKey && now - last.at <= req.windowMs && h.past.length > 0;
+    historyRef.current = coalesce ? { ...h, present: entry, future: [] } : pushHistory(h, entry);
+    lastCommitRef.current = { key: req.coalesceKey, at: now };
+    syncHistoryCounts();
+  }, [historyTick, captureHistoryEntry, syncHistoryCounts]);
+
+  // Live layers and mixer edits become undo steps (slider drags coalesce within 800 ms).
+  // Declared after the history effect so undo/redo and project loads, which already match
+  // `present`, never push a checkpoint of their own.
+  useEffect(() => {
+    const present = historyRef.current?.present;
+    if (!present) return;
+    if (present.liveLayers !== liveLayers) {
+      commitHistory('live-layers');
+      return;
+    }
+    const m = present.mixer;
+    if (
+      m.drumVolume !== drumVolume ||
+      m.synthVolume !== synthVolume ||
+      m.masterVolume !== masterVolume ||
+      m.drumMuted !== drumMuted ||
+      m.synthMuted !== synthMuted
+    ) {
+      commitHistory('mixer');
+    }
+  }, [commitHistory, liveLayers, drumVolume, synthVolume, masterVolume, drumMuted, synthMuted]);
+
+  /** Commits live-recorded hits as one undo step (end of a pass, or when recording stops). */
+  const commitRecordPass = useCallback(() => {
+    if (!recordDirtyRef.current) return;
+    recordDirtyRef.current = false;
+    commitHistory();
+  }, [commitHistory]);
+  const commitRecordPassRef = useRef(commitRecordPass);
+  commitRecordPassRef.current = commitRecordPass;
+
+  const applyHistoryEntry = useCallback((entry: HistoryEntry) => {
+    const banks = carryPadMutes(entry.padBanks, padBanksRef.current);
+    const seqs = carryTrackMutes(entry.sequences, sequencesRef.current);
+    padBanksRef.current = banks;
+    sequencesRef.current = seqs;
+    setPadBanks(banks);
+    setSequences(seqs);
+    const found = seqs.findIndex((s) => s.id === entry.activeSeqId);
+    const seqIdx = Math.max(0, Math.min(seqs.length - 1, found >= 0 ? found : activeSeqIndexRef.current));
+    activeSeqIndexRef.current = seqIdx;
+    setActiveSeqIndex(seqIdx);
+    setSongBlocks(entry.songBlocks);
+    setLiveLayers(entry.liveLayers);
+    setPatch(entry.patch);
+    mpcAudio.applyPatch(entry.patch);
+    const m = entry.mixer;
+    setDrumVolume(m.drumVolume);
+    setSynthVolume(m.synthVolume);
+    setMasterVolume(m.masterVolume);
+    setDrumMuted(m.drumMuted);
+    setSynthMuted(m.synthMuted);
+    mpcAudio.setBusMix(m);
+    mpcAudio.restorePadBuffers(entry.padBufferRefs);
+    setBufferRevision((r) => r + 1);
+  }, []);
+
+  const handleUndo = useCallback(() => {
+    let h = historyRef.current;
+    if (!h) return;
+    // Hits recorded in the current pass are not committed yet: checkpoint them so undo removes them.
+    if (recordDirtyRef.current) {
+      recordDirtyRef.current = false;
+      h = pushHistory(h, captureHistoryEntry());
+    }
+    if (!canUndo(h)) {
+      historyRef.current = h;
+      syncHistoryCounts();
+      return;
+    }
+    const next = undoHistory(h);
+    historyRef.current = next;
+    pendingCommitRef.current = null;
+    lastCommitRef.current = { key: null, at: 0 };
+    applyHistoryEntry(next.present);
+    syncHistoryCounts();
+    notify(`Undo${next.past.length > 0 ? ` (${next.past.length} more)` : ''}`, 'info');
+  }, [applyHistoryEntry, captureHistoryEntry, notify, syncHistoryCounts]);
+
+  const handleRedo = useCallback(() => {
+    const h = historyRef.current;
+    if (!h || !canRedo(h)) return;
+    const next = redoHistory(h);
+    historyRef.current = next;
+    pendingCommitRef.current = null;
+    lastCommitRef.current = { key: null, at: 0 };
+    applyHistoryEntry(next.present);
+    syncHistoryCounts();
+    notify(`Redo${next.future.length > 0 ? ` (${next.future.length} more)` : ''}`, 'info');
+  }, [applyHistoryEntry, notify, syncHistoryCounts]);
+
+  // -------------------------
+  // PAD MUTE, PAD UTILITY (COPY / SWAP / CLEAR) & ERASE
+  // -------------------------
+  const replacePadBanks = useCallback((next: Record<PadBankId, PadConfig[]>) => {
+    padBanksRef.current = next;
+    setPadBanks(next);
+  }, []);
+
+  const handleTogglePadMute = useCallback(
+    (padId: string) => {
+      const pad = findPadById(padId);
+      if (pad.id === padId && !pad.muted) mpcAudio.stopPadVoices(padId);
+      const next = togglePadMute(padBanksRef.current, padId);
+      if (next !== padBanksRef.current) replacePadBanks(next);
+    },
+    [findPadById, replacePadBanks]
+  );
+
+  const handleUnmuteAll = useCallback(() => {
+    const next = unmuteAllPads(padBanksRef.current);
+    if (next === padBanksRef.current) return;
+    replacePadBanks(next);
+    notify('All pads unmuted.', 'info');
+  }, [notify, replacePadBanks]);
+
+  const handleCopyPad = useCallback(
+    (sourcePadId: string, targetPadId: string) => {
+      const next = copyPadConfig(padBanksRef.current, sourcePadId, targetPadId);
+      if (next === padBanksRef.current) return;
+      mpcAudio.stopPadVoices(targetPadId);
+      mpcAudio.copyPadBuffer(sourcePadId, targetPadId);
+      replacePadBanks(next);
+      setBufferRevision((r) => r + 1);
+      commitHistory();
+      notify(`Copied pad ${sourcePadId} → ${targetPadId}.`, 'success');
+    },
+    [commitHistory, notify, replacePadBanks]
+  );
+
+  const handleSwapPads = useCallback(
+    (padAId: string, padBId: string) => {
+      const next = swapPadConfigs(padBanksRef.current, padAId, padBId);
+      if (next === padBanksRef.current) return;
+      mpcAudio.stopPadVoices(padAId);
+      mpcAudio.stopPadVoices(padBId);
+      mpcAudio.swapPadBuffers(padAId, padBId);
+      replacePadBanks(next);
+      setBufferRevision((r) => r + 1);
+      commitHistory();
+      notify(`Swapped pads ${padAId} ⇄ ${padBId}.`, 'success');
+    },
+    [commitHistory, notify, replacePadBanks]
+  );
+
+  const handleResetPad = useCallback(
+    (padId: string) => {
+      const next = resetPadConfig(padBanksRef.current, padId);
+      if (next === padBanksRef.current) return;
+      mpcAudio.stopPadVoices(padId);
+      mpcAudio.clearPadBuffer(padId);
+      replacePadBanks(next);
+      setBufferRevision((r) => r + 1);
+      commitHistory();
+      notify(`Pad ${padId} reset to factory default.`, 'success');
+    },
+    [commitHistory, notify, replacePadBanks]
+  );
+
+  const replaceActiveSequence = useCallback((nextSeq: SequencePattern) => {
+    const seqIdx = activeSeqIndexRef.current;
+    const nextSeqs = sequencesRef.current.map((s, i) => (i === seqIdx ? nextSeq : s));
+    sequencesRef.current = nextSeqs;
+    setSequences(nextSeqs);
+  }, []);
+
+  /**
+   * Hold-to-Erase: clears one pad's hit at `step` (one undo step per hold). `seqId` pins the
+   * target sequence chosen when the erase was scheduled; it defaults to the active sequence.
+   */
+  const eraseStepForPad = useCallback(
+    (padId: string, step: number, seqId?: string) => {
+      const seqs = sequencesRef.current;
+      const seqIdx = seqId !== undefined ? seqs.findIndex((s) => s.id === seqId) : activeSeqIndexRef.current;
+      const seq = seqIdx >= 0 ? seqs[seqIdx] : undefined;
+      if (!seq) return;
+      const nextSeq = erasePadStepInSequence(seq, padId, step);
+      if (nextSeq === seq) return;
+      const nextSeqs = seqs.map((s, i) => (i === seqIdx ? nextSeq : s));
+      sequencesRef.current = nextSeqs;
+      setSequences(nextSeqs);
+      commitHistory(`erase:${eraseHoldIdRef.current}`, Number.POSITIVE_INFINITY);
+    },
+    [commitHistory]
+  );
+  const eraseStepForPadRef = useRef(eraseStepForPad);
+  eraseStepForPadRef.current = eraseStepForPad;
+
+  const handleErasePadTrack = useCallback(
+    (padId: string) => {
+      const seq = sequencesRef.current[activeSeqIndexRef.current];
+      if (!seq) return;
+      const nextSeq = erasePadTrackInSequence(seq, padId);
+      if (nextSeq === seq) {
+        notify(`Pad ${padId} has no track in "${seq.name}".`, 'info');
+        return;
+      }
+      mpcAudio.stopPadVoices(padId);
+      replaceActiveSequence(nextSeq);
+      commitHistory();
+      notify(`Erased every hit of pad ${padId} in "${seq.name}".`, 'success');
+    },
+    [commitHistory, notify, replaceActiveSequence]
+  );
+
+  // Each ERASE activation (button or held Backspace) groups its erasures into one undo step
+  useEffect(() => {
+    if (eraseActive) eraseHoldIdRef.current += 1;
+    else erasingPadsRef.current.clear();
+  }, [eraseActive]);
 
   const handlePerformFx = useCallback(
     (id: PerformFxId, value: number) => {
@@ -525,8 +1059,10 @@ export default function App() {
       override?: { tuneSemitones?: number; filterCutoff?: number }
     ) => {
       if (!isPlayingRef.current || (!isRecordingRef.current && !isOverdubRef.current)) return;
-      const step = getRecordStep();
+      const step = getLiveRecordStep();
+      if (step === null) return;
       const seqIdx = activeSeqIndexRef.current;
+      recordDirtyRef.current = true;
 
       setSequences((prev) =>
         prev.map((seq, idx) =>
@@ -534,7 +1070,7 @@ export default function App() {
         )
       );
     },
-    []
+    [getLiveRecordStep]
   );
 
   const recordChordHitToSequence = useCallback(
@@ -796,8 +1332,13 @@ export default function App() {
           chordStepCursorRef.current = nextStep;
           setChordStepCursor(nextStep);
           notify(`Recorded ${chord.symbol} at Step ${targetStep + 1} → Next: Step ${nextStep + 1}`, 'success');
+          commitHistory();
         } else if (isPlayingRef.current && (isRecordingRef.current || isOverdubRef.current)) {
-          recordChordHitToSequence(chordEvent, getRecordStep(), velocity);
+          const step = getLiveRecordStep();
+          if (step !== null) {
+            recordDirtyRef.current = true;
+            recordChordHitToSequence(chordEvent, step, velocity);
+          }
         }
         return;
       }
@@ -827,7 +1368,26 @@ export default function App() {
       const bankPads = padBanksRef.current[activeBank];
       const pad = bankPads[padIndex];
       if (!pad) return;
+
+      // PAD MUTE mode: pad hits toggle mute instead of playing or recording
+      if (performMode === 'mute') {
+        handleTogglePadMute(pad.id);
+        flashPadVisual(pad.id);
+        return;
+      }
+
       setSelectedPadId(pad.id);
+
+      // Hold-to-Erase while playing: erase this pad's hit at the playhead instead of playing it
+      if (eraseActiveRef.current && isPlayingRef.current) {
+        erasingPadsRef.current.set(padIndex, pad.id);
+        mpcAudio.stopPadVoices(pad.id);
+        const step = countingInRef.current ? null : getRecordStep();
+        if (step !== null) eraseStepForPad(pad.id, step);
+        flashPadVisual(pad.id);
+        return;
+      }
+
       flashPadVisual(pad.id);
       mpcAudio.triggerPad(pad, velocity);
       setBufferRevision((r) => r + 1);
@@ -835,9 +1395,14 @@ export default function App() {
     },
     [
       activeBank,
+      commitHistory,
       ensureAudioReady,
+      eraseStepForPad,
       findPadById,
       flashPadVisual,
+      getLiveRecordStep,
+      getRecordStep,
+      handleTogglePadMute,
       notify,
       performMode,
       recordChordHitToSequence,
@@ -854,7 +1419,9 @@ export default function App() {
         return;
       }
       firePadOnce(padIndex, velocity);
-      if (noteRepeatOn && performMode !== 'chords') {
+      // Mute toggles and erase holds must not retrigger: the scheduler erases a held pad's hits.
+      const erasing = eraseActiveRef.current && isPlayingRef.current;
+      if (noteRepeatOn && performMode !== 'chords' && performMode !== 'mute' && !erasing) {
         const existing = noteRepeatTimersRef.current.get(padIndex);
         if (existing) window.clearInterval(existing);
         const intervalMs = Math.max(45, Math.round(getNoteRepeatIntervalMs(bpmRef.current, noteRepeatDiv)));
@@ -869,6 +1436,7 @@ export default function App() {
 
   const handlePadUp = useCallback(
     (padIndex: number) => {
+      erasingPadsRef.current.delete(padIndex);
       const existing = noteRepeatTimersRef.current.get(padIndex);
       if (existing) {
         window.clearInterval(existing);
@@ -967,6 +1535,22 @@ export default function App() {
     let cancelled = false;
     let stepIdx = stackStepRef.current;
     let gridTime = ctx.currentTime + START_OFFSET_SEC;
+
+    // Count-in pre-roll (Record / Overdub from stop): quarter-note clicks on the audio clock,
+    // then bar 1 beat 1 lands exactly where the pre-roll ends.
+    const countInBarsNow: CountInBars = stepIdx === 0 ? countInPendingRef.current : 0;
+    countInPendingRef.current = 0;
+    const countInTotal = getCountInBeats(countInBarsNow);
+    const countInStart = gridTime;
+    const countInBeatSec = stepDurationSec(bpmRef.current) * 4;
+    const countInEnd = countInStart + countInTotal * countInBeatSec;
+    let countInNext = 0;
+    if (countInTotal > 0) {
+      gridTime = countInEnd;
+      countingInRef.current = true;
+      countInEndTimeRef.current = countInEnd;
+    }
+
     // Lock stutter/cutter gates to beat 1 of this run (only when starting from the top)
     if (stepIdx === 0) mpcAudio.setTransportAnchor(gridTime);
 
@@ -1072,6 +1656,11 @@ export default function App() {
       }
 
       const stepSec = stepDurationSec(bpmRef.current);
+      // Pads held down in Hold-to-Erase: their hits in the edited sequence are erased, not played
+      const erasingPadIds =
+        eraseActiveRef.current && erasingPadsRef.current.size > 0
+          ? new Set(erasingPadsRef.current.values())
+          : null;
       for (const layer of stack) {
         const seq = layer.seq;
         const layerStep = getLayerStepIndex(stepIdx, seq);
@@ -1081,6 +1670,13 @@ export default function App() {
           if (track.muted) continue;
           const vel = Math.min(1.2, (track.steps[layerStep] || 0) * layerVol);
           if (vel <= 0) continue;
+
+          if (track.type === 'pad' && track.padId && erasingPadIds?.has(track.padId) && seq.id === activeSeq?.id) {
+            const padId = track.padId;
+            const eraseSeqId = seq.id;
+            queueUi(time, () => eraseStepForPadRef.current(padId, layerStep, eraseSeqId));
+            continue;
+          }
 
           if (track.type === 'pad' && track.padId) {
             const pad = findPadById(track.padId);
@@ -1132,6 +1728,8 @@ export default function App() {
         // Move to the next pass/block when the next step actually sounds,
         // so the playhead never pairs this pass's last step with the next pass.
         pendingSongAdvance = true;
+        // Each completed recording pass becomes one undo step
+        queueUi(time, () => commitRecordPassRef.current());
       }
       return nextStep;
     };
@@ -1139,6 +1737,19 @@ export default function App() {
     const tick = () => {
       if (cancelled) return;
       const now = ctx.currentTime;
+      while (countInNext < countInTotal) {
+        const beat = countInNext;
+        const beatTime = countInStart + beat * countInBeatSec;
+        if (!isDue(beatTime, now)) break;
+        if (beatTime >= now - 0.03) mpcAudio.triggerMetronomeClick(isCountInAccentBeat(beat), beatTime);
+        queueUi(beatTime, () => setCountInBeat(beat));
+        countInNext += 1;
+      }
+      // Count-in ends on the audio clock inside the scheduler tick (rAF stalls in background tabs)
+      if (countInTotal > 0 && countingInRef.current && countInNext >= countInTotal && now >= countInEnd) {
+        countingInRef.current = false;
+        setCountInBeat(null);
+      }
       const stepSec = stepDurationSec(bpmRef.current);
       // Page slept for a long time (background tab): jump whole steps so the groove keeps its phase.
       if (gridTime < now - 2) {
@@ -1171,8 +1782,17 @@ export default function App() {
       recordTimelineRef.current = [];
       mpcAudio.cancelScheduledNotes();
       releaseActiveSeqChord();
+      if (countInTotal > 0) {
+        countingInRef.current = false;
+        setCountInBeat(null);
+      }
     };
   }, [isPlaying, ensureAudioReady, findPadById, flashPadVisual, releaseActiveSeqChord]);
+
+  // Stopping the transport ends the recording pass
+  useEffect(() => {
+    if (!isPlaying) commitRecordPassRef.current();
+  }, [isPlaying]);
 
   // -------------------------
   // CHOP FLIP LIVE ARRANGER LOOP
@@ -1458,13 +2078,15 @@ export default function App() {
   // -------------------------
   // PANIC / ALL NOTES OFF
   // -------------------------
-  const handlePanic = useCallback(() => {
+  /** Stops transport, chop flip, note repeat, Lydian latch/arp, AUM and every sounding voice. */
+  const haltAllPlayback = useCallback(() => {
     stopSequencer();
     stopChopFlip();
     lydianStateRef.current.latched = false;
     setIsLydianLatched(false);
     clearLydian();
     stopAum(true);
+    mpcAudio.stopAumDrone(true);
     for (const id of noteRepeatTimersRef.current.values()) {
       window.clearInterval(id);
     }
@@ -1473,17 +2095,481 @@ export default function App() {
     activeChordPadRef.current.clear();
     mpcAudio.stopAll();
     setActiveNotes(new Set());
+  }, [clearLydian, stopAum, stopChopFlip, stopSequencer]);
+
+  const handlePanic = useCallback(() => {
+    haltAllPlayback();
     notify('All voices and transport stopped.', 'info');
-  }, [clearLydian, notify, stopAum, stopChopFlip, stopSequencer]);
+  }, [haltAllPlayback, notify]);
+
+  // -------------------------
+  // TRANSPORT: PLAY / RECORD / OVERDUB WITH COUNT-IN
+  // -------------------------
+  /** Starts from bar 1; the scheduler plays the count-in first when one is selected. */
+  const startTransportWithCountIn = useCallback(() => {
+    countInPendingRef.current = countInBarsRef.current;
+    stackStepRef.current = 0;
+    currentStepRef.current = 0;
+    setStackStep(0);
+    setCurrentStep(0);
+    setIsPlaying(true);
+  }, []);
+
+  const handleTogglePlay = useCallback(() => {
+    ensureAudioReady();
+    if (countingInRef.current) {
+      stopSequencer();
+      return;
+    }
+    setIsPlaying((p) => !p);
+  }, [ensureAudioReady, stopSequencer]);
+
+  const handleToggleRecord = useCallback(() => {
+    ensureAudioReady();
+    if (countingInRef.current) {
+      stopSequencer();
+      return;
+    }
+    const next = !isRecordingRef.current;
+    setIsRecording(next);
+    if (!next) {
+      commitRecordPass();
+      return;
+    }
+    if (!isPlayingRef.current) {
+      if (countInBarsRef.current > 0) startTransportWithCountIn();
+      else setIsPlaying(true);
+    }
+  }, [commitRecordPass, ensureAudioReady, startTransportWithCountIn, stopSequencer]);
+
+  const handleToggleOverdub = useCallback(() => {
+    ensureAudioReady();
+    const next = !isOverdubRef.current;
+    setIsOverdub(next);
+    if (!next) {
+      commitRecordPass();
+      return;
+    }
+    if (!isPlayingRef.current && countInBarsRef.current > 0) startTransportWithCountIn();
+  }, [commitRecordPass, ensureAudioReady, startTransportWithCountIn]);
+
+  // -------------------------
+  // PROJECT PERSISTENCE: RESTORE, AUTOSAVE, .mpc.json, NEW PROJECT
+  // -------------------------
+  const saveTimerRef = useRef<number | null>(null);
+  const saveInFlightRef = useRef<Promise<void> | null>(null);
+  const saveQueuedRef = useRef(false);
+  const storageOffRef = useRef(false);
+  const restoreDoneRef = useRef(false);
+  // Startup restore could not read the stored project: never autosave over it this session
+  const autosaveBlockedRef = useRef(false);
+  const skipNextAutosaveRef = useRef(false);
+  const [projectAudioRev, setProjectAudioRev] = useState(0);
+
+  // The transport tempo/swing belong to the active sequence: keep it in step so saves restore them
+  useEffect(() => {
+    const seqs = sequencesRef.current;
+    const idx = activeSeqIndexRef.current;
+    const seq = seqs[idx];
+    if (!seq || (seq.bpm === bpm && seq.swing === swing)) return;
+    const nextSeqs = seqs.map((s, i) => (i === idx ? { ...s, bpm, swing } : s));
+    sequencesRef.current = nextSeqs;
+    setSequences(nextSeqs);
+  }, [bpm, swing]);
+
+  const buildProjectState = useCallback((): Omit<ProjectSnapshot, 'padAudio' | 'savedAt'> => {
+    const activeIdx = activeSeqIndexRef.current;
+    const seqs = sequencesRef.current.map((s, i) =>
+      i === activeIdx && (s.bpm !== bpmRef.current || s.swing !== swingRef.current)
+        ? { ...s, bpm: bpmRef.current, swing: swingRef.current }
+        : s
+    );
+    return {
+      name: projectNameRef.current,
+      padBanks: padBanksRef.current,
+      sequences: seqs,
+      activeSequenceId: (seqs[activeIdx] ?? seqs[0])?.id ?? '',
+      songBlocks: songBlocksRef.current,
+      liveLayers: liveLayersRef.current,
+      patch: patchRef.current,
+      mixer: { ...mixerRef.current },
+    };
+  }, []);
+
+  const flushSaveRef = useRef<() => Promise<void>>(async () => {});
+  flushSaveRef.current = async () => {
+    if (saveTimerRef.current !== null) {
+      window.clearTimeout(saveTimerRef.current);
+      saveTimerRef.current = null;
+    }
+    if (!restoreDoneRef.current || autosaveBlockedRef.current) return;
+    if (saveInFlightRef.current) {
+      saveQueuedRef.current = true;
+      return saveInFlightRef.current;
+    }
+    const run = (async () => {
+      setSaveStatus('saving');
+      let ok = false;
+      try {
+        const state = buildProjectState();
+        const result = await saveProjectToStorage({ ...state, padAudio: collectPadAudioSources(state.padBanks) });
+        ok = result.ok;
+        if (!result.ok) console.warn('[autosave]', result.reason);
+      } catch (err) {
+        console.warn('[autosave] failed', err);
+      }
+      storageOffRef.current = !ok;
+      const moreChanges = saveTimerRef.current !== null || saveQueuedRef.current;
+      setSaveStatus(!ok ? 'local-off' : moreChanges ? 'unsaved' : 'saved');
+    })();
+    saveInFlightRef.current = run;
+    try {
+      await run;
+    } finally {
+      saveInFlightRef.current = null;
+      if (saveQueuedRef.current) {
+        saveQueuedRef.current = false;
+        void flushSaveRef.current().catch(() => {});
+      }
+    }
+  };
+
+  /** Replaces the whole live project (startup restore, .mpc.json load, New Project). */
+  const applyProject = useCallback(
+    (project: MpcProjectV1, audio: Record<string, DecodedAudio>) => {
+      haltAllPlayback();
+      projectGenerationRef.current += 1;
+      mpcAudio.resetPadBuffers();
+      // One AudioBuffer per audioId, shared by every pad that references it
+      const built = new Map<string, AudioBuffer>();
+      for (const [padId, audioId] of Object.entries(project.padAudioRefs)) {
+        const decoded = audio[audioId];
+        if (!decoded) continue;
+        const shared = built.get(audioId);
+        if (shared) {
+          mpcAudio.setPadBuffer(padId, shared);
+          continue;
+        }
+        const buffer = mpcAudio.setPadBufferFromPcm(padId, decoded);
+        if (buffer) {
+          bufferAudioIds.set(buffer, audioId);
+          built.set(audioId, buffer);
+        } else {
+          // Kept as pending PCM until audio unlocks; saving before then reuses the same audioId
+          bufferAudioIds.set(decoded, audioId);
+        }
+      }
+
+      const seqs = project.sequences;
+      const found = seqs.findIndex((s) => s.id === project.activeSequenceId);
+      const seqIdx = found >= 0 ? found : 0;
+      padBanksRef.current = project.padBanks;
+      sequencesRef.current = seqs;
+      activeSeqIndexRef.current = seqIdx;
+      setPadBanks(project.padBanks);
+      setSequences(seqs);
+      setActiveSeqIndex(seqIdx);
+      setBpm(seqs[seqIdx].bpm);
+      setSwing(seqs[seqIdx].swing);
+      setCurrentStep(0);
+      setChordStepCursor(0);
+      chordStepCursorRef.current = 0;
+      setSongBlocks(project.songBlocks);
+      setActiveSongBlockIndex(0);
+      setActiveSongRepeat(0);
+      setLiveLayers(project.liveLayers);
+      setPatch(project.patch);
+      mpcAudio.applyPatch(project.patch);
+      const m = project.mixer;
+      setDrumVolume(m.drumVolume);
+      setSynthVolume(m.synthVolume);
+      setMasterVolume(m.masterVolume);
+      setDrumMuted(m.drumMuted);
+      setSynthMuted(m.synthMuted);
+      mpcAudio.setBusMix(m);
+      mpcAudio.resetPerformFx();
+      setPerformFx({ ...EMPTY_PERFORM_FX });
+      setEraseToggled(false);
+      setProjectName(project.name);
+      setBufferRevision((r) => r + 1);
+    },
+    [haltAllPlayback]
+  );
+
+  // Startup restore from IndexedDB. Autosave stays off until it finishes, so the default
+  // project can never overwrite a saved one; the restored state is the undo baseline.
+  useEffect(() => {
+    let cancelled = false;
+    void (async () => {
+      let restoredProject = false;
+      // Turns browser storage off for this session; `blockWrites` also keeps autosave from
+      // replacing a stored project that exists but could not be read.
+      const disableStorage = (blockWrites: boolean) => {
+        storageOffRef.current = true;
+        if (blockWrites) autosaveBlockedRef.current = true;
+        setSaveStatus('local-off');
+      };
+      // Opaque / file:// origins throw SecurityError on merely reading window.indexedDB
+      let idbAvailable = false;
+      try {
+        idbAvailable = typeof indexedDB !== 'undefined' && indexedDB !== null;
+      } catch (_) {
+        idbAvailable = false;
+      }
+      if (!idbAvailable) {
+        disableStorage(false);
+      } else {
+        const epochAtStart = projectEpochRef.current;
+        const before = {
+          name: projectNameRef.current,
+          padBanks: padBanksRef.current,
+          sequences: sequencesRef.current,
+          songBlocks: songBlocksRef.current,
+          liveLayers: liveLayersRef.current,
+          patch: patchRef.current,
+          mixer: { ...mixerRef.current },
+          bpm: bpmRef.current,
+          swing: swingRef.current,
+        };
+        const userChangedProject = () => {
+          if (projectEpochRef.current !== epochAtStart) return true;
+          const m = mixerRef.current;
+          return (
+            projectNameRef.current !== before.name ||
+            padBanksRef.current !== before.padBanks ||
+            sequencesRef.current !== before.sequences ||
+            songBlocksRef.current !== before.songBlocks ||
+            liveLayersRef.current !== before.liveLayers ||
+            patchRef.current !== before.patch ||
+            bpmRef.current !== before.bpm ||
+            swingRef.current !== before.swing ||
+            m.drumVolume !== before.mixer.drumVolume ||
+            m.synthVolume !== before.mixer.synthVolume ||
+            m.masterVolume !== before.mixer.masterVolume ||
+            m.drumMuted !== before.mixer.drumMuted ||
+            m.synthMuted !== before.mixer.synthMuted
+          );
+        };
+        try {
+          const result = await loadProjectFromStorage();
+          if (cancelled) return;
+          if (result.ok) {
+            if (userChangedProject()) {
+              // The user already edited, imported or started a new project: keep their newer work
+              console.warn('[restore] skipped: the project changed while the saved copy was loading');
+              notify('Kept your current edits instead of restoring the project saved in this browser.', 'info');
+            } else {
+              applyProject(result.project, result.audio);
+              restoredProject = true;
+              skipNextAutosaveRef.current = true;
+              setSaveStatus('saved');
+              if (result.warnings.length > 0) console.warn('[restore]', result.warnings);
+              notify(`Restored "${result.project.name}" from this browser.`, 'success');
+            }
+          } else if (result.reason === 'No saved project found.') {
+            // Empty store: safe to start autosaving the current project
+          } else if (/unavailable/i.test(result.reason)) {
+            console.warn('[restore]', result.reason);
+            disableStorage(false);
+          } else {
+            // Blocked / open / read / parse failure: a saved project may still exist, so never
+            // let autosave overwrite it on a timer.
+            console.warn('[restore]', result.reason);
+            disableStorage(true);
+            notify(
+              `Could not restore the saved project (${result.reason}). Autosave is paused so it is not overwritten; use "Save .mpc.json" to keep your work.`,
+              'error'
+            );
+          }
+        } catch (err) {
+          if (cancelled) return;
+          console.warn('[restore] failed', err);
+          disableStorage(true);
+          notify('Could not read the saved project. Autosave is paused so it is not overwritten.', 'error');
+        }
+      }
+      if (cancelled) return;
+      restoreDoneRef.current = true;
+      setRestoreState('done');
+      // Keep the undo history a New Project / file load started while this restore was pending
+      if (restoredProject || !historyRef.current) resetHistory();
+    })();
+    return () => {
+      cancelled = true;
+    };
+    // Runs once on mount; applyProject/notify/resetHistory are stable callbacks.
+  }, []);
+
+  // Latest-project snapshot for the emergency backup + debounced autosave
+  useEffect(() => {
+    latestProjectState = buildProjectState();
+    if (restoreState !== 'done') return;
+    if (skipNextAutosaveRef.current) {
+      skipNextAutosaveRef.current = false;
+      return;
+    }
+    setSaveStatus(storageOffRef.current ? 'local-off' : 'unsaved');
+    if (autosaveBlockedRef.current) return;
+    if (saveTimerRef.current !== null) window.clearTimeout(saveTimerRef.current);
+    saveTimerRef.current = window.setTimeout(() => {
+      saveTimerRef.current = null;
+      void flushSaveRef.current().catch(() => {});
+    }, AUTOSAVE_DEBOUNCE_MS);
+  }, [
+    buildProjectState,
+    restoreState,
+    projectName,
+    padBanks,
+    sequences,
+    activeSeqIndex,
+    songBlocks,
+    liveLayers,
+    patch,
+    drumVolume,
+    synthVolume,
+    masterVolume,
+    drumMuted,
+    synthMuted,
+    projectAudioRev,
+  ]);
+
+  // Flush a pending autosave when the tab hides or something throws
+  useEffect(() => {
+    const flushIfPending = () => {
+      try {
+        if (saveTimerRef.current !== null) void flushSaveRef.current().catch(() => {});
+      } catch (_) {
+        // never let the safety net throw
+      }
+    };
+    const onVisibility = () => {
+      if (document.visibilityState === 'hidden') flushIfPending();
+    };
+    document.addEventListener('visibilitychange', onVisibility);
+    window.addEventListener('pagehide', flushIfPending);
+    window.addEventListener('error', flushIfPending);
+    window.addEventListener('unhandledrejection', flushIfPending);
+    return () => {
+      document.removeEventListener('visibilitychange', onVisibility);
+      window.removeEventListener('pagehide', flushIfPending);
+      window.removeEventListener('error', flushIfPending);
+      window.removeEventListener('unhandledrejection', flushIfPending);
+      if (saveTimerRef.current !== null) {
+        window.clearTimeout(saveTimerRef.current);
+        saveTimerRef.current = null;
+      }
+    };
+  }, []);
+
+  const handleSaveProjectFile = useCallback(() => {
+    try {
+      const state = buildProjectState();
+      const project = serializeProject({
+        ...state,
+        padAudio: collectPadAudioSources(state.padBanks),
+        savedAt: new Date(),
+      });
+      const filename = `${safeFileStem(project.name)}.mpc.json`;
+      const blob = new Blob([projectToJsonString(project)], { type: 'application/json' });
+      downloadBlob(blob, filename);
+      const samples = Object.keys(project.audioAssets).length;
+      notify(
+        `Saved ${filename} (${samples} sample${samples === 1 ? '' : 's'} · ${Math.round(blob.size / 1024)} KB).`,
+        'success'
+      );
+    } catch (err: any) {
+      notify(err?.message || 'Could not save the project file.', 'error');
+    }
+  }, [buildProjectState, notify]);
+
+  const handleLoadProjectFile = useCallback(
+    async (file: File) => {
+      try {
+        const parsed = parseProjectJsonString(await file.text());
+        if (!parsed.ok) {
+          notify(`Could not load ${file.name}: ${parsed.error}`, 'error');
+          return;
+        }
+        const audio = decodeProjectAudio(parsed.project);
+        projectEpochRef.current += 1;
+        applyProject(parsed.project, audio);
+        resetHistory();
+        const warn = parsed.warnings.length;
+        if (warn > 0) console.warn('[load]', parsed.warnings);
+        notify(
+          `Loaded "${parsed.project.name}"${warn > 0 ? ` with ${warn} warning${warn === 1 ? '' : 's'} (see console)` : ''}.`,
+          warn > 0 ? 'info' : 'success'
+        );
+      } catch (err: any) {
+        notify(err?.message || `Could not load ${file.name}.`, 'error');
+      }
+    },
+    [applyProject, notify, resetHistory]
+  );
+
+  const handleNewProject = useCallback(async () => {
+    if (
+      !window.confirm(
+        'Start a new project? The current project will be cleared from this browser. Use "Save .mpc.json" first to keep it.'
+      )
+    ) {
+      return;
+    }
+    projectEpochRef.current += 1;
+    // Hold autosave while browser storage is wiped so the old project cannot be written back
+    restoreDoneRef.current = false;
+    if (saveTimerRef.current !== null) {
+      window.clearTimeout(saveTimerRef.current);
+      saveTimerRef.current = null;
+    }
+    try {
+      await saveInFlightRef.current;
+    } catch (_) {
+      // a failed save does not block a new project
+    }
+    const cleared = await clearProjectStorage();
+    if (!cleared.ok) console.warn('[new project]', cleared.reason);
+    // The user explicitly discarded the stored project, so autosave may write again
+    else if (autosaveBlockedRef.current) {
+      autosaveBlockedRef.current = false;
+      storageOffRef.current = false;
+    }
+    const blank = createBlankSequence(0, DEMO_SEQUENCES[0].bpm, DEMO_SEQUENCES[0].swing);
+    const fresh = serializeProject(
+      {
+        name: DEFAULT_PROJECT_NAME,
+        padBanks: createDefaultPadConfigs(),
+        sequences: [blank],
+        activeSequenceId: blank.id,
+        songBlocks: [],
+        liveLayers: [],
+        patch: JSON.parse(JSON.stringify(DEFAULT_PATCH)),
+        mixer: { drumVolume: 0.92, synthVolume: 0.85, masterVolume: 0.92, drumMuted: false, synthMuted: false },
+      },
+      { includeAudio: false }
+    );
+    applyProject(fresh, {});
+    mpcAudio.resetPadBuffers();
+    setActiveBank('A');
+    setSelectedPadId('A01');
+    setPerformMode('drums');
+    restoreDoneRef.current = true;
+    resetHistory();
+    notify('New project started.', 'success');
+  }, [applyProject, notify, resetHistory]);
 
   // -------------------------
   // SYNTH PATCH UPDATE & AI DESIGNER
   // -------------------------
-  const applyNewPatch = useCallback((nextPatch: SynthPatch) => {
-    const clean = sanitizePatch(nextPatch);
-    setPatch(clean);
-    mpcAudio.applyPatch(clean);
-  }, []);
+  const applyNewPatch = useCallback(
+    (nextPatch: SynthPatch) => {
+      const clean = sanitizePatch(nextPatch);
+      setPatch(clean);
+      mpcAudio.applyPatch(clean);
+      commitHistory('patch', 800);
+    },
+    [commitHistory]
+  );
 
   const handleAuditionChord = useCallback(() => {
     ensureAudioReady();
@@ -1551,18 +2637,24 @@ export default function App() {
   // -------------------------
   // PAD SAMPLE EDITING, SLICING, UPLOAD & RECORDING
   // -------------------------
-  const handleUpdatePad = useCallback((padId: string, changes: Partial<PadConfig>) => {
-    setPadBanks((prev) => {
-      const next = { ...prev };
-      for (const b of ['A', 'B', 'C', 'D'] as PadBankId[]) {
-        if (prev[b].some((p) => p.id === padId)) {
-          next[b] = prev[b].map((p) => (p.id === padId ? { ...p, ...changes } : p));
-          break;
+  const handleUpdatePad = useCallback(
+    (padId: string, changes: Partial<PadConfig>) => {
+      setPadBanks((prev) => {
+        const next = { ...prev };
+        for (const b of ['A', 'B', 'C', 'D'] as PadBankId[]) {
+          if (prev[b].some((p) => p.id === padId)) {
+            next[b] = prev[b].map((p) => (p.id === padId ? { ...p, ...changes } : p));
+            break;
+          }
         }
-      }
-      return next;
-    });
-  }, []);
+        return next;
+      });
+      // Mute / solo are performance state, not undoable edits. Slider drags coalesce.
+      const editedKeys = Object.keys(changes).filter((k) => k !== 'muted' && k !== 'solo');
+      if (editedKeys.length > 0) commitHistory(`pad:${padId}:${editedKeys.sort().join(',')}`, 800);
+    },
+    [commitHistory]
+  );
 
   const handleResampleSequenceToPad = useCallback(
     async (targetPadId: string) => {
@@ -1774,9 +2866,10 @@ export default function App() {
       setActiveBank('C');
       setSelectedPadId('C01');
       setBufferRevision((r) => r + 1);
+      commitHistory();
       notify(`${modeLabel}: assigned ${slices.length} slices of ${sourcePad.name} to Bank C.`, 'success');
     },
-    [ensureAudioReady, findPadById, notify]
+    [commitHistory, ensureAudioReady, findPadById, notify]
   );
 
   const handleAuditionSlice = useCallback(
@@ -1866,12 +2959,87 @@ export default function App() {
       );
       setBufferRevision((r) => r + 1);
       setActiveScreen('sequencer');
+      commitHistory();
       notify(
         `Sent ${slots.filter((s) => !s.muted).length} rearranged chops of "${sourcePad.name}" to Bank C & Sequencer.`,
         'success'
       );
     },
-    [ensureAudioReady, findPadById, notify, stopChopFlip]
+    [commitHistory, ensureAudioReady, findPadById, notify, stopChopFlip]
+  );
+
+  // -------------------------
+  // SEND SYNTH TO PADS: render the current patch as a scale across pads
+  // -------------------------
+  const handleBounceSynthToPads = useCallback(
+    async (opts: {
+      mode: 'single' | 'scale8' | 'scale16';
+      bank: PadBankId;
+      rootPitchClass: string;
+      startOctave: number;
+      scale: SynthPadScaleId;
+      holdSec: number;
+    }) => {
+      if (isBouncingSynthToPads) return;
+      setIsBouncingSynthToPads(true);
+      try {
+        ensureAudioReady();
+        const sourcePatch = patchRef.current;
+        const singlePadId = selectedPadIdRef.current;
+        const generation = projectGenerationRef.current;
+        const notes = buildPadScaleNotes({
+          rootPitchClass: opts.rootPitchClass,
+          startOctave: opts.startOctave,
+          scale: opts.scale,
+          count: opts.mode === 'single' ? 1 : opts.mode === 'scale8' ? 8 : 16,
+        });
+        const padIds =
+          opts.mode === 'single'
+            ? [findPadById(singlePadId).id]
+            : padBanksRef.current[opts.bank].slice(0, notes.length).map((p) => p.id);
+
+        // Render everything before touching any pad, so a failed note leaves the kit unchanged
+        const buffers: AudioBuffer[] = [];
+        for (const noteName of notes) {
+          buffers.push(await renderSynthNoteToBuffer({ patch: sourcePatch, noteName, holdSec: opts.holdSec }));
+        }
+        if (projectGenerationRef.current !== generation) {
+          notify('Project changed while rendering. No pads were written.', 'info');
+          return;
+        }
+
+        padIds.forEach((padId, i) => {
+          mpcAudio.stopPadVoices(padId);
+          mpcAudio.clearPadBuffer(padId);
+          mpcAudio.setPadBuffer(padId, buffers[i]);
+        });
+        // Built from the latest banks so edits made during the render survive
+        const nextBanks = { ...padBanksRef.current };
+        for (const bank of PAD_BANK_IDS) {
+          if (!nextBanks[bank].some((p) => padIds.includes(p.id))) continue;
+          nextBanks[bank] = nextBanks[bank].map((pad) => {
+            const i = padIds.indexOf(pad.id);
+            return i >= 0 ? buildSynthPadPatch(pad, sourcePatch.name, notes[i]) : pad;
+          });
+        }
+        replacePadBanks(nextBanks);
+        if (opts.mode !== 'single') setActiveBank(opts.bank);
+        setSelectedPadId(padIds[0]);
+        setBufferRevision((r) => r + 1);
+        commitHistory();
+        notify(
+          opts.mode === 'single'
+            ? `Sent "${sourcePatch.name}" (${notes[0]}) to pad ${padIds[0]}.`
+            : `Sent "${sourcePatch.name}" (${notes.join(' ')}) to Bank ${opts.bank} pads ${padIds[0]}–${padIds[padIds.length - 1]}.`,
+          'success'
+        );
+      } catch (err: any) {
+        notify(err?.message || 'Could not send the synth to pads.', 'error');
+      } finally {
+        setIsBouncingSynthToPads(false);
+      }
+    },
+    [commitHistory, ensureAudioReady, findPadById, isBouncingSynthToPads, notify, replacePadBanks]
   );
 
   // -------------------------
@@ -1925,6 +3093,7 @@ export default function App() {
           prev.map((seq, idx) => (idx === seqIdx ? addProgramTracks(seq, res.padIds, res.program.name) : seq))
         );
       }
+      commitHistory();
       const first = res.padIds[0];
       const last = res.padIds[res.padIds.length - 1];
       notify(
@@ -1934,7 +3103,7 @@ export default function App() {
         'success'
       );
     },
-    [applyChopProgram, notify]
+    [applyChopProgram, commitHistory, notify]
   );
 
   const handleSendChopArrangement = useCallback(
@@ -1961,6 +3130,7 @@ export default function App() {
       setActiveSeqIndex(nextIdx);
       setCurrentStep(0);
       setActiveScreen('sequencer');
+      commitHistory();
       const first = res.padIds[0];
       const last = res.padIds[res.padIds.length - 1];
       notify(
@@ -1970,7 +3140,7 @@ export default function App() {
         'success'
       );
     },
-    [applyChopProgram, notify, swing]
+    [applyChopProgram, commitHistory, notify, swing]
   );
 
   const handleBounceChopFlipToBankD = useCallback(
@@ -2074,6 +3244,41 @@ export default function App() {
     [ensureAudioReady, findPadById, isBouncingFlip, masterVolume, notify]
   );
 
+  const handleDetectRootNote = useCallback(() => {
+    const pad = selectedPadConfig;
+    ensureAudioReady();
+    // The factory preview is only a valid stand-in when the pad still plays its recipe sound.
+    const buffer =
+      mpcAudio.ensurePadBuffer(pad) || (pad.hasCustomSample ? null : getPreviewPadBuffer(pad.recipeId));
+    if (!buffer || buffer.length === 0) {
+      notify(`No audio on ${pad.name} to analyse yet.`, 'error');
+      return;
+    }
+
+    let samples: Float32Array;
+    if (buffer.numberOfChannels > 1) {
+      samples = new Float32Array(buffer.length);
+      for (let ch = 0; ch < buffer.numberOfChannels; ch++) {
+        const data = buffer.getChannelData(ch);
+        for (let i = 0; i < data.length; i++) samples[i] += data[i];
+      }
+      const scale = 1 / buffer.numberOfChannels;
+      for (let i = 0; i < samples.length; i++) samples[i] *= scale;
+    } else {
+      samples = buffer.getChannelData(0);
+    }
+
+    const detected = detectSampleRootNote(samples, buffer.sampleRate, pad.startNorm, pad.endNorm);
+    if (!detected) {
+      notify('No clear pitch detected — sample looks percussive/unpitched. You can set a keynote manually.', 'info');
+      return;
+    }
+    const cents = Math.round(detected.centsOffset);
+    const centsLabel = `${cents > 0 ? '+' : cents < 0 ? '−' : '±'}${Math.abs(cents)}¢`;
+    handleUpdatePad(pad.id, { rootNote: detected.noteName });
+    notify(`Detected keynote ${detected.noteName} (${detected.frequencyHz.toFixed(1)} Hz, ${centsLabel})`, 'success');
+  }, [ensureAudioReady, handleUpdatePad, notify, selectedPadConfig]);
+
   // -------------------------
   // WEB MIDI HARDWARE CONNECTION
   // -------------------------
@@ -2152,24 +3357,88 @@ export default function App() {
   // -------------------------
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.repeat) return;
-      const tag = document.activeElement?.tagName;
-      if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
+      // The shortcuts dialog owns the keyboard (it closes itself on Escape)
+      if (showShortcutsRef.current) return;
+      // Only text entry swallows keys: range faders and buttons still play pads
+      if (isTextEntryTarget(document.activeElement)) return;
 
-      if (chopTapRef.current && !e.metaKey && !e.ctrlKey && !e.altKey && e.key !== 'Escape' && e.key !== 'Tab') {
+      const key = e.key.toLowerCase();
+
+      // Modifier chords first, so Ctrl+Z / Ctrl+Y never reach Pad Z or the piano
+      if (e.ctrlKey || e.metaKey || e.altKey) {
+        if ((e.ctrlKey || e.metaKey) && !e.altKey) {
+          if (key === 'z' && !e.shiftKey) {
+            e.preventDefault();
+            if (!e.repeat) handleUndo();
+          } else if ((key === 'z' && e.shiftKey) || key === 'y') {
+            e.preventDefault();
+            if (!e.repeat) handleRedo();
+          }
+        }
+        return;
+      }
+
+      // Space belongs to a focused form control (checkbox/radio/range/select/...): let it act natively
+      if (e.code === 'Space') {
+        const target = (e.target instanceof HTMLElement ? e.target : document.activeElement) as HTMLElement | null;
+        if (
+          target &&
+          (target.tagName === 'INPUT' ||
+            target.tagName === 'TEXTAREA' ||
+            target.tagName === 'SELECT' ||
+            target.isContentEditable ||
+            ['checkbox', 'radio', 'switch', 'slider', 'textbox', 'combobox', 'option', 'menuitemcheckbox'].includes(
+              target.getAttribute('role') ?? ''
+            ))
+        ) {
+          return;
+        }
+      }
+
+      if (e.repeat) {
+        // Keep held Space / Backspace from scrolling or navigating back
+        if (e.code === 'Space' || e.key === 'Backspace') e.preventDefault();
+        return;
+      }
+
+      if (chopTapRef.current && e.key !== 'Escape' && e.key !== 'Tab') {
         e.preventDefault();
         chopTapRef.current();
         return;
       }
 
-      if (e.code === 'Space') {
+      if (e.key === '?') {
         e.preventDefault();
-        ensureAudioReady();
-        setIsPlaying((p) => !p);
+        setShowShortcuts(true);
         return;
       }
 
-      const key = e.key.toLowerCase();
+      if (e.key === 'Backspace') {
+        e.preventDefault();
+        setEraseKeyHeld(true);
+        return;
+      }
+
+      if (e.code === 'Space') {
+        e.preventDefault();
+        // A focused button would also "click" on Space keyup: blur it so Space toggles transport once
+        const focused = document.activeElement as HTMLElement | null;
+        if (
+          focused &&
+          focused !== document.body &&
+          (focused.tagName === 'BUTTON' || ['button', 'tab'].includes(focused.getAttribute('role') ?? ''))
+        ) {
+          focused.blur();
+        }
+        handleTogglePlay();
+        return;
+      }
+
+      if (key === 'm') {
+        e.preventDefault();
+        setPerformMode((m) => (m === 'mute' ? 'drums' : 'mute'));
+        return;
+      }
 
       if (keyFocus === 'pads') {
         const padIdx = PAD_KEYBOARD_SHORTCUTS[key];
@@ -2195,6 +3464,10 @@ export default function App() {
     };
 
     const onKeyUp = (e: KeyboardEvent) => {
+      if (e.key === 'Backspace') {
+        setEraseKeyHeld(false);
+        return;
+      }
       const key = e.key.toLowerCase();
       if (keyFocus === 'pads') {
         const padIdx = PAD_KEYBOARD_SHORTCUTS[key];
@@ -2207,13 +3480,37 @@ export default function App() {
       }
     };
 
+    // Keys released while the window is unfocused never send keyup: drop every held state
+    const onBlur = () => {
+      setEraseKeyHeld(false);
+      erasingPadsRef.current.clear();
+      for (const id of noteRepeatTimersRef.current.values()) window.clearInterval(id);
+      noteRepeatTimersRef.current.clear();
+      for (const notes of activeChordPadRef.current.values()) notes.forEach((n) => triggerNoteOff(n));
+      activeChordPadRef.current.clear();
+    };
+
     window.addEventListener('keydown', onKeyDown);
     window.addEventListener('keyup', onKeyUp);
+    window.addEventListener('blur', onBlur);
     return () => {
       window.removeEventListener('keydown', onKeyDown);
       window.removeEventListener('keyup', onKeyUp);
+      window.removeEventListener('blur', onBlur);
     };
-  }, [baseOctave, ensureAudioReady, fullLevel, halfLevel, handlePadDown, handlePadUp, keyFocus, triggerNoteOff, triggerNoteOn]);
+  }, [
+    baseOctave,
+    fullLevel,
+    halfLevel,
+    handlePadDown,
+    handlePadUp,
+    handleRedo,
+    handleTogglePlay,
+    handleUndo,
+    keyFocus,
+    triggerNoteOff,
+    triggerNoteOn,
+  ]);
 
   // -------------------------
   // TAP TEMPO & Q-LINK DEFINITIONS
@@ -2489,23 +3786,10 @@ export default function App() {
         currentStep={currentStep}
         meterLevel={meterLevel}
         midiStatus={midiStatus}
-        onTogglePlay={() => {
-          ensureAudioReady();
-          setIsPlaying((p) => !p);
-        }}
+        onTogglePlay={handleTogglePlay}
         onStop={stopSequencer}
-        onToggleRecord={() => {
-          ensureAudioReady();
-          setIsRecording((r) => {
-            const next = !r;
-            if (next && !isPlaying) setIsPlaying(true);
-            return next;
-          });
-        }}
-        onToggleOverdub={() => {
-          ensureAudioReady();
-          setIsOverdub((o) => !o);
-        }}
+        onToggleRecord={handleToggleRecord}
+        onToggleOverdub={handleToggleOverdub}
         onToggleMetronome={() => setMetronomeOn((m) => !m)}
         onTapTempo={handleTapTempo}
         onBpmChange={(nextBpm) => setBpm(nextBpm)}
@@ -2517,7 +3801,26 @@ export default function App() {
         masterRecStartOnBar={masterRecStartOnBar}
         onToggleMasterRecording={handleToggleMasterRecording}
         onMasterRecStartOnBarChange={setMasterRecStartOnBar}
+        canUndo={historyCounts.undo > 0}
+        canRedo={historyCounts.redo > 0}
+        undoSteps={historyCounts.undo}
+        redoSteps={historyCounts.redo}
+        onUndo={handleUndo}
+        onRedo={handleRedo}
+        eraseActive={eraseActive}
+        onToggleErase={() => setEraseToggled((v) => !v)}
+        countInBars={countInBars}
+        onCountInBarsChange={setCountInBars}
+        countInBeat={countInBeat}
+        projectName={projectName}
+        saveStatus={saveStatus}
+        onSaveProjectFile={handleSaveProjectFile}
+        onLoadProjectFile={(file) => void handleLoadProjectFile(file)}
+        onNewProject={() => void handleNewProject()}
+        onOpenHelp={() => setShowShortcuts(true)}
       />
+
+      <ShortcutsModal open={showShortcuts} onClose={() => setShowShortcuts(false)} />
 
       {/* Main Hardware Workstation Chassis */}
       <main className="flex-1 max-w-[1440px] w-full mx-auto px-4 py-3 flex flex-col gap-3">
@@ -2591,6 +3894,14 @@ export default function App() {
               onToggleChordStepRec={handleToggleChordStepRec}
               onPadDown={handlePadDown}
               onPadUp={handlePadUp}
+              mutedPadCount={mutedPadCount}
+              onTogglePadMute={handleTogglePadMute}
+              onUnmuteAll={handleUnmuteAll}
+              onCopyPad={handleCopyPad}
+              onSwapPads={handleSwapPads}
+              onResetPad={handleResetPad}
+              eraseActive={eraseActive}
+              onErasePadTrack={handleErasePadTrack}
             />
           </div>
 
@@ -2599,6 +3910,11 @@ export default function App() {
             aria-label="MPC Touchscreen Display"
             className="lg:col-span-6 xl:col-span-6 bg-[#131722] border border-[#232938] rounded-lg p-4 flex flex-col"
           >
+            <ErrorBoundary
+              key={activeScreen}
+              variant="screen"
+              label={navItems.find((item) => item.id === activeScreen)?.label}
+            >
             {activeScreen === 'sampler' && (
               <SampleEditorScreen
                 pad={selectedPadConfig}
@@ -2623,8 +3939,18 @@ export default function App() {
                 onNormalize={() => {
                   ensureAudioReady();
                   mpcAudio.ensurePadBuffer(selectedPadConfig);
-                  mpcAudio.normalizePadBuffer(selectedPadConfig.id);
+                  const normalized = mpcAudio.normalizePadBuffer(selectedPadConfig.id);
+                  if (!normalized) {
+                    notify(`Could not normalize ${selectedPadConfig.name}: audio is not ready.`, 'error');
+                    return;
+                  }
+                  // A normalized factory sound is no longer reproducible from its recipe: store its audio
+                  if (!selectedPadConfig.hasCustomSample) {
+                    handleUpdatePad(selectedPadConfig.id, { hasCustomSample: true });
+                  }
                   setBufferRevision((r) => r + 1);
+                  setProjectAudioRev((r) => r + 1);
+                  commitHistory();
                   notify(`Normalized ${selectedPadConfig.name}.`, 'success');
                 }}
                 onSliceToBankC={handleSliceToBankC}
@@ -2633,6 +3959,7 @@ export default function App() {
                 onSendChopFlipToSequencer={handleSendChopFlipToSequencer}
                 onBounceChopFlipToBankD={handleBounceChopFlipToBankD}
                 onExportChopFlipWav={handleExportChopFlipWav}
+                onDetectRootNote={handleDetectRootNote}
               />
             )}
 
@@ -2692,6 +4019,7 @@ export default function App() {
                   setSequences((prev) => [...prev, blank]);
                   setActiveSeqIndex(nextIdx);
                   setCurrentStep(0);
+                  commitHistory();
                   notify(`Created new blank sequence "${blank.name}" (1 Bar).`, 'success');
                 }}
                 onSetSequenceBars={(bars) => {
@@ -2700,6 +4028,7 @@ export default function App() {
                       idx === activeSeqIndex ? setSequenceBarLength(seq, bars) : seq
                     )
                   );
+                  commitHistory();
                   notify(`Sequence length set to ${bars} ${bars === 1 ? 'Bar' : 'Bars'} (${bars * 16} steps).`, 'info');
                 }}
                 onDoubleSequenceLength={() => {
@@ -2710,6 +4039,7 @@ export default function App() {
                       idx === activeSeqIndex ? doubleSequenceLength(seq) : seq
                     )
                   );
+                  commitHistory();
                   notify(`Doubled sequence length to ${nextBars} Bars (${nextBars * 16} steps).`, 'success');
                 }}
                 onToggleStep={(trackId, stepIdx) => {
@@ -2728,6 +4058,7 @@ export default function App() {
                       };
                     })
                   );
+                  commitHistory();
                 }}
                 onToggleTrackMute={(trackId) => {
                   setSequences((prev) =>
@@ -2769,6 +4100,7 @@ export default function App() {
                       };
                     })
                   );
+                  commitHistory();
                 }}
                 onClearPattern={() => {
                   setSequences((prev) =>
@@ -2791,12 +4123,14 @@ export default function App() {
                   );
                   setChordStepCursor(0);
                   chordStepCursorRef.current = 0;
+                  commitHistory();
                   notify('Cleared all steps in current sequence.', 'info');
                 }}
                 liveLayers={liveLayers}
                 stackStep={stackStep}
                 onReorderSongBlock={(fromIdx, toIdx) => {
                   setSongBlocks((prev) => reorderSongBlocks(prev, fromIdx, toIdx));
+                  commitHistory();
                 }}
                 onToggleLiveLayer={(seqId) => {
                   setLiveLayers((prev) => toggleLayerSlot(prev, seqId));
@@ -2820,6 +4154,7 @@ export default function App() {
                   setSequences((prev) => [...prev, merged]);
                   setActiveSeqIndex(nextIdx);
                   setLiveLayers([]);
+                  commitHistory();
                   notify(
                     `Merged ${stack.length} sequences into "${merged.name}" (${merged.tracks.length} tracks). Originals kept.`,
                     'success'
@@ -2831,6 +4166,7 @@ export default function App() {
                       b.id === blockId ? { ...b, layers: toggleLayerSlot(b.layers, seqId) } : b
                     )
                   );
+                  commitHistory();
                 }}
                 onUpdateSongBlockLayer={(blockId, seqId, changes) => {
                   setSongBlocks((prev) =>
@@ -2838,6 +4174,7 @@ export default function App() {
                       b.id === blockId ? { ...b, layers: updateLayerSlot(b.layers, seqId, changes) } : b
                     )
                   );
+                  commitHistory(`song-layer:${blockId}:${seqId}`, 800);
                 }}
                 onToggleSongPlay={handleToggleSongPlay}
                 onAddSongBlock={(seqId) => {
@@ -2852,11 +4189,13 @@ export default function App() {
                       ...(layers.length > 0 ? { layers } : {}),
                     },
                   ]);
+                  commitHistory();
                 }}
                 onUpdateSongBlock={(blockId, patchObj) => {
                   setSongBlocks((prev) =>
                     prev.map((b) => (b.id === blockId ? { ...b, ...patchObj } : b))
                   );
+                  commitHistory(`song-block:${blockId}`, 800);
                 }}
                 onMoveSongBlock={(blockId, dir) => {
                   setSongBlocks((prev) => {
@@ -2869,9 +4208,11 @@ export default function App() {
                     next.splice(target, 0, item);
                     return next;
                   });
+                  commitHistory();
                 }}
                 onRemoveSongBlock={(blockId) => {
                   setSongBlocks((prev) => prev.filter((b) => b.id !== blockId));
+                  commitHistory();
                 }}
                 onAuditionTrack={(trackId) => {
                   ensureAudioReady();
@@ -2900,6 +4241,9 @@ export default function App() {
 
             {activeScreen === 'synth' && (
               <SynthAiScreen
+                selectedPadId={selectedPadId}
+                isBouncingToPads={isBouncingSynthToPads}
+                onBounceSynthToPads={handleBounceSynthToPads}
                 patch={patch}
                 aiEngineMode={aiEngineMode}
                 isDesigning={isDesigning}
@@ -3026,6 +4370,7 @@ export default function App() {
                 onReset={handlePerformReset}
               />
             )}
+            </ErrorBoundary>
           </section>
 
           {/* Right: 4 Assignable Q-Link Hardware Encoders */}
@@ -3052,7 +4397,10 @@ export default function App() {
           onModWheelChange={(norm) => {
             setModWheel(norm);
             const cutoff = Math.round(180 + norm * norm * 10500);
-            applyNewPatch({ ...patch, filter: { ...patch.filter, frequency: cutoff } });
+            // Mod wheel is a performance controller: it moves the filter without undo steps
+            const next = sanitizePatch({ ...patch, filter: { ...patch.filter, frequency: cutoff } });
+            setPatch(next);
+            mpcAudio.applyPatch(next);
           }}
           onNoteOn={(n, v) => triggerNoteOn(n, v)}
           onNoteOff={triggerNoteOff}

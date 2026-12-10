@@ -152,7 +152,127 @@ export const PRESET_PATCHES: Record<string, SynthPatch> = {
     filter: { type: 'lowpass', frequency: 950, Q: 3.4, envOctaves: 1.6, envAttack: 0.5, envDecay: 1.2 },
     effects: { chorus: 0.68, delay: 0.35, delayTime: 0.36, reverb: 0.88, distortion: 0.05 },
   },
+  electronight: {
+    name: 'Electronight',
+    description: 'Retrowave, dark synthwave, and cyber trance neon supersaw lead.',
+    oscillator: { type: 'fatsawtooth', spread: 32 },
+    envelope: { attack: 0.015, decay: 0.42, sustain: 0.65, release: 0.85 },
+    filter: { type: 'lowpass', frequency: 920, Q: 3.6, envOctaves: 3.1, envAttack: 0.015, envDecay: 0.48 },
+    effects: { chorus: 0.68, delay: 0.42, delayTime: 0.36, reverb: 0.58, distortion: 0.14 },
+  },
+  acidParty: {
+    name: 'Acid Party',
+    description: 'Future rave, electro house, techno, and acid big-room squelch.',
+    oscillator: { type: 'sawtooth', spread: 10 },
+    envelope: { attack: 0.006, decay: 0.28, sustain: 0.38, release: 0.18 },
+    filter: { type: 'lowpass', frequency: 260, Q: 10.5, envOctaves: 4.2, envAttack: 0.008, envDecay: 0.24 },
+    effects: { chorus: 0.18, delay: 0.24, delayTime: 0.24, reverb: 0.28, distortion: 0.46 },
+  },
+  aliveMau5: {
+    name: 'Alive Mau5',
+    description: 'Progressive house, electro pop, and Deadmau5-style detuned chord pluck.',
+    oscillator: { type: 'fatsawtooth', spread: 24 },
+    envelope: { attack: 0.008, decay: 0.34, sustain: 0.18, release: 0.45 },
+    filter: { type: 'lowpass', frequency: 420, Q: 1.8, envOctaves: 3.4, envAttack: 0.006, envDecay: 0.28 },
+    effects: { chorus: 0.48, delay: 0.36, delayTime: 0.34, reverb: 0.52, distortion: 0.05 },
+  },
+  angryMan: {
+    name: 'Angry Man',
+    description: 'Dubstep, neuro bass, and dark electro aggressive bandpass growl.',
+    oscillator: { type: 'fatsquare', spread: 42 },
+    envelope: { attack: 0.012, decay: 0.38, sustain: 0.78, release: 0.22 },
+    filter: { type: 'bandpass', frequency: 620, Q: 6.4, envOctaves: 3.2, envAttack: 0.035, envDecay: 0.36 },
+    effects: { chorus: 0.34, delay: 0.1, delayTime: 0.18, reverb: 0.16, distortion: 0.72 },
+  },
+  asperasHelix: {
+    name: 'Asperas Helix',
+    description: 'Melodic techno, progressive EDM, and cinematic electronica evolving synth.',
+    oscillator: { type: 'fatsawtooth', spread: 30 },
+    envelope: { attack: 0.03, decay: 0.65, sustain: 0.52, release: 1.45 },
+    filter: { type: 'lowpass', frequency: 680, Q: 4.2, envOctaves: 2.9, envAttack: 0.04, envDecay: 0.62 },
+    effects: { chorus: 0.56, delay: 0.52, delayTime: 0.38, reverb: 0.76, distortion: 0.12 },
+  },
+  blackAshes: {
+    name: 'Black Ashes',
+    description: 'Darkwave bass, techno, and industrial EDM gritty low-end synth.',
+    oscillator: { type: 'fatsawtooth', spread: 16 },
+    envelope: { attack: 0.008, decay: 0.32, sustain: 0.62, release: 0.26 },
+    filter: { type: 'lowpass', frequency: 340, Q: 5.2, envOctaves: 2.6, envAttack: 0.01, envDecay: 0.26 },
+    effects: { chorus: 0.22, delay: 0.14, delayTime: 0.26, reverb: 0.32, distortion: 0.54 },
+  },
+  brassCarnival: {
+    name: 'Brass Carnival',
+    description: 'Funk house, electro swing, and brass-driven EDM punchy horn stabs.',
+    oscillator: { type: 'fatsawtooth', spread: 20 },
+    envelope: { attack: 0.035, decay: 0.28, sustain: 0.68, release: 0.28 },
+    filter: { type: 'lowpass', frequency: 1150, Q: 3.1, envOctaves: 3.0, envAttack: 0.045, envDecay: 0.32 },
+    effects: { chorus: 0.38, delay: 0.12, delayTime: 0.24, reverb: 0.26, distortion: 0.18 },
+  },
+  brazilianFlow: {
+    name: 'Brazilian Flow',
+    description: 'Bass house, funk carioca, and tribal groove bouncy percussive sub-donk.',
+    oscillator: { type: 'fatsquare', spread: 12 },
+    envelope: { attack: 0.005, decay: 0.22, sustain: 0.24, release: 0.14 },
+    filter: { type: 'lowpass', frequency: 240, Q: 5.8, envOctaves: 3.9, envAttack: 0.005, envDecay: 0.16 },
+    effects: { chorus: 0.12, delay: 0.08, delayTime: 0.16, reverb: 0.1, distortion: 0.36 },
+  },
+  brokenBits: {
+    name: 'Broken Bits',
+    description: 'Glitch hop, IDM, and experimental bass resonant bit-crushed formant.',
+    oscillator: { type: 'square', spread: 28 },
+    envelope: { attack: 0.005, decay: 0.19, sustain: 0.35, release: 0.16 },
+    filter: { type: 'bandpass', frequency: 1450, Q: 8.2, envOctaves: 3.6, envAttack: 0.005, envDecay: 0.14 },
+    effects: { chorus: 0.26, delay: 0.32, delayTime: 0.11, reverb: 0.2, distortion: 0.62 },
+  },
+  catchMe: {
+    name: 'Catch Me',
+    description: 'Future bass, chill EDM, and popwave lush swelling supersaw chords.',
+    oscillator: { type: 'fatsawtooth', spread: 44 },
+    envelope: { attack: 0.055, decay: 0.55, sustain: 0.72, release: 0.95 },
+    filter: { type: 'lowpass', frequency: 1350, Q: 1.6, envOctaves: 2.8, envAttack: 0.09, envDecay: 0.58 },
+    effects: { chorus: 0.78, delay: 0.32, delayTime: 0.32, reverb: 0.68, distortion: 0.04 },
+  },
+  chasingCar: {
+    name: 'Chasing Car',
+    description: 'Progressive EDM, melodic house, and festival anthem soaring supersaw.',
+    oscillator: { type: 'fatsawtooth', spread: 50 },
+    envelope: { attack: 0.012, decay: 0.45, sustain: 0.82, release: 1.15 },
+    filter: { type: 'lowpass', frequency: 3400, Q: 1.9, envOctaves: 2.2, envAttack: 0.02, envDecay: 0.45 },
+    effects: { chorus: 0.82, delay: 0.44, delayTime: 0.36, reverb: 0.78, distortion: 0.1 },
+  },
+  coinSweeper: {
+    name: 'Coin Sweeper',
+    description: '8-bit EDM, chiptune, and electro pop groove crisp arcade square lead.',
+    oscillator: { type: 'square', spread: 4 },
+    envelope: { attack: 0.005, decay: 0.18, sustain: 0.48, release: 0.12 },
+    filter: { type: 'lowpass', frequency: 6400, Q: 2.2, envOctaves: 1.9, envAttack: 0.005, envDecay: 0.12 },
+    effects: { chorus: 0.08, delay: 0.28, delayTime: 0.14, reverb: 0.14, distortion: 0.16 },
+  },
 };
+
+const EDM_GENRE_MATCHERS: ReadonlyArray<readonly [key: string, genres: RegExp]> = [
+  ['electronight', /\b(retrowave|dark synthwave|cyber trance)\b/],
+  ['acidParty', /\b(future rave|electro house|acid big[ -]room)\b/],
+  ['aliveMau5', /\b(deadmau5|progressive house)\b/],
+  ['angryMan', /\b(dubstep|neuro bass|dark electro)\b/],
+  ['asperasHelix', /\b(melodic techno|cinematic electronica)\b/],
+  ['blackAshes', /\b(darkwave|industrial edm)\b/],
+  ['brassCarnival', /\b(funk house|electro swing)\b/],
+  ['brazilianFlow', /\b(bass house|funk carioca|tribal groove)\b/],
+  ['brokenBits', /\b(glitch hop|idm|experimental bass)\b/],
+  ['catchMe', /\b(future bass|chill edm|popwave)\b/],
+  ['chasingCar', /\b(melodic house|festival anthem)\b/],
+  ['coinSweeper', /\b(8-bit edm)\b/],
+];
+
+// An explicit patch name wins over any genre phrase elsewhere in the prompt.
+function findEdmPresetKey(prompt: string): string | undefined {
+  const match =
+    EDM_GENRE_MATCHERS.find(([key]) =>
+      new RegExp(`\\b${PRESET_PATCHES[key].name.toLowerCase()}\\b`).test(prompt),
+    ) ?? EDM_GENRE_MATCHERS.find(([, genres]) => genres.test(prompt));
+  return match?.[0];
+}
 
 const VALID_OSCS: OscWaveType[] = [
   'sine',
@@ -212,8 +332,9 @@ export function runOfflineSoundDesigner(promptText: string, currentPatch: SynthP
   const p = promptText.toLowerCase();
   let patch: SynthPatch = JSON.parse(JSON.stringify(currentPatch));
   let matchedBase = false;
+  const edmKey = findEdmPresetKey(p);
 
-  if (/\b(torus|aum|om|sacred|hexagon|mirror)\b/.test(p)) {
+  if(/\b(torus|aum|om|sacred|hexagon|mirror)\b/.test(p)) {
     patch = JSON.parse(JSON.stringify(PRESET_PATCHES.torusAum));
     matchedBase = true;
   } else if (/\b(grand piano lite|grand piano|indie chill|delicate scoring)\b/.test(p)) {
@@ -231,7 +352,11 @@ export function runOfflineSoundDesigner(promptText: string, currentPatch: SynthP
   } else if (/\b(rhodes basic|rhodes|neo-soul|jazz-hop|lounge keys)\b/.test(p)) {
     patch = JSON.parse(JSON.stringify(PRESET_PATCHES.rhodesBasic));
     matchedBase = true;
-  } else if (/\b(pad|ambient|strings|drone|dream|atmospheric|cinema)\b/.test(p)) {
+  } else if (edmKey) {
+    // Must precede the generic branches: "neuro bass", "melodic techno", etc. also hit those.
+    patch = JSON.parse(JSON.stringify(PRESET_PATCHES[edmKey]));
+    matchedBase = true;
+  } else if(/\b(pad|ambient|strings|drone|dream|atmospheric|cinema)\b/.test(p)) {
     patch = JSON.parse(JSON.stringify(PRESET_PATCHES.pad));
     matchedBase = true;
   } else if (/\b(bass|sub|acid|techno|808|reese)\b/.test(p)) {

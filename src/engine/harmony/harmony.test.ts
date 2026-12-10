@@ -96,8 +96,12 @@ test('voicing range and voice leading', () => {
 });
 
 test('arp patterns', () => {
-  assert.ok(ARP_PATTERNS.length >= 22);
+  assert.ok(ARP_PATTERNS.length >= 42);
   assert.equal(new Set(ARP_PATTERNS.map((p) => p.id)).size, ARP_PATTERNS.length);
+  assert.deepEqual(
+    [...new Set(ARP_PATTERNS.map((p) => p.category))].sort(),
+    ['Cinematic', 'Classic', 'Dance', 'Passages', 'Rhythmic', 'Strumming', 'Urban']
+  );
   const chords = [[48, 55, 60, 64, 71], [50, 57, 62, 65, 72]];
   const beats = [4, 4];
   for (const p of ARP_PATTERNS) {
@@ -116,6 +120,87 @@ test('arp patterns', () => {
     assert.deepEqual(generateArp(chords, beats, p, { seed: 5, humanize: 0.5 }), generateArp(chords, beats, p, { seed: 5, humanize: 0.5 }));
   }
   assert.ok(generateArp(chords, beats, ARP_PATTERNS[0], { seed: 1, rateOverride: 8, gate: 0.5 }).length > 0);
+});
+
+test('arp traversal engines', () => {
+  // Two octaves of a C triad: pool = 60 64 67 72 76 79.
+  const first = (id: string, count: number) =>
+    generateArp([[60, 64, 67]], [4], getArpPattern(id), { seed: 1 }).slice(0, count).map((n) => n.midi);
+  assert.deepEqual(first('weavingPassage', 12), [60, 64, 67, 64, 67, 72, 67, 72, 76, 72, 76, 79]);
+  assert.deepEqual(first('reverseCascade', 12), [79, 76, 72, 76, 72, 67, 72, 67, 64, 67, 64, 60]);
+  assert.deepEqual(first('octaveLeapfrog', 6), [60, 72, 64, 76, 67, 79]);
+  assert.deepEqual(first('infiniteSpiral', 11), [60, 79, 64, 76, 67, 72, 67, 76, 64, 79, 60]);
+  // Dyads a third apart in pool steps, each pair sounding together.
+  assert.deepEqual(first('divisiDyads', 8), [60, 67, 64, 72, 67, 76, 72, 79]);
+  // Tiny pools must not index out of range.
+  for (const p of ARP_PATTERNS) {
+    for (const chord of [[60], [60, 67]]) {
+      const notes = generateArp([chord], [4], p, { seed: 1, octavesOverride: 1 });
+      assert.ok(notes.length > 0, p.id);
+      for (const n of notes) assert.ok(chord.includes(n.midi), `${p.id} ${n.midi}`);
+    }
+  }
+});
+
+test('arp strum direction', () => {
+  const voiced = [[60, 64, 67]];
+  // Pitches of the nth hit in the order they sound.
+  const hit = (id: string, index: number) =>
+    generateArp(voiced, [4], getArpPattern(id), { seed: 1 })
+      .slice(index * 3, index * 3 + 3)
+      .map((n) => n.midi);
+  assert.deepEqual(hit('strumUp', 0), [60, 64, 67]);
+  assert.deepEqual(hit('strumDown', 0), [67, 64, 60]);
+  assert.deepEqual(hit('folkStrum', 0), [67, 64, 60]);
+  assert.deepEqual(hit('folkStrum', 1), [60, 64, 67]);
+  assert.deepEqual(hit('folkStrum', 2), [67, 64, 60]);
+});
+
+test('arp octaves override', () => {
+  const voiced = [[60, 64, 67]];
+  const top = (id: string, octavesOverride?: number) =>
+    Math.max(...generateArp(voiced, [4], getArpPattern(id), { seed: 1, octavesOverride }).map((n) => n.midi));
+  assert.equal(top('risingTide'), 67);
+  assert.equal(top('risingTide', 2), 79);
+  assert.equal(top('risingTide', 3), 91);
+  assert.equal(top('skylineClimb', 1), 67);
+  assert.equal(top('strumDown', 3), 67);
+});
+
+test('arp density thins off-beat hits only', () => {
+  const pat = getArpPattern('risingTide');
+  const voiced = [[60, 64, 67], [62, 65, 69]];
+  const full = generateArp(voiced, [4, 4], pat, { seed: 7, humanize: 0 });
+  assert.deepEqual(generateArp(voiced, [4, 4], pat, { seed: 7, density: 1 }), full);
+  const thin = generateArp(voiced, [4, 4], pat, { seed: 7, density: 0.25 });
+  assert.ok(thin.length < full.length, `${thin.length} vs ${full.length}`);
+  assert.deepEqual(thin, generateArp(voiced, [4, 4], pat, { seed: 7, density: 0.25 }));
+  const fullKeys = new Set(full.map((n) => JSON.stringify(n)));
+  for (const n of thin) assert.ok(fullKeys.has(JSON.stringify(n)));
+  for (let beat = 0; beat < 8; beat++) assert.ok(thin.some((n) => n.time === beat), `lost downbeat ${beat}`);
+  // 'upbeatStabs' over 1-beat chords has a single off-beat hit per chord, which must survive.
+  const many = Array.from({ length: 16 }, () => [60, 64, 67]);
+  const stabs = generateArp(many, many.map(() => 1), getArpPattern('upbeatStabs'), { seed: 3, density: 0.25 });
+  for (let c = 0; c < 16; c++) assert.ok(stabs.some((n) => n.time >= c && n.time < c + 1), `chord ${c} silent`);
+});
+
+test('arp rotate shifts rhythm and note cycle', () => {
+  const voiced = [[60, 64, 67]];
+  const run = (id: string, rotate: number) => generateArp(voiced, [4], getArpPattern(id), { seed: 1, rotate });
+  assert.deepEqual(run('risingTide', 1).slice(0, 3).map((n) => n.midi), [64, 67, 60]);
+  // '.X' rotated by one step moves the hit from the off-beat onto the beat.
+  assert.equal(run('upbeatStabs', 0)[0].time, 0.5);
+  assert.equal(run('upbeatStabs', 1)[0].time, 0);
+  for (const p of ARP_PATTERNS) {
+    for (const rotate of [1, 7, 15]) {
+      const notes = generateArp([[60, 64, 67], [62, 65, 69]], [4, 4], p, { seed: 2, rotate, humanize: 1, swing: 0.5 });
+      assert.ok(notes.length > 0, p.id);
+      for (const n of notes) {
+        const start = n.time < 4 ? 0 : 4;
+        assert.ok(n.duration > 0 && n.time >= 0 && n.time + n.duration <= start + 4 + 1e-9, `${p.id} rotate ${rotate}`);
+      }
+    }
+  }
 });
 
 test('bass', () => {

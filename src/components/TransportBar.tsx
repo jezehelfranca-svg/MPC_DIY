@@ -1,5 +1,53 @@
-import React from 'react';
-import { Play, Square, Circle, Volume2, VolumeX, OctagonX } from 'lucide-react';
+import React, { useRef } from 'react';
+import {
+  Play,
+  Square,
+  Circle,
+  Volume2,
+  VolumeX,
+  OctagonX,
+  Undo2,
+  Redo2,
+  Eraser,
+  Timer,
+  Save,
+  FolderOpen,
+  FilePlus,
+} from 'lucide-react';
+import { getCountInBeats, isCountInAccentBeat, type CountInBars } from '../engine/mpcWorkflows';
+
+export type ProjectSaveStatus = 'saved' | 'saving' | 'unsaved' | 'local-off';
+
+const SAVE_STATUS_BADGE: Record<ProjectSaveStatus, { label: string; className: string; title: string }> = {
+  saved: {
+    label: 'Saved',
+    className: 'bg-emerald-600/15 text-emerald-300 border-emerald-500/40',
+    title: 'Project autosaved to this browser',
+  },
+  saving: {
+    label: 'Saving...',
+    className: 'bg-sky-600/15 text-sky-300 border-sky-500/40 animate-pulse',
+    title: 'Saving project to this browser',
+  },
+  unsaved: {
+    label: 'Unsaved',
+    className: 'bg-amber-500/15 text-amber-300 border-amber-500/40',
+    title: 'Changes not yet saved',
+  },
+  'local-off': {
+    label: 'Local off',
+    className: 'bg-[#1c212e] text-[#8d98ae] border-[#2d3548]',
+    title: 'Browser storage unavailable: use Save .mpc.json to keep your work',
+  },
+};
+
+const COUNT_IN_LABEL: Record<CountInBars, string> = { 0: 'OFF', 1: '1 BAR', 2: '2 BAR' };
+const NEXT_COUNT_IN: Record<CountInBars, CountInBars> = { 0: 1, 1: 2, 2: 0 };
+
+const ERASE_TOOLTIP =
+  'Hold Backspace or toggle ERASE + hit pad while playing to clear hits; Shift+Click pad clears entire track';
+
+const stepsLabel = (n: number) => `${n} step${n === 1 ? '' : 's'}`;
 
 interface TransportBarProps {
   isPlaying: boolean;
@@ -26,6 +74,27 @@ interface TransportBarProps {
   masterRecStartOnBar: boolean;
   onToggleMasterRecording: () => void;
   onMasterRecStartOnBarChange: (v: boolean) => void;
+  // ── Edit history ──
+  canUndo?: boolean;
+  canRedo?: boolean;
+  undoSteps?: number;
+  redoSteps?: number;
+  onUndo?: () => void;
+  onRedo?: () => void;
+  // ── Erase / count-in ──
+  eraseActive?: boolean;
+  onToggleErase?: () => void;
+  countInBars?: CountInBars;
+  onCountInBarsChange?: (bars: CountInBars) => void;
+  /** 0-based pre-roll beat currently sounding, or null/undefined when not counting in. */
+  countInBeat?: number | null;
+  // ── Project ──
+  projectName?: string;
+  saveStatus?: ProjectSaveStatus;
+  onSaveProjectFile?: () => void;
+  onLoadProjectFile?: (file: File) => void;
+  onNewProject?: () => void;
+  onOpenHelp?: () => void;
 }
 
 export const TransportBar: React.FC<TransportBarProps> = ({
@@ -53,7 +122,32 @@ export const TransportBar: React.FC<TransportBarProps> = ({
   masterRecStartOnBar,
   onToggleMasterRecording,
   onMasterRecStartOnBarChange,
+  canUndo = false,
+  canRedo = false,
+  undoSteps = 0,
+  redoSteps = 0,
+  onUndo,
+  onRedo,
+  eraseActive = false,
+  onToggleErase,
+  countInBars = 0,
+  onCountInBarsChange,
+  countInBeat = null,
+  projectName = 'Untitled Project',
+  saveStatus = 'local-off',
+  onSaveProjectFile,
+  onLoadProjectFile,
+  onNewProject,
+  onOpenHelp,
 }) => {
+  const loadInputRef = useRef<HTMLInputElement>(null);
+  const countInTotal = getCountInBeats(countInBars);
+  const countingIn = countInBeat != null && countInTotal > 0 && countInBeat >= 0 && countInBeat < countInTotal;
+  const countAccent = countingIn && isCountInAccentBeat(countInBeat);
+  const badge = SAVE_STATUS_BADGE[saveStatus];
+  const secondaryBtn =
+    'px-2 py-1 rounded text-[11px] font-medium flex items-center gap-1 transition-colors whitespace-nowrap shrink-0 cursor-pointer bg-[#1c212e] hover:bg-[#252c3d] text-[#c7d0e0] border border-[#2d3548] disabled:opacity-40 disabled:cursor-not-allowed disabled:hover:bg-[#1c212e]';
+
   const recSecs = Math.floor(masterRecElapsedSec);
   const recClock = `${String(Math.floor(recSecs / 60)).padStart(2, '0')}:${String(recSecs % 60).padStart(2, '0')}`;
   const bar = Math.floor(currentStep / 16) + 1;
@@ -255,6 +349,165 @@ export const TransportBar: React.FC<TransportBarProps> = ({
           >
             <OctagonX className="w-3.5 h-3.5" />
             <span>Stop All</span>
+          </button>
+        </div>
+      </div>
+
+      {/* Second row: edit history, ERASE, COUNT-IN and project file controls */}
+      <div className="max-w-[1440px] mx-auto mt-2 pt-2 border-t border-[#1d2230] flex flex-wrap items-center justify-between gap-x-3 gap-y-2">
+        <div className="flex flex-wrap items-center gap-1.5 min-w-0">
+          <button
+            type="button"
+            onClick={onUndo}
+            disabled={!canUndo || !onUndo}
+            aria-label="Undo"
+            title={canUndo ? `Undo (${stepsLabel(undoSteps)} available)` : 'Nothing to undo'}
+            className={secondaryBtn}
+          >
+            <Undo2 className="w-3.5 h-3.5" />
+            <span>Undo</span>
+            {canUndo && undoSteps > 0 && (
+              <span className="font-mono text-[9px] text-[#7b869c] tabular-nums">{undoSteps}</span>
+            )}
+          </button>
+          <button
+            type="button"
+            onClick={onRedo}
+            disabled={!canRedo || !onRedo}
+            aria-label="Redo"
+            title={canRedo ? `Redo (${stepsLabel(redoSteps)} available)` : 'Nothing to redo'}
+            className={secondaryBtn}
+          >
+            <Redo2 className="w-3.5 h-3.5" />
+            <span>Redo</span>
+            {canRedo && redoSteps > 0 && (
+              <span className="font-mono text-[9px] text-[#7b869c] tabular-nums">{redoSteps}</span>
+            )}
+          </button>
+
+          <div className="h-5 w-px bg-[#232836] mx-0.5" aria-hidden="true" />
+
+          <button
+            type="button"
+            onClick={onToggleErase}
+            disabled={!onToggleErase}
+            aria-pressed={eraseActive}
+            title={ERASE_TOOLTIP}
+            className={`px-2 py-1 rounded text-[11px] font-semibold flex items-center gap-1 transition-colors whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed ${
+              eraseActive
+                ? 'bg-amber-500 text-slate-950 ring-1 ring-red-500 shadow-[0_0_10px_rgba(245,158,11,0.45)]'
+                : 'bg-[#1c212e] hover:bg-[#2b2418] text-amber-300 border border-[#3a3126]'
+            }`}
+          >
+            <Eraser className="w-3.5 h-3.5" />
+            <span>ERASE</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => onCountInBarsChange?.(NEXT_COUNT_IN[countInBars])}
+            disabled={!onCountInBarsChange}
+            aria-label={`Count-in: ${COUNT_IN_LABEL[countInBars]}`}
+            title="Count-in pre-roll before recording (click to cycle OFF / 1 BAR / 2 BAR)"
+            className={`px-2 py-1 rounded text-[11px] font-medium flex items-center gap-1 transition-colors whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed ${
+              countInBars > 0
+                ? 'bg-sky-500/15 text-sky-200 border border-sky-500/50'
+                : 'bg-[#1c212e] hover:bg-[#252c3d] text-[#9aa5ba] border border-[#2d3548]'
+            }`}
+          >
+            <Timer className="w-3.5 h-3.5" />
+            <span>Count-in</span>
+            <span className="font-mono text-[10px] font-semibold">{COUNT_IN_LABEL[countInBars]}</span>
+          </button>
+
+          {countingIn && (
+            <span
+              role="status"
+              aria-live="assertive"
+              data-testid="count-in-readout"
+              className={`px-2 py-1 rounded font-mono text-[11px] font-bold tabular-nums whitespace-nowrap shrink-0 border ${
+                countAccent
+                  ? 'bg-rose-600 text-white border-rose-400'
+                  : 'bg-[#090b10] text-amber-300 border-amber-500/50'
+              }`}
+            >
+              COUNT {countInBeat + 1}
+              <span className="font-normal opacity-70">/{countInTotal}</span>
+            </span>
+          )}
+        </div>
+
+        <div className="flex flex-wrap items-center gap-1.5 min-w-0" role="group" aria-label="Project">
+          <span
+            className="text-[11px] font-semibold text-[#dce2ee] truncate max-w-[10rem] sm:max-w-[16rem]"
+            title={projectName}
+          >
+            {projectName}
+          </span>
+          <span
+            role="status"
+            title={badge.title}
+            className={`px-1.5 py-0.5 rounded border font-mono text-[10px] whitespace-nowrap shrink-0 ${badge.className}`}
+          >
+            {badge.label}
+          </span>
+          <button
+            type="button"
+            onClick={onSaveProjectFile}
+            disabled={!onSaveProjectFile}
+            title="Download the project as a .mpc.json file"
+            className={secondaryBtn}
+          >
+            <Save className="w-3.5 h-3.5" />
+            <span>
+              Save <span className="hidden sm:inline font-mono">.mpc.json</span>
+            </span>
+          </button>
+          <button
+            type="button"
+            onClick={() => loadInputRef.current?.click()}
+            disabled={!onLoadProjectFile}
+            title="Load a project from a .mpc.json file"
+            className={secondaryBtn}
+          >
+            <FolderOpen className="w-3.5 h-3.5" />
+            <span>
+              Load <span className="hidden sm:inline font-mono">.mpc.json</span>
+            </span>
+          </button>
+          <input
+            ref={loadInputRef}
+            type="file"
+            accept=".json,.mpc.json,application/json"
+            className="hidden"
+            tabIndex={-1}
+            aria-hidden="true"
+            onChange={(e) => {
+              const file = e.target.files?.[0];
+              // Reset so picking the same file again still fires onChange.
+              e.target.value = '';
+              if (file) onLoadProjectFile?.(file);
+            }}
+          />
+          <button
+            type="button"
+            onClick={onNewProject}
+            disabled={!onNewProject}
+            title="Start a new empty project"
+            className={secondaryBtn}
+          >
+            <FilePlus className="w-3.5 h-3.5" />
+            <span>New</span>
+          </button>
+          <button
+            type="button"
+            onClick={onOpenHelp}
+            disabled={!onOpenHelp}
+            aria-label="Help and keyboard shortcuts"
+            title="Help & keyboard shortcuts"
+            className="w-7 h-7 rounded-full text-xs font-bold flex items-center justify-center shrink-0 cursor-pointer bg-[#1c212e] hover:bg-[#252c3d] text-[#c7d0e0] border border-[#2d3548] disabled:opacity-40 disabled:cursor-not-allowed"
+          >
+            ?
           </button>
         </div>
       </div>

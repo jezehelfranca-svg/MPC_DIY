@@ -66,6 +66,7 @@ export class LoopScheduler {
   constructor(
     private getContext: () => AudioContext | null,
     private getDestination: () => AudioNode | null,
+    private getDrumDestination?: () => AudioNode | null,
   ) {}
 
   setParts(parts: SchedulerPart[], loopBeats: number): void {
@@ -137,7 +138,8 @@ export class LoopScheduler {
     if (!g) {
       g = ctx.createGain();
       g.gain.value = p.muted ? 0 : clamp01(p.volume);
-      g.connect(dest);
+      const drumBus = p.part === 'drums' ? this.getDrumDestination?.() : null;
+      g.connect(drumBus ?? dest);
       this.partGains.set(p.part, g);
     }
     return g;
