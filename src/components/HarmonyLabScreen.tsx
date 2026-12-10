@@ -5,6 +5,8 @@ import {
   ARP_PATTERNS,
   BASS_STYLES,
   COLOR_TOKENS,
+  DRUM_MIDI,
+  DRUM_STYLES,
   EXTENSIONS,
   PITCH_NAMES_FLAT,
   PITCH_NAMES_SHARP,
@@ -16,6 +18,7 @@ import {
   diatonicChords,
   generateArp,
   generateBass,
+  generateDrums,
   generateProgression,
   getArpPattern,
   getStyle,
@@ -27,6 +30,7 @@ import {
   type BassStyle,
   type Chord,
   type ChordExtension,
+  type DrumStyleId,
   type InstrumentId,
   type NoteEvent,
   type PartId,
@@ -55,10 +59,26 @@ interface PartState {
 
 const BEAT_CYCLE = [1, 2, 4, 8];
 const MAX_CHORDS = 16;
-const PART_LABEL: Record<PartId, string> = { chords: 'Chords', arp: 'Arp', bass: 'Bass' };
-const PART_COLOR: Record<PartId, string> = { chords: '#f43f5e', arp: '#f59e0b', bass: '#38bdf8' };
-const PART_CHANNEL: Record<PartId, number> = { chords: 0, arp: 1, bass: 2 };
-const PART_IDS: PartId[] = ['chords', 'arp', 'bass'];
+const PART_LABEL: Record<PartId, string> = { chords: 'Chords', arp: 'Arp', bass: 'Bass', drums: 'Drums' };
+const PART_COLOR: Record<PartId, string> = { chords: '#f43f5e', arp: '#f59e0b', bass: '#38bdf8', drums: '#34d399' };
+/** Zero-based MIDI channels; 9 is the General MIDI drum channel (channel 10). */
+const PART_CHANNEL: Record<PartId, number> = { chords: 0, arp: 1, bass: 2, drums: 9 };
+const PART_IDS: PartId[] = ['chords', 'arp', 'bass', 'drums'];
+const MELODIC_PART_IDS: PartId[] = ['chords', 'arp', 'bass'];
+const INSTRUMENT_GROUPS = [
+  { group: 'classic', label: 'Classic' },
+  { group: 'edm', label: 'EDM & Electronic' },
+] as const;
+const DRUM_KIT_OPTIONS = INSTRUMENTS.filter((ins) => ins.group === 'drums');
+/** Piano roll drum lanes, top to bottom. */
+const DRUM_LANES = [
+  { label: 'OH', midi: DRUM_MIDI.openHat },
+  { label: 'CH', midi: DRUM_MIDI.closedHat },
+  { label: 'PRC', midi: DRUM_MIDI.rim },
+  { label: 'CLP', midi: DRUM_MIDI.clap },
+  { label: 'SNR', midi: DRUM_MIDI.snare },
+  { label: 'KCK', midi: DRUM_MIDI.kick },
+];
 
 const selectCls =
   'bg-[#0b0d12] border border-[#222836] rounded px-1.5 py-1 text-xs text-[#e8ecf4] focus:outline-none focus:border-rose-500 min-w-0';
@@ -110,13 +130,19 @@ export const HarmonyLabScreen: React.FC<HarmonyLabScreenProps> = ({ onNotify, en
   const [arpPatternId, setArpPatternId] = useState(ARP_PATTERNS[0].id);
   const [arpRate, setArpRate] = useState<number | null>(null);
   const [arpGate, setArpGate] = useState<number | null>(null);
+  const [arpOctaves, setArpOctaves] = useState<number | null>(null);
+  const [arpDensity, setArpDensity] = useState(1);
+  const [arpRotate, setArpRotate] = useState(0);
   const [swing, setSwing] = useState(0);
   const [humanize, setHumanize] = useState(0);
   const [bassStyle, setBassStyle] = useState<BassStyle>('sustain');
+  const [drumStyle, setDrumStyle] = useState<DrumStyleId>('boomBap');
+  const [drumPerc, setDrumPerc] = useState(true);
   const [parts, setParts] = useState<Record<PartId, PartState>>({
     chords: { on: true, instrument: 'pad', volume: 0.7 },
     arp: { on: true, instrument: 'pluck', volume: 0.6 },
     bass: { on: true, instrument: 'subBass', volume: 0.8 },
+    drums: { on: true, instrument: 'kitMpc808', volume: 0.78 },
   });
   const [playing, setPlaying] = useState(false);
   const [activeSlot, setActiveSlot] = useState(-1);
@@ -125,7 +151,8 @@ export const HarmonyLabScreen: React.FC<HarmonyLabScreenProps> = ({ onNotify, en
   if (!schedulerRef.current) {
     schedulerRef.current = new LoopScheduler(
       () => mpcAudio.ctx,
-      () => mpcAudio.getSynthInput()
+      () => mpcAudio.getSynthInput(),
+      () => mpcAudio.getDrumInput()
     );
   }
   const scheduler = schedulerRef.current;
@@ -164,19 +191,26 @@ export const HarmonyLabScreen: React.FC<HarmonyLabScreenProps> = ({ onNotify, en
       generateArp(voiced, beats, getArpPattern(arpPatternId), {
         rateOverride: arpRate ?? undefined,
         gate: arpGate ?? undefined,
+        octavesOverride: arpOctaves ?? undefined,
+        density: arpDensity,
+        rotate: arpRotate,
         swing,
         humanize,
         seed,
       }),
-    [voiced, beats, arpPatternId, arpRate, arpGate, swing, humanize, seed]
+    [voiced, beats, arpPatternId, arpRate, arpGate, arpOctaves, arpDensity, arpRotate, swing, humanize, seed]
   );
   const bassNotes: NoteEvent[] = useMemo(
     () => generateBass(chords, beats, bassStyle, { seed }),
     [chords, beats, bassStyle, seed]
   );
+  const drumNotes: NoteEvent[] = useMemo(
+    () => generateDrums(loopBeats, drumStyle, { swing, perc: drumPerc, seed }),
+    [loopBeats, drumStyle, swing, drumPerc, seed]
+  );
   const notesByPart: Record<PartId, NoteEvent[]> = useMemo(
-    () => ({ chords: chordNotes, arp: arpNotes, bass: bassNotes }),
-    [chordNotes, arpNotes, bassNotes]
+    () => ({ chords: chordNotes, arp: arpNotes, bass: bassNotes, drums: drumNotes }),
+    [chordNotes, arpNotes, bassNotes, drumNotes]
   );
 
   const diatonic = useMemo(() => diatonicChords(keyRootPc, scaleId, extension), [keyRootPc, scaleId, extension]);
@@ -721,7 +755,7 @@ export const HarmonyLabScreen: React.FC<HarmonyLabScreenProps> = ({ onNotify, en
       </div>
 
       {/* 5. Panels */}
-      <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
+      <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-4 gap-3">
         <div className={panelCls}>
           <span className={headCls}>Voicing</span>
           <label className={labelCls}>
@@ -786,6 +820,7 @@ export const HarmonyLabScreen: React.FC<HarmonyLabScreenProps> = ({ onNotify, en
                     onClick={() => {
                       setArpPatternId(p.id);
                       setArpGate(null);
+                      setArpOctaves(null);
                     }}
                     className={`px-1.5 py-0.5 rounded border border-[#222836] bg-[#141824] text-[11px] hover:border-amber-500/60 ${
                       arpPatternId === p.id ? 'border-amber-500 bg-amber-500/15 text-amber-200' : ''
@@ -821,6 +856,31 @@ export const HarmonyLabScreen: React.FC<HarmonyLabScreenProps> = ({ onNotify, en
             step={0.05}
             onChange={setArpGate}
           />
+          <label className={labelCls}>
+            Octaves
+            <select
+              className={selectCls}
+              value={arpOctaves ?? ''}
+              onChange={(e) => setArpOctaves(e.target.value ? Number(e.target.value) : null)}
+              aria-label="Arp octaves"
+            >
+              <option value="">{`Pattern (${arpPattern.octaves} oct)`}</option>
+              {[1, 2, 3].map((o) => (
+                <option key={o} value={o}>
+                  {o} oct
+                </option>
+              ))}
+            </select>
+          </label>
+          <Slider
+            label={`Density ${Math.round(arpDensity * 100)}%`}
+            value={arpDensity}
+            min={0.25}
+            max={1}
+            step={0.05}
+            onChange={setArpDensity}
+          />
+          <Slider label={`Rotate ${arpRotate} steps`} value={arpRotate} min={0} max={7} step={1} onChange={setArpRotate} />
           <Slider label={`Swing ${Math.round(swing * 100)}%`} value={swing} min={0} max={0.5} step={0.01} onChange={setSwing} />
           <Slider
             label={`Humanize ${Math.round(humanize * 100)}%`}
@@ -850,12 +910,43 @@ export const HarmonyLabScreen: React.FC<HarmonyLabScreenProps> = ({ onNotify, en
             </select>
           </label>
         </div>
+
+        <div className={panelCls}>
+          <span className={headCls}>Drums &amp; Perc</span>
+          <label className={labelCls}>
+            Beat
+            <select
+              className={selectCls}
+              value={drumStyle}
+              onChange={(e) => setDrumStyle(e.target.value as DrumStyleId)}
+              aria-label="Drum beat style"
+            >
+              {DRUM_STYLES.map((d) => (
+                <option key={d.id} value={d.id} title={d.description}>
+                  {d.name}
+                </option>
+              ))}
+            </select>
+          </label>
+          <button
+            type="button"
+            aria-pressed={drumPerc}
+            onClick={() => setDrumPerc((v) => !v)}
+            className={`${btnCls} self-start ${pressedCls(drumPerc)}`}
+          >
+            Perc
+          </button>
+          <p className="text-[11px] text-[#8e9ab0]">
+            {DRUM_STYLES.find((d) => d.id === drumStyle)?.description}
+          </p>
+          <p className="text-[10px] text-[#5d687e]">Drums follow the Swing slider in the Arpeggiator.</p>
+        </div>
       </div>
 
       {/* 6. Mixer */}
       <div className={panelCls}>
         <span className={headCls}>Parts</span>
-        <div className="grid grid-cols-1 md:grid-cols-3 gap-2">
+        <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-2">
           {PART_IDS.map((id) => (
             <div key={id} className="rounded border border-[#222836] bg-[#141824] p-2 flex flex-col gap-1.5">
               <div className="flex items-center gap-2">
@@ -886,11 +977,21 @@ export const HarmonyLabScreen: React.FC<HarmonyLabScreenProps> = ({ onNotify, en
                   onChange={(e) => setPart(id, { instrument: e.target.value as InstrumentId })}
                   aria-label={`${PART_LABEL[id]} instrument`}
                 >
-                  {INSTRUMENTS.map((ins) => (
-                    <option key={ins.id} value={ins.id} title={ins.description}>
-                      {ins.name}
-                    </option>
-                  ))}
+                  {id === 'drums'
+                    ? DRUM_KIT_OPTIONS.map((ins) => (
+                        <option key={ins.id} value={ins.id} title={ins.description}>
+                          {ins.name}
+                        </option>
+                      ))
+                    : INSTRUMENT_GROUPS.map(({ group, label }) => (
+                        <optgroup key={group} label={label}>
+                          {INSTRUMENTS.filter((ins) => ins.group === group).map((ins) => (
+                            <option key={ins.id} value={ins.id} title={ins.description}>
+                              {ins.name}
+                            </option>
+                          ))}
+                        </optgroup>
+                      ))}
                 </select>
               </label>
               <Slider
@@ -996,9 +1097,14 @@ const PianoRoll: React.FC<{
   starts: number[];
   playheadRef: React.MutableRefObject<SVGLineElement | null>;
 }> = ({ notesByPart, parts, loopBeats, chords, starts, playheadRef }) => {
-  const H = 180;
+  const MELODIC_H = 180;
   const TOP = 14;
-  const enabled = PART_IDS.filter((id) => parts[id].on);
+  const LANE_H = 11;
+  const showDrums = parts.drums.on;
+  const H = MELODIC_H + (showDrums ? DRUM_LANES.length * LANE_H + 4 : 0);
+  const drumTop = MELODIC_H + 4;
+  // Drum note numbers are kit pieces, not pitches, so they stay out of the melodic range.
+  const enabled = MELODIC_PART_IDS.filter((id) => parts[id].on);
   const all = enabled.flatMap((id) => notesByPart[id]);
   let lo = all.length ? Math.min(...all.map((n) => n.midi)) : 48;
   let hi = all.length ? Math.max(...all.map((n) => n.midi)) : 72;
@@ -1010,7 +1116,7 @@ const PianoRoll: React.FC<{
     hi = lo + 12;
   }
   const rows = hi - lo + 1;
-  const rowH = (H - TOP) / rows;
+  const rowH = (MELODIC_H - TOP) / rows;
   const L = Math.max(1, loopBeats);
   const pct = (b: number) => `${(b / L) * 100}%`;
   const y = (midi: number) => TOP + (hi - midi) * rowH;
@@ -1056,6 +1162,53 @@ const PianoRoll: React.FC<{
             fillOpacity={0.35 + 0.6 * n.velocity}
           />
         ))
+      )}
+      {showDrums && (
+        <g data-testid="harmony-piano-roll-drums" aria-label="Drums and percussion lanes">
+          <line x1="0%" x2="100%" y1={MELODIC_H + 2} y2={MELODIC_H + 2} stroke={PART_COLOR.drums} strokeOpacity={0.5} />
+          {DRUM_LANES.map((lane, row) => {
+            const laneY = drumTop + row * LANE_H;
+            return (
+              <g key={lane.label}>
+                <rect
+                  x="0%"
+                  width="100%"
+                  y={laneY}
+                  height={LANE_H}
+                  fill={PART_COLOR.drums}
+                  fillOpacity={row % 2 === 0 ? 0.07 : 0.025}
+                />
+                {notesByPart.drums
+                  .filter((n) => n.midi === lane.midi)
+                  .map((n, i) => (
+                    <rect
+                      key={i}
+                      x={pct(n.time)}
+                      width={pct(Math.max(0.05, n.duration))}
+                      y={laneY + 1.5}
+                      height={LANE_H - 3}
+                      rx={1.5}
+                      fill={PART_COLOR.drums}
+                      fillOpacity={0.35 + 0.6 * n.velocity}
+                    />
+                  ))}
+                {/* Drawn over the hits with a dark halo so it stays readable on beat 1. */}
+                <text
+                  x={3}
+                  y={laneY + LANE_H - 2.5}
+                  fontSize={8}
+                  fontWeight={600}
+                  fill="#e8ecf4"
+                  stroke="#0b0d12"
+                  strokeWidth={2.5}
+                  paintOrder="stroke"
+                >
+                  {lane.label}
+                </text>
+              </g>
+            );
+          })}
+        </g>
       )}
       <line ref={playheadRef} x1="0%" x2="0%" y1={0} y2={H} stroke="#ffffff" strokeWidth={1.5} />
     </svg>

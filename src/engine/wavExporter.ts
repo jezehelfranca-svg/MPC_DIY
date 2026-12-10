@@ -230,6 +230,156 @@ function cloneBufferForContext(ctx: BaseAudioContext, src: AudioBuffer, reverse:
   return dst;
 }
 
+/** Synth FX chain (distortion, delay, reverb) from `input` into `output`. */
+function connectOfflineSynthFx(
+  ctx: BaseAudioContext,
+  input: AudioNode,
+  output: AudioNode,
+  patch: SynthPatch
+): void {
+  const fxInput = ctx.createGain();
+  fxInput.gain.value = 1.0;
+
+  const distDry = ctx.createGain();
+  distDry.gain.value = 1.0;
+  const distWet = ctx.createGain();
+  distWet.gain.value = patch.effects.distortion > 0.01 ? 0.55 : 0;
+  const distShaper = ctx.createWaveShaper();
+  distShaper.curve = makeOfflineDistortionCurve(patch.effects.distortion);
+  distShaper.oversample = '2x';
+
+  input.connect(distDry);
+  distDry.connect(fxInput);
+  input.connect(distShaper);
+  distShaper.connect(distWet);
+  distWet.connect(fxInput);
+
+  fxInput.connect(output);
+
+  if (patch.effects.delay > 0.01) {
+    const delayNode = ctx.createDelay(1.5);
+    delayNode.delayTime.value = patch.effects.delayTime;
+    const fb = ctx.createGain();
+    fb.gain.value = 0.35;
+    const delayWet = ctx.createGain();
+    delayWet.gain.value = patch.effects.delay * 0.6;
+    fxInput.connect(delayNode);
+    delayNode.connect(fb);
+    fb.connect(delayNode);
+    delayNode.connect(delayWet);
+    delayWet.connect(output);
+  }
+
+  if (patch.effects.reverb > 0.01) {
+    const rev = ctx.createConvolver();
+    rev.buffer = createOfflineReverbImpulse(ctx, 1.8, 2.5);
+    const revWet = ctx.createGain();
+    revWet.gain.value = patch.effects.reverb * 0.72;
+    fxInput.connect(rev);
+    rev.connect(revWet);
+    revWet.connect(output);
+  }
+}
+
+/** One synth note: detuned oscillators -> filter octave envelope -> ADSR amp -> `output`. */
+function scheduleOfflineSynthVoice(
+  ctx: BaseAudioContext,
+  output: AudioNode,
+  patch: SynthPatch,
+  noteName: string,
+  startTime: number,
+  gateSec: number,
+  velocity: number
+): void {
+  const freq = noteNameToFreq(noteName);
+  const oscType = patch.oscillator.type;
+  const isFat = oscType.startsWith('fat');
+  const baseWave = (isFat ? oscType.replace('fat', '') : oscType) as OscillatorType;
+  const spread = patch.oscillator.spread || 18;
+  const detunes = isFat ? [-spread, 0, spread] : [0];
+
+  const filter = ctx.createBiquadFilter();
+  filter.type = patch.filter.type;
+  filter.Q.setValueAtTime(patch.filter.Q, startTime);
+
+  const baseCutoff = Math.max(80, Math.min(16000, patch.filter.frequency));
+  const peakCutoff = Math.min(18000, baseCutoff * Math.pow(2, patch.filter.envOctaves || 1.5));
+  const envAtk = Math.max(0.005, patch.filter.envAttack);
+  const envDec = Math.max(0.02, patch.filter.envDecay);
+
+  filter.frequency.setValueAtTime(baseCutoff, startTime);
+  filter.frequency.exponentialRampToValueAtTime(Math.max(baseCutoff + 1, peakCutoff), startTime + envAtk);
+  filter.frequency.exponentialRampToValueAtTime(baseCutoff, startTime + envAtk + envDec);
+
+  const ampGain = ctx.createGain();
+  const peakGain = (0.42 * velocity) / Math.sqrt(detunes.length);
+  const sustainGain = Math.max(0.0005, peakGain * Math.max(0.05, patch.envelope.sustain));
+  const attack = Math.max(0.005, patch.envelope.attack);
+  const decay = Math.max(0.02, patch.envelope.decay);
+  const release = Math.max(0.04, Math.min(0.6, patch.envelope.release));
+  const releaseStart = startTime + Math.max(attack + 0.02, gateSec);
+
+  ampGain.gain.setValueAtTime(0.0001, startTime);
+  ampGain.gain.linearRampToValueAtTime(peakGain, startTime + attack);
+  ampGain.gain.exponentialRampToValueAtTime(sustainGain, Math.min(releaseStart, startTime + attack + decay));
+  ampGain.gain.setValueAtTime(sustainGain, releaseStart);
+  ampGain.gain.exponentialRampToValueAtTime(0.0001, releaseStart + release);
+
+  filter.connect(ampGain);
+  ampGain.connect(output);
+
+  detunes.forEach((cents) => {
+    const osc = ctx.createOscillator();
+    osc.type = baseWave;
+    osc.frequency.setValueAtTime(freq, startTime);
+    if (cents !== 0) osc.detune.setValueAtTime(cents, startTime);
+    osc.connect(filter);
+    osc.start(startTime);
+    osc.stop(releaseStart + release + 0.03);
+  });
+}
+
+export interface RenderSynthNoteOptions {
+  patch: SynthPatch;
+  noteName: string;
+  holdSec?: number;
+  velocity?: number;
+  sampleRate?: number;
+}
+
+/**
+ * Offline-renders a single synth note (with its FX tail) into a stereo AudioBuffer,
+ * ready to drop onto a pad. No master bus processing: pad playback applies that.
+ */
+export async function renderSynthNoteToBuffer(options: RenderSynthNoteOptions): Promise<AudioBuffer> {
+  if (typeof window === 'undefined' || typeof OfflineAudioContext === 'undefined') {
+    throw new Error('Offline audio rendering is not supported in this browser.');
+  }
+
+  const { noteName, holdSec = 0.75, velocity = 0.9, sampleRate = 44100 } = options;
+  const cleanPatch = sanitizePatch(options.patch);
+  const tailSec = Math.min(
+    2.2,
+    Math.max(0.25, cleanPatch.envelope.release + (cleanPatch.effects.reverb > 0.05 ? 0.5 : 0.15))
+  );
+  const totalFrames = Math.ceil((holdSec + tailSec) * sampleRate);
+  const offlineCtx = new OfflineAudioContext(2, totalFrames, sampleRate);
+
+  const output = offlineCtx.createGain();
+  output.connect(offlineCtx.destination);
+
+  const synthBus = offlineCtx.createGain();
+  connectOfflineSynthFx(offlineCtx, synthBus, output, cleanPatch);
+  scheduleOfflineSynthVoice(offlineCtx, synthBus, cleanPatch, noteName, 0, holdSec, velocity);
+
+  // 5 ms fade that reaches zero on the last frame, so the sample never ends on a click
+  const lastFrameSec = (totalFrames - 1) / sampleRate;
+  output.gain.setValueAtTime(1, Math.max(0, lastFrameSec - 0.005));
+  output.gain.linearRampToValueAtTime(0, lastFrameSec);
+
+  return offlineCtx.startRendering();
+}
+
 export interface RenderSequenceWavOptions {
   sequence: SequencePattern;
   layers?: ResolvedLayer[]; // live layers that play together with the sequence
@@ -337,48 +487,7 @@ async function renderEventsToWavBlob(params: {
   const synthBus = offlineCtx.createGain();
   synthBus.gain.value = synthMuted ? 0 : synthVolume;
 
-  const fxInput = offlineCtx.createGain();
-  fxInput.gain.value = 1.0;
-
-  const distDry = offlineCtx.createGain();
-  distDry.gain.value = 1.0;
-  const distWet = offlineCtx.createGain();
-  distWet.gain.value = cleanPatch.effects.distortion > 0.01 ? 0.55 : 0;
-  const distShaper = offlineCtx.createWaveShaper();
-  distShaper.curve = makeOfflineDistortionCurve(cleanPatch.effects.distortion);
-  distShaper.oversample = '2x';
-
-  synthBus.connect(distDry);
-  distDry.connect(fxInput);
-  synthBus.connect(distShaper);
-  distShaper.connect(distWet);
-  distWet.connect(fxInput);
-
-  fxInput.connect(masterGain);
-
-  if (cleanPatch.effects.delay > 0.01) {
-    const delayNode = offlineCtx.createDelay(1.5);
-    delayNode.delayTime.value = cleanPatch.effects.delayTime;
-    const fb = offlineCtx.createGain();
-    fb.gain.value = 0.35;
-    const delayWet = offlineCtx.createGain();
-    delayWet.gain.value = cleanPatch.effects.delay * 0.6;
-    fxInput.connect(delayNode);
-    delayNode.connect(fb);
-    fb.connect(delayNode);
-    delayNode.connect(delayWet);
-    delayWet.connect(masterGain);
-  }
-
-  if (cleanPatch.effects.reverb > 0.01) {
-    const rev = offlineCtx.createConvolver();
-    rev.buffer = createOfflineReverbImpulse(offlineCtx, 1.8, 2.5);
-    const revWet = offlineCtx.createGain();
-    revWet.gain.value = cleanPatch.effects.reverb * 0.72;
-    fxInput.connect(rev);
-    rev.connect(revWet);
-    revWet.connect(masterGain);
-  }
+  connectOfflineSynthFx(offlineCtx, synthBus, masterGain, cleanPatch);
 
   // Pad buffer cache for this offline render
   const padBufferCache = new Map<string, AudioBuffer | null>();
@@ -395,59 +504,8 @@ async function renderEventsToWavBlob(params: {
   // Track active choke-group pad gains so closed hats / slices choke properly in offline bounce
   const chokeActive = new Map<number, { gain: GainNode; source: AudioBufferSourceNode }[]>();
 
-  const scheduleSynthNote = (
-    noteName: string,
-    startTime: number,
-    gateSec: number,
-    velocity: number
-  ) => {
-    const freq = noteNameToFreq(noteName);
-    const oscType = cleanPatch.oscillator.type;
-    const isFat = oscType.startsWith('fat');
-    const baseWave = (isFat ? oscType.replace('fat', '') : oscType) as OscillatorType;
-    const spread = cleanPatch.oscillator.spread || 18;
-    const detunes = isFat ? [-spread, 0, spread] : [0];
-
-    const filter = offlineCtx.createBiquadFilter();
-    filter.type = cleanPatch.filter.type;
-    filter.Q.setValueAtTime(cleanPatch.filter.Q, startTime);
-
-    const baseCutoff = Math.max(80, Math.min(16000, cleanPatch.filter.frequency));
-    const peakCutoff = Math.min(18000, baseCutoff * Math.pow(2, cleanPatch.filter.envOctaves || 1.5));
-    const envAtk = Math.max(0.005, cleanPatch.filter.envAttack);
-    const envDec = Math.max(0.02, cleanPatch.filter.envDecay);
-
-    filter.frequency.setValueAtTime(baseCutoff, startTime);
-    filter.frequency.exponentialRampToValueAtTime(Math.max(baseCutoff + 1, peakCutoff), startTime + envAtk);
-    filter.frequency.exponentialRampToValueAtTime(baseCutoff, startTime + envAtk + envDec);
-
-    const ampGain = offlineCtx.createGain();
-    const peakGain = (0.42 * velocity) / Math.sqrt(detunes.length);
-    const sustainGain = Math.max(0.0005, peakGain * Math.max(0.05, cleanPatch.envelope.sustain));
-    const attack = Math.max(0.005, cleanPatch.envelope.attack);
-    const decay = Math.max(0.02, cleanPatch.envelope.decay);
-    const release = Math.max(0.04, Math.min(0.6, cleanPatch.envelope.release));
-    const releaseStart = startTime + Math.max(attack + 0.02, gateSec);
-
-    ampGain.gain.setValueAtTime(0.0001, startTime);
-    ampGain.gain.linearRampToValueAtTime(peakGain, startTime + attack);
-    ampGain.gain.exponentialRampToValueAtTime(sustainGain, Math.min(releaseStart, startTime + attack + decay));
-    ampGain.gain.setValueAtTime(sustainGain, releaseStart);
-    ampGain.gain.exponentialRampToValueAtTime(0.0001, releaseStart + release);
-
-    filter.connect(ampGain);
-    ampGain.connect(synthBus);
-
-    detunes.forEach((cents) => {
-      const osc = offlineCtx.createOscillator();
-      osc.type = baseWave;
-      osc.frequency.setValueAtTime(freq, startTime);
-      if (cents !== 0) osc.detune.setValueAtTime(cents, startTime);
-      osc.connect(filter);
-      osc.start(startTime);
-      osc.stop(releaseStart + release + 0.03);
-    });
-  };
+  const scheduleSynthNote = (noteName: string, startTime: number, gateSec: number, velocity: number) =>
+    scheduleOfflineSynthVoice(offlineCtx, synthBus, cleanPatch, noteName, startTime, gateSec, velocity);
 
   for (const ev of events) {
     const seq = ev.sequence;

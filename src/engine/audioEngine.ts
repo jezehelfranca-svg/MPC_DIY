@@ -1,5 +1,6 @@
-import { noteNameToFreq, noteNameToMidi, semitonesToPlaybackRate } from './musicTheory';
+import { noteNameToFreq, semitonesToPlaybackRate } from './musicTheory';
 import { DEFAULT_PATCH, sanitizePatch, type SynthPatch } from './patchDesigner';
+import { getKeygroupSemitoneOffset } from './pitchDetect';
 import { getPreviewPadBuffer, synthesizePadBuffer } from './sampleFactory';
 import type { PadConfig } from './sequencerLogic';
 
@@ -53,6 +54,17 @@ export function encodePcmToWavDataUri(samples: Float32Array, sampleRate: number)
     binary += String.fromCharCode(...bytes.subarray(i, Math.min(bytes.length, i + chunk)));
   }
   return `data:audio/wav;base64,${btoa(binary)}`;
+}
+
+export interface PadPcmData {
+  sampleRate: number;
+  channels: Float32Array[];
+}
+
+/** Undo/redo snapshot of pad audio: live buffers plus PCM not yet hydrated into buffers. */
+export interface PadBufferSnapshot {
+  buffers: Map<string, AudioBuffer>;
+  pendingPcm: Map<string, PadPcmData>;
 }
 
 interface ActiveSynthVoice {
@@ -166,6 +178,8 @@ export class MpcAudioEngine {
   private keygroupVoices = new Map<string, ActivePadVoice>();
   private activePadVoices = new Set<ActivePadVoice>();
   private padBuffers = new Map<string, AudioBuffer>();
+  /** Decoded PCM waiting for an AudioContext (browsers without the AudioBuffer constructor). */
+  private pendingPadPcm = new Map<string, { sampleRate: number; channels: Float32Array[] }>();
   private reversedBufferCache = new WeakMap<AudioBuffer, AudioBuffer>();
   private aumDrone: AumDroneNodes | null = null;
   private pitchBendSemitones = 0;
@@ -351,6 +365,7 @@ export class MpcAudioEngine {
       };
 
       this.applyPatch(this.patch);
+      this.hydratePendingPadPcm();
     }
 
     // Wake up WebKit / iOS / Chromium audio hardware with a 1-sample silent trigger
@@ -520,6 +535,7 @@ export class MpcAudioEngine {
 
   public ensurePadBuffer(pad: PadConfig): AudioBuffer | null {
     if (!this.init() || !this.ctx) return null;
+    if (this.pendingPadPcm.size > 0) this.hydratePendingPadPcm();
     if (this.padBuffers.has(pad.id)) {
       return this.padBuffers.get(pad.id) || null;
     }
@@ -541,6 +557,175 @@ export class MpcAudioEngine {
 
   public getPadBuffer(padId: string): AudioBuffer | null {
     return this.padBuffers.get(padId) || null;
+  }
+
+  // -------------------------
+  // PAD BUFFER LIFECYCLE (undo/redo, project restore, pad utilities)
+  // -------------------------
+
+  /** Drops cached HTML5-fallback data URIs rendered for `padId`. */
+  private clearHtmlPadUris(padId: string): void {
+    const prefix = `${padId}:`;
+    for (const key of Array.from(this.htmlPadUriCache.keys())) {
+      if (key.startsWith(prefix)) this.htmlPadUriCache.delete(key);
+    }
+  }
+
+  private buildAudioBuffer(decoded: { sampleRate: number; channels: Float32Array[] }): AudioBuffer | null {
+    const numberOfChannels = decoded.channels.length;
+    const length = numberOfChannels > 0 ? Math.min(...decoded.channels.map((c) => c.length)) : 0;
+    if (numberOfChannels === 0 || length === 0 || !(decoded.sampleRate > 0)) return null;
+    let buffer: AudioBuffer | null = null;
+    try {
+      if (typeof AudioBuffer === 'function') {
+        buffer = new AudioBuffer({ length, numberOfChannels, sampleRate: decoded.sampleRate });
+      }
+    } catch (_) {
+      buffer = null;
+    }
+    if (!buffer && this.ctx) {
+      try {
+        buffer = this.ctx.createBuffer(numberOfChannels, length, decoded.sampleRate);
+      } catch (_) {
+        buffer = null;
+      }
+    }
+    if (!buffer) return null;
+    for (let ch = 0; ch < numberOfChannels; ch++) {
+      // getChannelData().set copies from any Float32Array (copyToChannel rejects shared buffers)
+      buffer.getChannelData(ch).set(decoded.channels[ch].subarray(0, length));
+    }
+    return buffer;
+  }
+
+  private hydratePendingPadPcm(): void {
+    if (this.pendingPadPcm.size === 0) return;
+    for (const [padId, decoded] of Array.from(this.pendingPadPcm)) {
+      const buffer = this.buildAudioBuffer(decoded);
+      if (!buffer) continue;
+      this.pendingPadPcm.delete(padId);
+      this.padBuffers.set(padId, buffer);
+      this.clearHtmlPadUris(padId);
+    }
+  }
+
+  /**
+   * Installs decoded PCM (project restore / .mpc.json import) as a pad buffer.
+   * Returns null when no AudioBuffer can be built yet; the PCM is then kept and
+   * hydrated by `init()` / `ensurePadBuffer()` once an AudioContext exists.
+   */
+  public setPadBufferFromPcm(
+    padId: string,
+    decoded: { sampleRate: number; channels: Float32Array[] }
+  ): AudioBuffer | null {
+    this.clearHtmlPadUris(padId);
+    const buffer = this.buildAudioBuffer(decoded);
+    if (buffer) {
+      this.pendingPadPcm.delete(padId);
+      this.padBuffers.set(padId, buffer);
+      return buffer;
+    }
+    this.padBuffers.delete(padId);
+    if (decoded.channels.length > 0 && decoded.sampleRate > 0) this.pendingPadPcm.set(padId, decoded);
+    return null;
+  }
+
+  /** Forgets a pad's buffer so it falls back to its built-in recipe sound. */
+  public clearPadBuffer(padId: string): void {
+    this.padBuffers.delete(padId);
+    this.pendingPadPcm.delete(padId);
+    this.clearHtmlPadUris(padId);
+  }
+
+  /** Forgets every pad buffer (New Project / project load). */
+  public resetPadBuffers(): void {
+    this.padBuffers.clear();
+    this.pendingPadPcm.clear();
+    this.htmlPadUriCache.clear();
+  }
+
+  /**
+   * Raw PCM for a pad: the live AudioBuffer when one exists, otherwise PCM still
+   * waiting for an AudioContext (restored/imported before audio was unlocked).
+   */
+  public exportPadAudioData(padId: string): PadPcmData | null {
+    const buffer = this.padBuffers.get(padId);
+    if (buffer && buffer.length > 0) {
+      const channels: Float32Array[] = [];
+      for (let ch = 0; ch < buffer.numberOfChannels; ch++) channels.push(buffer.getChannelData(ch));
+      return { sampleRate: buffer.sampleRate, channels };
+    }
+    const pending = this.pendingPadPcm.get(padId);
+    if (pending && pending.channels.length > 0 && pending.sampleRate > 0) return pending;
+    return null;
+  }
+
+  /**
+   * Shallow copy of the pad buffer state (AudioBuffers and pending PCM are shared,
+   * never cloned) so undo/redo keeps pads whose PCM is not hydrated yet.
+   */
+  public snapshotPadBuffers(): PadBufferSnapshot {
+    this.hydratePendingPadPcm();
+    return { buffers: new Map(this.padBuffers), pendingPcm: new Map(this.pendingPadPcm) };
+  }
+
+  public restorePadBuffers(snapshot: PadBufferSnapshot): void {
+    this.padBuffers = new Map(snapshot.buffers);
+    this.pendingPadPcm = new Map(snapshot.pendingPcm);
+    this.htmlPadUriCache.clear();
+    if (this.ctx && this.pendingPadPcm.size > 0) this.hydratePendingPadPcm();
+  }
+
+  /** Points `dstPadId` at the source pad's buffer (or clears it when the source has none). */
+  public copyPadBuffer(srcPadId: string, dstPadId: string): void {
+    if (srcPadId === dstPadId) return;
+    const src = this.padBuffers.get(srcPadId);
+    const pending = this.pendingPadPcm.get(srcPadId);
+    this.clearPadBuffer(dstPadId);
+    if (src) this.padBuffers.set(dstPadId, src);
+    else if (pending) this.pendingPadPcm.set(dstPadId, pending);
+  }
+
+  public swapPadBuffers(padAId: string, padBId: string): void {
+    if (padAId === padBId) return;
+    const swapIn = <T>(map: Map<string, T>) => {
+      const a = map.get(padAId);
+      const b = map.get(padBId);
+      if (b !== undefined) map.set(padAId, b);
+      else map.delete(padAId);
+      if (a !== undefined) map.set(padBId, a);
+      else map.delete(padBId);
+    };
+    swapIn(this.padBuffers);
+    swapIn(this.pendingPadPcm);
+    this.clearHtmlPadUris(padAId);
+    this.clearHtmlPadUris(padBId);
+  }
+
+  /**
+   * Fades out and stops every sounding or lookahead-scheduled voice of one pad
+   * (pad mute). Voices of other pads are untouched.
+   */
+  public stopPadVoices(padId: string): void {
+    if (!this.ctx) return;
+    const now = this.ctx.currentTime;
+    for (const active of Array.from(this.activePadVoices)) {
+      if (active.padId !== padId) continue;
+      try {
+        if (active.startAt !== undefined && active.startAt > now) {
+          active.gain.gain.cancelScheduledValues(0);
+          active.gain.gain.setValueAtTime(0, now);
+          active.source.stop(now);
+        } else {
+          fadeOutAt(active.gain.gain, now, 0.02);
+          active.source.stop(now + 0.03);
+        }
+      } catch (_) {}
+      this.activePadVoices.delete(active);
+      for (const [note, voice] of Array.from(this.keygroupVoices)) {
+        if (voice === active) this.keygroupVoices.delete(note);
+      }
+    }
   }
 
   public async decodeAudioFileToPad(padId: string, file: File): Promise<AudioBuffer> {
@@ -752,7 +937,7 @@ export class MpcAudioEngine {
   }
 
   public triggerKeygroupNote(pad: PadConfig, noteName: string, velocity = 0.85): void {
-    const semitoneOffset = noteNameToMidi(noteName) - 60; // C4 = root pitch
+    const semitoneOffset = getKeygroupSemitoneOffset(noteName, pad.rootNote); // unset keynote = C4
     this.triggerPad(pad, velocity, {
       tuneSemitones: pad.tune + semitoneOffset,
       keygroupNote: noteName,

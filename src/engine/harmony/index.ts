@@ -6,3 +6,4 @@ export * from './progressions';
 export * from './voicing';
 export * from './arpeggiator';
 export * from './bassline';
+export * from './drums';

@@ -9,10 +9,12 @@ import {
   Sparkles,
   Disc,
   Dices,
+  AudioLines,
 } from 'lucide-react';
 import {
   computeSampleSlices,
   computeTransientSlices,
+  PAD_ROOT_NOTE_OPTIONS,
   type PadConfig,
   type SampleSlice,
 } from '../engine/sequencerLogic';
@@ -50,6 +52,8 @@ interface SampleEditorScreenProps {
   onSendChopFlipToSequencer: (slices: SampleSlice[], slots: ChopSlot[]) => void;
   onBounceChopFlipToBankD: (slices: SampleSlice[], slots: ChopSlot[]) => void;
   onExportChopFlipWav: (slices: SampleSlice[], slots: ChopSlot[]) => void;
+  /** Auto-detects the pad's keynote from its trimmed buffer; the Detect button is disabled when absent. */
+  onDetectRootNote?: () => void;
 }
 
 export const SampleEditorScreen: React.FC<SampleEditorScreenProps> = ({
@@ -74,6 +78,7 @@ export const SampleEditorScreen: React.FC<SampleEditorScreenProps> = ({
   onSendChopFlipToSequencer,
   onBounceChopFlipToBankD,
   onExportChopFlipWav,
+  onDetectRootNote,
 }) => {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
@@ -762,6 +767,39 @@ export const SampleEditorScreen: React.FC<SampleEditorScreenProps> = ({
             <option value="oneshot">One-Shot</option>
             <option value="noteon">Note-On</option>
           </select>
+        </div>
+
+        <div className="col-span-2 bg-[#0d1018] border border-[#1f2533] rounded-md p-2.5 flex flex-col justify-between">
+          <div className="flex justify-between text-[11px] mb-1">
+            <label htmlFor="pad-root-note" className="text-[#96a2b8]">Keynote (Root)</label>
+            <span className="font-mono text-sky-300 tabular-nums">{pad.rootNote ?? 'C4*'}</span>
+          </div>
+          <div className="flex items-center gap-1.5">
+            <select
+              id="pad-root-note"
+              value={pad.rootNote ?? ''}
+              onChange={(e) => onUpdatePad(pad.id, { rootNote: e.target.value || undefined })}
+              className="min-w-0 flex-1 bg-[#141824] border border-[#2a3142] rounded px-2 py-1 text-xs text-[#e2e8f0] focus:outline-none focus:border-amber-400 cursor-pointer"
+            >
+              <option value="">Off (C4 default)</option>
+              {PAD_ROOT_NOTE_OPTIONS.map((note) => (
+                <option key={note} value={note}>
+                  {note}
+                </option>
+              ))}
+            </select>
+            <button
+              type="button"
+              onClick={() => onDetectRootNote?.()}
+              disabled={!onDetectRootNote}
+              title="Auto-detect the keynote from the trimmed sample"
+              aria-label="Detect keynote from sample"
+              className="shrink-0 flex items-center gap-1 rounded border border-sky-700/60 bg-sky-950/40 px-2 py-1 text-[11px] font-semibold text-sky-200 transition-colors hover:border-sky-400 hover:bg-sky-900/50 disabled:cursor-not-allowed disabled:opacity-40 disabled:hover:border-sky-700/60 disabled:hover:bg-sky-950/40"
+            >
+              <AudioLines size={12} aria-hidden="true" />
+              Detect
+            </button>
+          </div>
         </div>
       </div>
       )}

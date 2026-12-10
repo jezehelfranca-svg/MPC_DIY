@@ -10,7 +10,13 @@ import {
   pickArpNote,
   getSixteenLevelsOverride,
 } from './musicTheory';
-import { DEFAULT_PATCH, sanitizePatch, runOfflineSoundDesigner } from './patchDesigner';
+import {
+  DEFAULT_PATCH,
+  PRESET_PATCHES,
+  sanitizePatch,
+  runOfflineSoundDesigner,
+  type SynthPatch,
+} from './patchDesigner';
 import {
   getStepDurationMs,
   getSwingOffsetMs,
@@ -93,6 +99,53 @@ test('Offline sound designer generates structured clamped patches from prompts',
   assert.equal(sanitized.filter.frequency, 14000);
   assert.equal(sanitized.filter.Q, 0.5);
   assert.equal(sanitized.effects.reverb, 0.95);
+});
+
+test('EDM presets survive sanitizing and are selected by name or signature genre', () => {
+  const prompts: Record<string, string[]> = {
+    electronight: ['Electronight', 'retrowave', 'dark synthwave', 'cyber trance'],
+    acidParty: ['Acid Party', 'future rave', 'electro house', 'acid big room', 'acid big-room'],
+    aliveMau5: ['Alive Mau5', 'deadmau5', 'progressive house'],
+    angryMan: ['Angry Man', 'dubstep', 'neuro bass', 'dark electro'],
+    asperasHelix: ['Asperas Helix', 'melodic techno', 'cinematic electronica'],
+    blackAshes: ['Black Ashes', 'darkwave', 'industrial edm'],
+    brassCarnival: ['Brass Carnival', 'funk house', 'electro swing'],
+    brazilianFlow: ['Brazilian Flow', 'bass house', 'funk carioca', 'tribal groove'],
+    brokenBits: ['Broken Bits', 'glitch hop', 'idm', 'experimental bass'],
+    catchMe: ['Catch Me', 'future bass', 'chill edm', 'popwave'],
+    chasingCar: ['Chasing Car', 'melodic house', 'festival anthem'],
+    coinSweeper: ['Coin Sweeper', '8-bit edm'],
+  };
+  // Fields that tone words such as "dark" or "acid" never modify, so they identify the base preset.
+  const fingerprint = (patch: SynthPatch) => ({
+    oscillator: patch.oscillator,
+    decay: patch.envelope.decay,
+    sustain: patch.envelope.sustain,
+    filterType: patch.filter.type,
+    envOctaves: patch.filter.envOctaves,
+    distortion: patch.effects.distortion,
+  });
+
+  assert.equal(Object.keys(prompts).length, 12);
+  for (const [key, phrases] of Object.entries(prompts)) {
+    const preset = PRESET_PATCHES[key];
+    assert.ok(preset, `missing preset ${key}`);
+    assert.deepEqual(sanitizePatch(preset), preset, `${key} was altered by sanitizePatch`);
+    for (const phrase of phrases) {
+      const designed = runOfflineSoundDesigner(phrase, DEFAULT_PATCH);
+      assert.deepEqual(fingerprint(designed), fingerprint(preset), `"${phrase}" should select ${key}`);
+    }
+  }
+
+  // An explicit patch name beats another preset's genre phrase.
+  const named = runOfflineSoundDesigner('Chasing Car progressive house', DEFAULT_PATCH);
+  assert.deepEqual(fingerprint(named), fingerprint(PRESET_PATCHES.chasingCar));
+
+  // Generic prompts still resolve to the original base presets.
+  const genericBass = runOfflineSoundDesigner('Punchy dark acid synth bass with resonance', DEFAULT_PATCH);
+  assert.deepEqual(fingerprint(genericBass), fingerprint(PRESET_PATCHES.bass));
+  const genericLead = runOfflineSoundDesigner('Retro 8-bit square arcade lead', DEFAULT_PATCH);
+  assert.equal(genericLead.envelope.sustain, PRESET_PATCHES.lead.envelope.sustain);
 });
 
 test('MPC sequencer swing, note repeat, sample slicing, and quantize math', () => {

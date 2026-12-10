@@ -1,3 +1,5 @@
+import { midiNumberToNoteName } from './musicTheory';
+
 export type PadBankId = 'A' | 'B' | 'C' | 'D';
 export type PadTriggerMode = 'oneshot' | 'noteon';
 export type NoteRepeatDivision = '4n' | '8n' | '8t' | '16n' | '16t' | '32n';
@@ -31,6 +33,23 @@ export interface PadConfig {
   sourcePadId?: string; // If created via Slice from another pad
   release?: number; // optional fade-out (s) at the end of the played region (Chop Studio slices)
   chopSampleId?: string; // set when the pad plays a Chop Studio slice
+  rootNote?: string; // keynote of the sample ('C1'..'C6'); undefined = unset (keygroup assumes C4)
+}
+
+const ROOT_NOTE_MIN_MIDI = 24; // C1
+const ROOT_NOTE_MAX_MIDI = 84; // C6
+
+/** Chromatic keynote choices C1..C6 (61 notes, sharps as in musicTheory). */
+export const PAD_ROOT_NOTE_OPTIONS: readonly string[] = Object.freeze(
+  Array.from({ length: ROOT_NOTE_MAX_MIDI - ROOT_NOTE_MIN_MIDI + 1 }, (_, i) =>
+    midiNumberToNoteName(ROOT_NOTE_MIN_MIDI + i)
+  )
+);
+
+const ROOT_NOTE_SET: ReadonlySet<string> = new Set(PAD_ROOT_NOTE_OPTIONS);
+
+export function isValidRootNote(value: unknown): value is string {
+  return typeof value === 'string' && ROOT_NOTE_SET.has(value);
 }
 
 export interface SampleSlice {
@@ -749,9 +768,13 @@ function makePad(
   };
 }
 
+// Bass-note keynotes of sampleFactory's 'chordLoop' segments (Cmaj7, Dadd9, Bm7, Am7):
+// 16 slices span 4 equal segments, so slice i plays segment floor(i / 4).
+const CHORD_LOOP_SEGMENT_ROOTS = ['C4', 'D4', 'B3', 'A3'] as const;
+
 export function createDefaultPadConfigs(): Record<PadBankId, PadConfig[]> {
   const bankA: PadConfig[] = [
-    makePad('A', 0, '808 Sub Kick', 'KICK 808', 'kick808', 'rose', { gain: 1.0, chokeGroup: 2 }),
+    makePad('A', 0, '808 Sub Kick', 'KICK 808', 'kick808', 'rose', { gain: 1.0, chokeGroup: 2, rootNote: 'F#1' }),
     makePad('A', 1, 'MPC Punch Kick', 'KICK MPC', 'kickPunch', 'rose', { gain: 0.98 }),
     makePad('A', 2, 'Crisp Snare', 'SNARE', 'snareCrisp', 'amber', { gain: 0.95 }),
     makePad('A', 3, 'Vintage Clap', 'CLAP', 'clapVintage', 'amber', { gain: 0.9 }),
@@ -763,28 +786,28 @@ export function createDefaultPadConfigs(): Record<PadBankId, PadConfig[]> {
     makePad('A', 9, 'Mid Analog Tom', 'MID TOM', 'tomMid', 'emerald', { gain: 0.88 }),
     makePad('A', 10, '808 Cowbell', 'COWBELL', 'cowbell', 'emerald', { gain: 0.76 }),
     makePad('A', 11, 'Shimmer Crash', 'CRASH', 'crash', 'sky', { gain: 0.72 }),
-    makePad('A', 12, 'Rhodes Maj9 Chop', 'CHOP 1', 'chopRhodes1', 'violet', { chokeGroup: 3 }),
-    makePad('A', 13, 'Rhodes Min11 Chop', 'CHOP 2', 'chopRhodes2', 'violet', { chokeGroup: 3 }),
-    makePad('A', 14, 'Soul Brass Stab', 'BRASS', 'chopBrass', 'violet', { chokeGroup: 3 }),
-    makePad('A', 15, 'Sub Bass Drop', 'SUB 808', 'subDrop', 'rose', { chokeGroup: 2 }),
+    makePad('A', 12, 'Rhodes Maj9 Chop', 'CHOP 1', 'chopRhodes1', 'violet', { chokeGroup: 3, rootNote: 'C4' }),
+    makePad('A', 13, 'Rhodes Min11 Chop', 'CHOP 2', 'chopRhodes2', 'violet', { chokeGroup: 3, rootNote: 'A3' }),
+    makePad('A', 14, 'Soul Brass Stab', 'BRASS', 'chopBrass', 'violet', { chokeGroup: 3, rootNote: 'D4' }),
+    makePad('A', 15, 'Sub Bass Drop', 'SUB 808', 'subDrop', 'rose', { chokeGroup: 2, rootNote: 'A1' }),
   ];
 
   const bankB: PadConfig[] = [
     makePad('B', 0, 'Dusty Vinyl Kick', 'DUST KCK', 'kickDusty', 'rose'),
-    makePad('B', 1, 'Tape Boom Kick', 'TAPE KCK', 'kick808', 'rose', { tune: -2, filterCutoff: 4200 }),
+    makePad('B', 1, 'Tape Boom Kick', 'TAPE KCK', 'kick808', 'rose', { tune: -2, filterCutoff: 4200, rootNote: 'F#1' }),
     makePad('B', 2, 'Brush Snare', 'BRUSH SN', 'snareBrush', 'amber'),
     makePad('B', 3, 'Lo-Fi Snap', 'SNAP', 'clapVintage', 'amber', { tune: 4, filterCutoff: 5800 }),
     makePad('B', 4, 'Pedal Hat', 'PEDAL HH', 'hatClosed', 'sky', { tune: -3, chokeGroup: 1 }),
     makePad('B', 5, 'Sizzle Ride', 'RIDE', 'hatOpen', 'sky', { tune: 2, chokeGroup: 1 }),
     makePad('B', 6, 'Woodblock', 'WOOD', 'woodblock', 'emerald'),
     makePad('B', 7, 'Vinyl Crackle', 'VINYL', 'vinylCrackle', 'sky', { gain: 0.55 }),
-    makePad('B', 8, 'Lydian Bell C', 'BELL C', 'bellChop1', 'violet', { chokeGroup: 4 }),
-    makePad('B', 9, 'Lydian Bell F#', 'BELL F#', 'bellChop2', 'violet', { chokeGroup: 4 }),
-    makePad('B', 10, 'Tape Pad Swell', 'PAD SWL', 'padChop1', 'violet', { chokeGroup: 4 }),
-    makePad('B', 11, 'Warm Bass Pluck', 'BASS PLK', 'bassPluck', 'emerald', { chokeGroup: 2 }),
-    makePad('B', 12, 'Vocal Formant Ah', 'VOX AH', 'voxChop1', 'violet', { chokeGroup: 3 }),
-    makePad('B', 13, 'Vocal Formant Oh', 'VOX OH', 'voxChop2', 'violet', { chokeGroup: 3 }),
-    makePad('B', 14, 'Chord Loop Bar', 'CHORD LP', 'chordLoop', 'violet', { chokeGroup: 3 }),
+    makePad('B', 8, 'Lydian Bell C', 'BELL C', 'bellChop1', 'violet', { chokeGroup: 4, rootNote: 'C5' }),
+    makePad('B', 9, 'Lydian Bell F#', 'BELL F#', 'bellChop2', 'violet', { chokeGroup: 4, rootNote: 'F#4' }),
+    makePad('B', 10, 'Tape Pad Swell', 'PAD SWL', 'padChop1', 'violet', { chokeGroup: 4, rootNote: 'G3' }),
+    makePad('B', 11, 'Warm Bass Pluck', 'BASS PLK', 'bassPluck', 'emerald', { chokeGroup: 2, rootNote: 'A2' }),
+    makePad('B', 12, 'Vocal Formant Ah', 'VOX AH', 'voxChop1', 'violet', { chokeGroup: 3, rootNote: 'C4' }),
+    makePad('B', 13, 'Vocal Formant Oh', 'VOX OH', 'voxChop2', 'violet', { chokeGroup: 3, rootNote: 'A3' }),
+    makePad('B', 14, 'Chord Loop Bar', 'CHORD LP', 'chordLoop', 'violet', { chokeGroup: 3, rootNote: 'C4' }),
     makePad('B', 15, 'Breakbeat Loop', 'BREAK LP', 'breakLoop', 'amber', { chokeGroup: 4 }),
   ];
 
@@ -793,6 +816,7 @@ export function createDefaultPadConfigs(): Record<PadBankId, PadConfig[]> {
       startNorm: Number((i / 16).toFixed(4)),
       endNorm: Number(((i + 1) / 16).toFixed(4)),
       chokeGroup: 3,
+      rootNote: CHORD_LOOP_SEGMENT_ROOTS[Math.floor(i / 4)],
     })
   );
 
