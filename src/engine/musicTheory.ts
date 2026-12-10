@@ -1,5 +1,18 @@
 export type MirrorMode = 'off' | 'mirror' | 'dual';
-export type ArpPattern = 'up' | 'down' | 'updown' | 'random';
+export type ArpPattern =
+  | 'up'
+  | 'down'
+  | 'updown'
+  | 'downup'
+  | 'updownRepeat'
+  | 'converge'
+  | 'diverge'
+  | 'thumb'
+  | 'pinky'
+  | 'brokenThirds'
+  | 'stepBack'
+  | 'doubleTap'
+  | 'random';
 export type ArpRate = '4n' | '8n' | '16n';
 export type SixteenLevelsMode = 'tune' | 'velocity' | 'filter';
 
@@ -135,6 +148,9 @@ export function pickArpNote(pool: string[], cursor: number, pattern: ArpPattern,
   if (len === 0) return 'C4';
   if (len === 1) return pool[0];
 
+  if (pattern === 'random') {
+    return pool[Math.floor(rng() * len)];
+  }
   if (pattern === 'down') {
     return pool[len - 1 - (cursor % len)];
   }
@@ -144,8 +160,53 @@ export function pickArpNote(pool: string[], cursor: number, pattern: ArpPattern,
     const idx = pos < len ? pos : cycle - pos;
     return pool[idx];
   }
-  if (pattern === 'random') {
-    return pool[Math.floor(rng() * len)];
+  if (pattern === 'downup') {
+    const cycle = 2 * len - 2;
+    const pos = cursor % cycle;
+    const idx = pos < len ? len - 1 - pos : pos - (len - 1);
+    return pool[idx];
+  }
+  if (pattern === 'updownRepeat') {
+    const cycle = 2 * len;
+    const pos = cursor % cycle;
+    const idx = pos < len ? pos : cycle - 1 - pos;
+    return pool[idx];
+  }
+  if (pattern === 'converge' || pattern === 'diverge') {
+    const order: number[] = [];
+    let lo = 0;
+    let hi = len - 1;
+    while (lo <= hi) {
+      order.push(lo++);
+      if (lo <= hi) order.push(hi--);
+    }
+    if (pattern === 'diverge') order.reverse();
+    return pool[order[cursor % order.length]];
+  }
+  if (pattern === 'thumb') {
+    const order: number[] = [];
+    for (let i = 1; i < len; i++) order.push(0, i);
+    return pool[order[cursor % order.length]];
+  }
+  if (pattern === 'pinky') {
+    const order: number[] = [];
+    for (let i = 0; i < len - 1; i++) order.push(i, len - 1);
+    return pool[order[cursor % order.length]];
+  }
+  if (pattern === 'brokenThirds') {
+    if (len < 3) return pool[cursor % len];
+    const order: number[] = [];
+    for (let i = 0; i + 2 < len; i++) order.push(i, i + 2);
+    return pool[order[cursor % order.length]];
+  }
+  if (pattern === 'stepBack') {
+    if (len < 3) return pool[cursor % len];
+    const order: number[] = [];
+    for (let i = 0; i + 2 < len; i++) order.push(i, i + 1, i + 2);
+    return pool[order[cursor % order.length]];
+  }
+  if (pattern === 'doubleTap') {
+    return pool[Math.floor(cursor / 2) % len];
   }
   return pool[cursor % len];
 }

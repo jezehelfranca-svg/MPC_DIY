@@ -1,11 +1,11 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { Zap, Play, Copy, Check, Sparkles } from 'lucide-react';
 import {
-  PRESET_PATCHES,
   sanitizePatch,
   type OscWaveType,
   type SynthPatch,
 } from '../engine/patchDesigner';
+import { SoundDesignDropdown } from './SoundDesignDropdown';
 import type { ArpPattern, ArpRate, MirrorMode } from '../engine/musicTheory';
 import { mpcAudio } from '../engine/audioEngine';
 import type { PadBankId } from '../engine/sequencerLogic';
@@ -58,30 +58,6 @@ const STARTER_PROMPTS = [
   { label: '8-Bit Lead', prompt: 'Retro 8-bit square arcade lead' },
   { label: '+ Darker & Reverb', prompt: 'Make it darker and softer with more reverb' },
   { label: '+ Brighter & Punchy', prompt: 'Make it brighter and punchier' },
-];
-
-const KEYS_PRESETS = [
-  { key: 'grandPianoLite', label: 'Grand Piano Lite' },
-  { key: 'pianomix', label: 'Pianomix' },
-  { key: 'pianopad', label: 'Pianopad' },
-  { key: 'rhodesBasic', label: 'Rhodes Basic' },
-  { key: 'rhodesMk1', label: 'Rhodes MK1' },
-  { key: 'torusAum', label: 'Torus AUM Drone' },
-];
-
-const EDM_PRESETS = [
-  { key: 'electronight', label: 'Electronight', genres: 'Retrowave · Dark Synthwave · Cyber Trance' },
-  { key: 'acidParty', label: 'Acid Party', genres: 'Future Rave · Electro House · Techno · Acid Big Room' },
-  { key: 'aliveMau5', label: 'Alive Mau5', genres: 'Progressive House · Electro Pop · Deadmau5-style' },
-  { key: 'angryMan', label: 'Angry Man', genres: 'Dubstep · Neuro Bass · Dark Electro' },
-  { key: 'asperasHelix', label: 'Asperas Helix', genres: 'Melodic Techno · Progressive EDM · Cinematic Electronica' },
-  { key: 'blackAshes', label: 'Black Ashes', genres: 'Darkwave Bass · Techno · Industrial EDM' },
-  { key: 'brassCarnival', label: 'Brass Carnival', genres: 'Funk House · Electro Swing · Brass EDM' },
-  { key: 'brazilianFlow', label: 'Brazilian Flow', genres: 'Bass House · Funk Carioca · Tribal Groove' },
-  { key: 'brokenBits', label: 'Broken Bits', genres: 'Glitch Hop · IDM · Experimental Bass' },
-  { key: 'catchMe', label: 'Catch Me', genres: 'Future Bass · Chill EDM · Popwave' },
-  { key: 'chasingCar', label: 'Chasing Car', genres: 'Progressive EDM · Melodic House · Festival Anthem' },
-  { key: 'coinSweeper', label: 'Coin Sweeper', genres: '8-Bit EDM · Chiptune · Electro Pop' },
 ];
 
 const BOUNCE_OCTAVES = [2, 3, 4];
@@ -295,7 +271,7 @@ export const SynthAiScreen: React.FC<SynthAiScreenProps> = ({
         </button>
       </form>
 
-      {/* Starter Chips & Piano/Rhodes Presets */}
+      {/* Starter Prompt Chips & Full Sound Design Library Dropdown */}
       <div className="flex flex-col gap-2">
         <div className="flex flex-wrap gap-1.5">
           {STARTER_PROMPTS.map((chip) => (
@@ -313,48 +289,12 @@ export const SynthAiScreen: React.FC<SynthAiScreenProps> = ({
           ))}
         </div>
 
-        <div className="flex flex-wrap items-center gap-1.5 pt-1 border-t border-[#1e2432]">
-          <span className="text-[11px] font-medium text-[#8b96ac] mr-1">Keys &amp; Rhodes:</span>
-          {KEYS_PRESETS.map((pr) => {
-            const isActive = PRESET_PATCHES[pr.key]?.name === patch.name;
-            return (
-              <button
-                key={pr.key}
-                type="button"
-                onClick={() => onLoadPreset(pr.key)}
-                className={`px-2.5 py-1 rounded text-[11px] font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
-                  isActive
-                    ? 'bg-amber-500 text-slate-950 font-semibold'
-                    : 'bg-[#191d28] hover:bg-[#242a3a] border border-amber-500/25 text-amber-200'
-                }`}
-              >
-                {pr.label}
-              </button>
-            );
-          })}
-        </div>
-
-        <div className="flex flex-wrap items-center gap-1.5 pt-1 border-t border-[#1e2432]">
-          <span className="text-[11px] font-medium text-[#8b96ac] mr-1">EDM &amp; Electronic:</span>
-          {EDM_PRESETS.map((pr) => {
-            const isActive = PRESET_PATCHES[pr.key]?.name === patch.name;
-            return (
-              <button
-                key={pr.key}
-                type="button"
-                title={pr.genres}
-                onClick={() => onLoadPreset(pr.key)}
-                className={`px-2.5 py-1 rounded text-[11px] font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
-                  isActive
-                    ? 'bg-sky-500 text-slate-950 font-semibold'
-                    : 'bg-[#191d28] hover:bg-[#242a3a] border border-sky-500/25 text-sky-200'
-                }`}
-              >
-                {pr.label}
-              </button>
-            );
-          })}
-        </div>
+        <SoundDesignDropdown
+          variant="full"
+          activePatchName={patch.name}
+          onSelectSoundDesign={onLoadPreset}
+          selectLabel="Sound Design Preset"
+        />
       </div>
 
       {/* Performance Strip: Mirror, Lydian Latch, Lydian Arp, Audition + Oscilloscope */}
@@ -423,6 +363,15 @@ export const SynthAiScreen: React.FC<SynthAiScreenProps> = ({
                 <option value="up">Up</option>
                 <option value="down">Down</option>
                 <option value="updown">Up-Down</option>
+                <option value="downup">Down-Up</option>
+                <option value="updownRepeat">Juno Up-Down</option>
+                <option value="converge">Converge</option>
+                <option value="diverge">Diverge</option>
+                <option value="thumb">Thumb Pedal</option>
+                <option value="pinky">Pinky Pedal</option>
+                <option value="brokenThirds">Broken Thirds</option>
+                <option value="stepBack">Weaving 3-Step</option>
+                <option value="doubleTap">Double-Tap</option>
                 <option value="random">Random</option>
               </select>
             </label>

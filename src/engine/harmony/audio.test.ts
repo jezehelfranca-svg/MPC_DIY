@@ -88,16 +88,34 @@ const EDM_IDS = [
   'electronight',
 ];
 
-const DRUM_IDS = ['kitElectro', 'kitHouse', 'kitLofi', 'kitMpc808'];
+const DRUM_IDS = [
+  'kitAcoustic',
+  'kitAfroPerc',
+  'kitBoomBap',
+  'kitDnbBreak',
+  'kitElectro',
+  'kitHouse',
+  'kitJazzBrush',
+  'kitLofi',
+  'kitMpc808',
+  'kitSynthwave',
+  'kitTechno',
+  'kitTrapSub',
+];
 
-test('INSTRUMENTS has 22 unique ids: 6 classic + 12 EDM + 4 drum kits', () => {
+test('INSTRUMENTS includes 6 classic + 12 EDM + 12 drum kits + Sound Design Library with unique ids', () => {
   const ids = INSTRUMENTS.map((i) => i.id);
-  assert.equal(ids.length, 22);
+  assert.ok(ids.length > 1500, `expected >1500 instruments, got ${ids.length}`);
   assert.equal(new Set(ids).size, ids.length);
   const inGroup = (group: string) => INSTRUMENTS.filter((i) => i.group === group).map((i) => i.id).sort();
   assert.deepEqual(inGroup('classic'), CLASSIC_IDS);
   assert.deepEqual(inGroup('edm'), EDM_IDS);
   assert.deepEqual(inGroup('drums'), DRUM_IDS);
+  const catalogEntries = INSTRUMENTS.filter(
+    (i) => i.group !== 'classic' && i.group !== 'edm' && i.group !== 'drums',
+  );
+  assert.ok(catalogEntries.length > 1500);
+  assert.ok(catalogEntries.every((i) => i.id.startsWith('sd:')));
 });
 
 test('every EDM instrument matches a PRESET_PATCHES entry', () => {

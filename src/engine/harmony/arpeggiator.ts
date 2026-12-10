@@ -3,10 +3,11 @@ import { NoteEvent } from './types';
 import { createRng } from './random';
 
 export type ArpOrder =
-  | 'up' | 'down' | 'updown' | 'downup' | 'converge' | 'diverge'
-  | 'thumb' | 'pinky' | 'brokenThirds' | 'alberti'
+  | 'up' | 'down' | 'updown' | 'downup' | 'upDownRepeat' | 'converge' | 'diverge'
+  | 'thumb' | 'pinky' | 'brokenThirds' | 'thirdSkipDown' | 'alberti'
   | 'randomWalk' | 'random' | 'chord' | 'octavePump'
-  | 'stepBack' | 'stepBackDown' | 'octaveJump' | 'spiral' | 'pairDyads';
+  | 'stepBack' | 'stepBackDown' | 'octaveJump' | 'spiral' | 'pairDyads'
+  | 'doubleTap' | 'travisPick' | 'bassChord' | 'waltzBass' | 'pyramid';
 
 export type ArpCategory = 'Classic' | 'Strumming' | 'Passages' | 'Rhythmic' | 'Dance' | 'Urban' | 'Cinematic';
 
@@ -79,6 +80,37 @@ export const ARP_PATTERNS: ArpPatternDef[] = [
   p('acid303Seq', 'Acid 303 Sequence', 'Dance', 'octaveJump', 4, 2, 'X-x.X.x-X.x.Xx..', 0.6),
   p('futureBassFlutter', 'Future Bass Flutter', 'Dance', 'chord', 4, 1, 'Xxx.Xxx.X.x.X...', 0.45, 'up'),
   p('neoSoulRoll', 'Neo-Soul Roll', 'Urban', 'up', 6, 2, 'Xxxx--', 0.95),
+  // Expanded Classic
+  p('junoTurnaround', 'Juno Turnaround', 'Classic', 'upDownRepeat', 4, 2, 'Xxxx', 0.75),
+  p('bachPrelude', 'Bach Prelude', 'Classic', 'stepBack', 4, 2, 'XxxxXxxx', 0.92),
+  p('waltzOomPah', 'Waltz Oom-Pah', 'Classic', 'waltzBass', 3, 1, 'Xxx', 0.72),
+  p('neoclassicalFall', 'Neoclassical Fall', 'Classic', 'thirdSkipDown', 4, 2, 'Xxxx', 0.85),
+  // Expanded Strumming
+  p('travisPicking', 'Travis Picking', 'Strumming', 'travisPick', 4, 1, 'XxxxXxxx', 0.85),
+  p('bossaComp', 'Bossa Nova Comp', 'Strumming', 'bassChord', 4, 1, 'X..x..X...x..x..', 0.65),
+  p('reggaeSkank', 'Reggae Skank', 'Strumming', 'bassChord', 2, 1, 'Xx', 0.42),
+  p('flamencoRasgueado', 'Flamenco Rasgueado', 'Strumming', 'chord', 6, 1, 'Xxxxx.', 0.55, 'alt'),
+  // Expanded Passages
+  p('glassPyramid', 'Minimalist Pyramid', 'Passages', 'pyramid', 4, 2, 'Xxxx', 0.85),
+  p('doubleTapClimb', 'Double-Tap Climb', 'Passages', 'doubleTap', 4, 2, 'XxXx', 0.7),
+  p('animePianoRun', 'JRPG Piano Run', 'Passages', 'updown', 6, 3, 'Xxxxxx', 0.92),
+  // Expanded Rhythmic
+  p('claveSon', 'Son Clave Arp', 'Rhythmic', 'updown', 4, 2, 'X..x..x...x.x...', 0.6),
+  p('afrobeatLog', 'Afrobeat Bounce', 'Rhythmic', 'thumb', 4, 1, 'X..x.x..X..x..x.', 0.55),
+  p('fiveOverFour', 'Polyrhythm 5-over-4', 'Rhythmic', 'up', 4, 2, 'Xxxxx', 0.72),
+  // Expanded Dance
+  p('housePianoPump', '90s House Piano', 'Dance', 'bassChord', 4, 1, 'X..x..X...x.X.x.', 0.52),
+  p('synthwaveDrive', 'Synthwave 80s Drive', 'Dance', 'doubleTap', 4, 2, 'XxxxXxxx', 0.58),
+  p('italoOctave', 'Italo Disco Gallop', 'Dance', 'octavePump', 4, 2, 'X.xxX.xx', 0.55),
+  p('ukGarageSkip', 'UK Garage 2-Step', 'Dance', 'chord', 4, 1, 'X..x...x..X...x.', 0.38, 'up'),
+  // Expanded Urban
+  p('darkTrapBell', 'Dark Trap Bell', 'Urban', 'downup', 4, 2, 'X.x.x.X.x.x.x.x.', 0.65),
+  p('drillSlideArp', 'Drill Counter-Melody', 'Urban', 'stepBackDown', 4, 2, 'X..x..x.X..x.x..', 0.55),
+  p('lofiTapeFlutter', 'Lo-Fi Rhodes Pluck', 'Urban', 'travisPick', 2, 1, 'X.xx.xX.', 0.78),
+  // Expanded Cinematic
+  p('hansPulse', 'Trailer Pulse 3+3+2', 'Cinematic', 'octavePump', 4, 2, 'XxxXxxXx', 0.78),
+  p('ambientShimmer', 'Ambient Shimmer', 'Cinematic', 'spiral', 3, 3, 'X-x.x-', 0.96),
+  p('celestaLullaby', 'Celesta Music Box', 'Cinematic', 'alberti', 3, 2, 'Xxx', 0.88),
 ];
 
 export function getArpPattern(id: string): ArpPatternDef {
@@ -101,6 +133,7 @@ function cycleFor(order: ArpOrder, n: number, base: number): number[][] {
     case 'down': return single(down);
     case 'updown': return single([...up, ...down.slice(1, -1)]);
     case 'downup': return single([...down, ...up.slice(1, -1)]);
+    case 'upDownRepeat': return single([...up, ...down]);
     case 'converge': {
       const r: number[] = [];
       let lo = 0, hi = n - 1;
@@ -127,9 +160,20 @@ function cycleFor(order: ArpOrder, n: number, base: number): number[][] {
       for (let i = 0; i + 2 < n; i++) r.push(i, i + 2);
       return single(r);
     }
+    case 'thirdSkipDown': {
+      if (n < 3) return single(down);
+      const r: number[] = [];
+      for (let i = n - 1; i >= 2; i--) r.push(i, i - 2);
+      return single(r);
+    }
     case 'alberti': return single([0, n - 1, Math.floor(n / 2), n - 1]);
     case 'octavePump': return single(base < n ? [0, base] : [0]);
     case 'chord': return [range(0, n - 1)];
+    case 'bassChord': return [[0], range(1, n - 1)];
+    case 'waltzBass': {
+      const upper = range(1, n - 1);
+      return [[0], upper, upper];
+    }
     case 'stepBack':
     case 'stepBackDown': {
       // Overlapping three-note runs (0 1 2, 1 2 3, ...); the descending form is its mirror image.
@@ -151,6 +195,28 @@ function cycleFor(order: ArpOrder, n: number, base: number): number[][] {
     case 'pairDyads': {
       const gap = n >= 4 ? 2 : 1;
       return range(0, n - 1 - gap).map((i) => [i, i + gap]);
+    }
+    case 'doubleTap': {
+      const r: number[] = [];
+      for (const i of up) r.push(i, i);
+      return single(r);
+    }
+    case 'travisPick': {
+      if (n === 2) return single([0, 1, 0, 1]);
+      if (n === 3) return single([0, 2, 1, 2, 0, 1, 2, 1]);
+      const a = 0;
+      const b = 1;
+      const c = Math.min(2, n - 1);
+      const d = n - 1;
+      return single([a, c, b, d, a, d, b, c]);
+    }
+    case 'pyramid': {
+      const r: number[] = [];
+      const cap = Math.min(n, 6);
+      for (let top = 0; top < cap; top++) {
+        for (let i = 0; i <= top; i++) r.push(i);
+      }
+      return single(r);
     }
     default: return single(up);
   }

@@ -72,7 +72,7 @@ test('Semitones to playback rate matches chromatic octave scaling', () => {
   assert.ok(Math.abs(semitonesToPlaybackRate(0, 0) - 1) < 0.0001);
 });
 
-test('Arpeggiator picks up, down, and up-down sequences deterministically', () => {
+test('Arpeggiator picks up, down, up-down, and expanded patterns deterministically', () => {
   const pool = ['C3', 'E3', 'G3'];
   assert.equal(pickArpNote(pool, 0, 'up'), 'C3');
   assert.equal(pickArpNote(pool, 2, 'up'), 'G3');
@@ -80,6 +80,21 @@ test('Arpeggiator picks up, down, and up-down sequences deterministically', () =
   assert.equal(pickArpNote(pool, 2, 'down'), 'C3');
   // updown cycle for 3 notes: 0, 1, 2, 1, 0, ...
   assert.equal(pickArpNote(pool, 3, 'updown'), 'E3');
+  // downup cycle for 3 notes: 2, 1, 0, 1, ...
+  assert.deepEqual([0, 1, 2, 3].map((i) => pickArpNote(pool, i, 'downup')), ['G3', 'E3', 'C3', 'E3']);
+  // updownRepeat (Juno inclusive): 0, 1, 2, 2, 1, 0
+  assert.deepEqual([0, 1, 2, 3, 4, 5].map((i) => pickArpNote(pool, i, 'updownRepeat')), ['C3', 'E3', 'G3', 'G3', 'E3', 'C3']);
+  // converge & diverge over 4 notes
+  const pool4 = ['C3', 'E3', 'G3', 'B3'];
+  assert.deepEqual([0, 1, 2, 3].map((i) => pickArpNote(pool4, i, 'converge')), ['C3', 'B3', 'E3', 'G3']);
+  assert.deepEqual([0, 1, 2, 3].map((i) => pickArpNote(pool4, i, 'diverge')), ['G3', 'E3', 'B3', 'C3']);
+  // thumb & pinky pedals
+  assert.deepEqual([0, 1, 2, 3].map((i) => pickArpNote(pool, i, 'thumb')), ['C3', 'E3', 'C3', 'G3']);
+  assert.deepEqual([0, 1, 2, 3].map((i) => pickArpNote(pool, i, 'pinky')), ['C3', 'G3', 'E3', 'G3']);
+  // brokenThirds, stepBack, doubleTap
+  assert.deepEqual([0, 1, 2, 3].map((i) => pickArpNote(pool4, i, 'brokenThirds')), ['C3', 'G3', 'E3', 'B3']);
+  assert.deepEqual([0, 1, 2, 3, 4, 5].map((i) => pickArpNote(pool4, i, 'stepBack')), ['C3', 'E3', 'G3', 'E3', 'G3', 'B3']);
+  assert.deepEqual([0, 1, 2, 3].map((i) => pickArpNote(pool, i, 'doubleTap')), ['C3', 'C3', 'E3', 'E3']);
 });
 
 test('Offline sound designer generates structured clamped patches from prompts', () => {
@@ -599,3 +614,72 @@ test('Live recording filename uses bpm and local timestamp', async () => {
     'mpc-live-92bpm-20260105-070809.wav'
   );
 });
+
+test('Sound Design Library contains all deduplicated catalog entries with valid sanitized DSP patches', async () => {
+  const {
+    SOUND_DESIGN_CATALOG,
+    SOUND_DESIGN_CATEGORIES,
+    HARMONY_SOUND_DESIGNS,
+    buildSoundDesignPatch,
+    filterSoundDesigns,
+    findSoundDesignByName,
+    getSoundDesignPatchById,
+  } = await import('./soundDesignCatalog');
+
+  assert.ok(SOUND_DESIGN_CATALOG.length > 1520, `expected >1520 sounds, got ${SOUND_DESIGN_CATALOG.length}`);
+  assert.equal(
+    new Set(SOUND_DESIGN_CATALOG.map((e) => e.id)).size,
+    SOUND_DESIGN_CATALOG.length,
+    'every sound design id must be unique'
+  );
+  assert.equal(
+    new Set(SOUND_DESIGN_CATALOG.map((e) => e.name.toLowerCase())).size,
+    SOUND_DESIGN_CATALOG.length,
+    'every sound design name must be deduplicated'
+  );
+  assert.equal(HARMONY_SOUND_DESIGNS.length, SOUND_DESIGN_CATALOG.length - 12);
+
+  // Every category is populated
+  for (const cat of SOUND_DESIGN_CATEGORIES) {
+    const inCat = filterSoundDesigns(SOUND_DESIGN_CATALOG, cat.id, '');
+    assert.ok(inCat.length > 20, `expected >20 sounds in ${cat.id}, got ${inCat.length}`);
+  }
+
+  // Every single catalog entry synthesizes into an idempotently valid SynthPatch
+  for (const entry of SOUND_DESIGN_CATALOG) {
+    assert.ok(entry.name.length > 0);
+    assert.ok(entry.description.length > 0);
+    const built = buildSoundDesignPatch(entry);
+    assert.deepEqual(sanitizePatch(built), built, `${entry.name} failed sanitizePatch idempotence`);
+  }
+
+  // Handcrafted matches preserve authored DSP parameters
+  const acidParty = findSoundDesignByName('Acid Party');
+  assert.ok(acidParty);
+  const acidPatch = getSoundDesignPatchById(acidParty.id)!;
+  assert.equal(acidPatch.filter.Q, PRESET_PATCHES.acidParty.filter.Q);
+  assert.equal(acidPatch.effects.distortion, PRESET_PATCHES.acidParty.effects.distortion);
+
+  // Distinct musical profiles across sound categories
+  const bassEntry = findSoundDesignByName('Bass Box');
+  const padEntry = findSoundDesignByName('PAD Grumbo');
+  const chiptuneEntry = findSoundDesignByName('8Bit Runner');
+  const punkEntry = findSoundDesignByName('Aggressive Punk');
+  assert.ok(bassEntry && padEntry && chiptuneEntry && punkEntry);
+
+  const bassPatch = buildSoundDesignPatch(bassEntry);
+  const padPatch = buildSoundDesignPatch(padEntry);
+  const chipPatch = buildSoundDesignPatch(chiptuneEntry);
+  const punkPatch = buildSoundDesignPatch(punkEntry);
+
+  assert.ok(bassPatch.filter.frequency < 700, 'bass should have low filter cutoff');
+  assert.ok(padPatch.envelope.attack > 0.25 && padPatch.envelope.release > 1.2, 'pad should bloom slowly with long release');
+  assert.equal(chipPatch.oscillator.type, 'square', '8-bit chiptune should use square wave');
+  assert.ok(punkPatch.effects.distortion >= 0.45, 'fuzz punk guitar should have high distortion');
+
+  // Filtering works by category and text search
+  const filtered = filterSoundDesigns(SOUND_DESIGN_CATALOG, 'keys', 'rhodes');
+  assert.ok(filtered.length >= 2);
+  assert.ok(filtered.every((e) => e.category === 'keys'));
+});
+

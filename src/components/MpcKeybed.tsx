@@ -1,5 +1,6 @@
 import React, { useRef } from 'react';
 import { ChevronLeft, ChevronRight } from 'lucide-react';
+import { SoundDesignDropdown } from './SoundDesignDropdown';
 
 export type KeybedTarget = 'synth' | 'keygroup';
 
@@ -8,11 +9,13 @@ interface MpcKeybedProps {
   activeNotes: Set<string>;
   keybedTarget: KeybedTarget;
   selectedPadName: string;
+  activePatchName: string;
   pitchBend: number;
   modWheel: number;
   keyFocus: 'pads' | 'piano';
   onOctaveChange: (delta: number) => void;
   onKeybedTargetChange: (target: KeybedTarget) => void;
+  onSelectSoundDesign: (soundId: string) => void;
   onPitchBendChange: (semitones: number) => void;
   onModWheelChange: (normalized: number) => void;
   onNoteOn: (noteName: string, velocity?: number) => void;
@@ -55,11 +58,13 @@ export const MpcKeybed: React.FC<MpcKeybedProps> = ({
   activeNotes,
   keybedTarget,
   selectedPadName,
+  activePatchName,
   pitchBend,
   modWheel,
   keyFocus,
   onOctaveChange,
   onKeybedTargetChange,
+  onSelectSoundDesign,
   onPitchBendChange,
   onModWheelChange,
   onNoteOn,
@@ -131,6 +136,13 @@ export const MpcKeybed: React.FC<MpcKeybedProps> = ({
               Keygroup: {selectedPadName}
             </button>
           </div>
+
+          <SoundDesignDropdown
+            variant="compact"
+            activePatchName={activePatchName}
+            onSelectSoundDesign={onSelectSoundDesign}
+            selectLabel="Global Sound Design Preset"
+          />
         </div>
 
         <div className="flex flex-wrap items-center gap-2">

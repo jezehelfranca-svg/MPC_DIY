@@ -7,25 +7,116 @@ export const DRUM_MIDI = { kick: 36, rim: 37, snare: 38, clap: 39, closedHat: 42
 
 type Lane = keyof typeof DRUM_MIDI;
 
+export type DrumCategory =
+  | 'Hip-Hop & Soul'
+  | 'House & Techno'
+  | 'Bass & UK'
+  | 'Afro & Latin'
+  | 'Funk, Rock & Jazz'
+  | 'Retro & Experimental';
+
+export const DRUM_CATEGORIES: readonly DrumCategory[] = [
+  'Hip-Hop & Soul',
+  'House & Techno',
+  'Bass & UK',
+  'Afro & Latin',
+  'Funk, Rock & Jazz',
+  'Retro & Experimental',
+];
+
 export type DrumStyleId =
   | 'boomBap'
-  | 'fourOnFloor'
   | 'trap'
   | 'neoSoul'
+  | 'jDilla'
+  | 'drill'
+  | 'westCoast'
+  | 'lofiChill'
+  | 'phonk'
+  | 'fourOnFloor'
+  | 'minimal'
+  | 'deepHouse'
+  | 'techHouse'
+  | 'drivingTechno'
+  | 'acidHouse'
+  | 'frenchTouch'
+  | 'garage2Step'
   | 'breakbeat'
+  | 'dnbTwoStep'
+  | 'amenJungle'
+  | 'dubstep'
+  | 'futureBass'
+  | 'ukGrime'
   | 'afroLatin'
+  | 'afrobeats'
+  | 'amapiano'
+  | 'reggaeton'
+  | 'bossaNova'
+  | 'baileFunk'
+  | 'funkPocket'
+  | 'discoFunk'
+  | 'indieRock'
+  | 'halfTimeShuffle'
+  | 'jazzRide'
   | 'synthwave'
-  | 'minimal';
+  | 'electro808'
+  | 'idmGlitch';
 
-export const DRUM_STYLES: { id: DrumStyleId; name: string; description: string }[] = [
-  { id: 'boomBap', name: 'Boom Bap', description: 'Dusty hip-hop backbeat with syncopated kicks.' },
-  { id: 'fourOnFloor', name: 'Four on the Floor', description: 'Kick on every beat with off-beat open hats.' },
-  { id: 'trap', name: 'Trap', description: 'Half-time snare under busy 16th-note hats.' },
-  { id: 'neoSoul', name: 'Neo Soul', description: 'Laid-back pocket with soft ghost snares.' },
-  { id: 'breakbeat', name: 'Breakbeat', description: 'Broken funk kick and snare with ghost notes.' },
-  { id: 'afroLatin', name: 'Afro-Latin', description: 'Son clave rim over a rolling kick and hats.' },
-  { id: 'synthwave', name: 'Synthwave', description: 'Steady retro drive with a big backbeat.' },
-  { id: 'minimal', name: 'Minimal', description: 'Sparse kick, clap and ticking hats.' },
+export interface DrumStyleInfo {
+  id: DrumStyleId;
+  name: string;
+  category: DrumCategory;
+  description: string;
+}
+
+export const DRUM_STYLES: DrumStyleInfo[] = [
+  // Hip-Hop & Soul
+  { id: 'boomBap', name: 'Boom Bap', category: 'Hip-Hop & Soul', description: 'Dusty hip-hop backbeat with syncopated kicks.' },
+  { id: 'trap', name: 'Trap', category: 'Hip-Hop & Soul', description: 'Half-time snare under busy 16th-note hats.' },
+  { id: 'neoSoul', name: 'Neo Soul', category: 'Hip-Hop & Soul', description: 'Laid-back pocket with soft ghost snares.' },
+  { id: 'jDilla', name: 'Dilla Pocket', category: 'Hip-Hop & Soul', description: 'Off-kilter swung kicks with staggered hats and ghost snares.' },
+  { id: 'drill', name: 'UK / NY Drill', category: 'Hip-Hop & Soul', description: 'Syncopated sliding kicks, delayed snare and rolling hats.' },
+  { id: 'westCoast', name: 'West Coast Bounce', category: 'Hip-Hop & Soul', description: 'G-funk double-kick bounce with crisp clap-snare snaps.' },
+  { id: 'lofiChill', name: 'Lo-Fi Chillhop', category: 'Hip-Hop & Soul', description: 'Sparse mellow beat with soft dusty hats and warm pocket.' },
+  { id: 'phonk', name: 'Memphis Phonk', category: 'Hip-Hop & Soul', description: 'Bouncing dark kick pattern with rapid hats and rim accents.' },
+
+  // House & Techno
+  { id: 'fourOnFloor', name: 'Four on the Floor', category: 'House & Techno', description: 'Kick on every beat with off-beat open hats.' },
+  { id: 'minimal', name: 'Minimal', category: 'House & Techno', description: 'Sparse kick, clap and ticking hats.' },
+  { id: 'deepHouse', name: 'Deep House', category: 'House & Techno', description: 'Warm 4/4 pulse with shuffling hats and subtle ghost claps.' },
+  { id: 'techHouse', name: 'Tech House', category: 'House & Techno', description: 'Jacking club groove with rolling hats and rim syncopation.' },
+  { id: 'drivingTechno', name: 'Driving Techno', category: 'House & Techno', description: 'Relentless 4/4 stomp with piercing off-beat open hats.' },
+  { id: 'acidHouse', name: 'Acid 303 House', category: 'House & Techno', description: 'Classic 909 jacking groove with accented claps and rims.' },
+  { id: 'frenchTouch', name: 'French Touch', category: 'House & Techno', description: 'Pumping filtered-disco kick with big 2 & 4 claps.' },
+  { id: 'garage2Step', name: 'UK 2-Step Garage', category: 'House & Techno', description: 'Skipping swung 2-step kick and shuffled garage hi-hats.' },
+
+  // Bass & UK
+  { id: 'breakbeat', name: 'Breakbeat', category: 'Bass & UK', description: 'Broken funk kick and snare with ghost notes.' },
+  { id: 'dnbTwoStep', name: 'Drum & Bass', category: 'Bass & UK', description: 'Classic fast two-step kick-snare roller with tight hats.' },
+  { id: 'amenJungle', name: 'Amen Jungle', category: 'Bass & UK', description: 'Chopped Amen break syncopation with ghosted snares.' },
+  { id: 'dubstep', name: 'Half-Time Dubstep', category: 'Bass & UK', description: 'Heavy beat-1 kick and cavernous beat-3 snare.' },
+  { id: 'futureBass', name: 'Future Bass', category: 'Bass & UK', description: 'Anthemic half-time bounce with crisp layered hats.' },
+  { id: 'ukGrime', name: 'UK Grime', category: 'Bass & UK', description: 'Skippy 140-style kicks, icy clap-snare and choppy hats.' },
+
+  // Afro & Latin
+  { id: 'afroLatin', name: 'Afro-Latin', category: 'Afro & Latin', description: 'Son clave rim over a rolling kick and hats.' },
+  { id: 'afrobeats', name: 'Afrobeats', category: 'Afro & Latin', description: 'Infectious 3-3-2 syncopated rimshot bounce over shaker hats.' },
+  { id: 'amapiano', name: 'Amapiano', category: 'Afro & Latin', description: 'Hypnotic deep groove with syncopated rim and steady shakers.' },
+  { id: 'reggaeton', name: 'Reggaeton Dembow', category: 'Afro & Latin', description: 'Signature boom-ch-boom-chick dembow pulse.' },
+  { id: 'bossaNova', name: 'Bossa Nova', category: 'Afro & Latin', description: 'Gentle surdo kick with classic 3-2 bossa rim clave.' },
+  { id: 'baileFunk', name: 'Baile Funk', category: 'Afro & Latin', description: 'High-energy tamborzao kick syncopation and crisp claps.' },
+
+  // Funk, Rock & Jazz
+  { id: 'funkPocket', name: 'Classic Funk', category: 'Funk, Rock & Jazz', description: 'Tight syncopated funk kick with ghosted 16th snares.' },
+  { id: 'discoFunk', name: 'Disco Funk', category: 'Funk, Rock & Jazz', description: 'Driving 4/4 kick with lively closed-to-open hi-hat bark.' },
+  { id: 'indieRock', name: 'Indie Rock', category: 'Funk, Rock & Jazz', description: 'Energetic eighth-note rock beat with open hat lifts.' },
+  { id: 'halfTimeShuffle', name: 'Half-Time Shuffle', category: 'Funk, Rock & Jazz', description: 'Rolling ghost-note shuffle pocket with crisp backbeat.' },
+  { id: 'jazzRide', name: 'Jazz Swing', category: 'Funk, Rock & Jazz', description: 'Feathered kick, swinging hats and conversational rim comping.' },
+
+  // Retro & Experimental
+  { id: 'synthwave', name: 'Synthwave', category: 'Retro & Experimental', description: 'Steady retro drive with a big backbeat.' },
+  { id: 'electro808', name: '80s Electro', category: 'Retro & Experimental', description: 'Syncopated 808 kick, snappy clap and robotic rim pulse.' },
+  { id: 'idmGlitch', name: 'IDM / Glitch', category: 'Retro & Experimental', description: 'Fractured asymmetrical kicks with skittering micro-hats.' },
 ];
 
 /** One 4/4 bar of 16th steps per lane: 'X' accent, 'x' hit, 'o' ghost, '.' rest. */
@@ -46,6 +137,14 @@ const PATTERNS: Record<DrumStyleId, Record<Lane, string>> = {
     openHat: '..x...x...x...x.',
     rim: '.......o.......o',
   },
+  minimal: {
+    kick: 'X.......x.......',
+    snare: '............o...',
+    clap: '....x...........',
+    closedHat: '..x...x...x....o',
+    openHat: '..............x.',
+    rim: '.......o........',
+  },
   trap: {
     kick: 'X......x..x.....',
     snare: '........X......o',
@@ -62,6 +161,94 @@ const PATTERNS: Record<DrumStyleId, Record<Lane, string>> = {
     openHat: '..............x.',
     rim: '..o.......o.....',
   },
+  jDilla: {
+    kick: 'X..o...x..X...o.',
+    snare: '....X....o..X..o',
+    clap: '....o...........',
+    closedHat: 'x.x.o.x.x.x.o.x.',
+    openHat: '.............x..',
+    rim: '..o....o.......o',
+  },
+  drill: {
+    kick: 'X.....x...x...o.',
+    snare: '........o..X....',
+    clap: '...........x....',
+    closedHat: 'x..x..x.x..x.xxx',
+    openHat: '......x.........',
+    rim: '....o........o..',
+  },
+  westCoast: {
+    kick: 'X..x....X.x.....',
+    snare: '....X.......X...',
+    clap: '....x.......x...',
+    closedHat: 'x.x.x.x.x.x.x.xo',
+    openHat: '..............x.',
+    rim: '..o.......o.....',
+  },
+  lofiChill: {
+    kick: 'X.........x..o..',
+    snare: '....x.......x..o',
+    clap: '............o...',
+    closedHat: 'o.x.o.x.o.x.o...',
+    openHat: '..............o.',
+    rim: '.......o........',
+  },
+  phonk: {
+    kick: 'X..x..x...x.....',
+    snare: '........X......o',
+    clap: '........x.......',
+    closedHat: 'xxxxxxxxxxxxxxxx',
+    openHat: '....x.......x...',
+    rim: 'x..x..x.x..x..o.',
+  },
+  deepHouse: {
+    kick: 'X...X...X...X...',
+    snare: '.......o.......o',
+    clap: '....x.......x..o',
+    closedHat: 'o.xoo.xoo.xoo.xo',
+    openHat: '..x.......x.....',
+    rim: '...o.......o....',
+  },
+  techHouse: {
+    kick: 'X...X...X...X...',
+    snare: '......o.......o.',
+    clap: '....X.......X...',
+    closedHat: '.ox..ox..ox..oxx',
+    openHat: '..X...x...X...x.',
+    rim: '...x......x....o',
+  },
+  drivingTechno: {
+    kick: 'X...X...X...X...',
+    snare: '....o.......o...',
+    clap: '....x.......x...',
+    closedHat: 'oxx.oxx.oxx.oxx.',
+    openHat: '..X...X...X...X.',
+    rim: '.o...o...o...o..',
+  },
+  acidHouse: {
+    kick: 'X...X...X...X..o',
+    snare: '....o.......o...',
+    clap: '....X..o....X...',
+    closedHat: 'x.xox.xox.xox.xo',
+    openHat: '..x...x...x...x.',
+    rim: '..o..x....o..x..',
+  },
+  frenchTouch: {
+    kick: 'X...X...X...X...',
+    snare: '....x.......x..o',
+    clap: '....X.......X...',
+    closedHat: 'x.x.x.x.x.x.x.x.',
+    openHat: '..X...x...X...x.',
+    rim: '.......o........',
+  },
+  garage2Step: {
+    kick: 'X.........x.....',
+    snare: '....X..o....X..o',
+    clap: '....x.......x...',
+    closedHat: '..x..x.o..x..x.o',
+    openHat: '......x.......x.',
+    rim: '.o....o..o......',
+  },
   breakbeat: {
     kick: 'X.x.......xx....',
     snare: '....X..o.o..X..o',
@@ -69,6 +256,46 @@ const PATTERNS: Record<DrumStyleId, Record<Lane, string>> = {
     closedHat: 'x.x.x.xxx...x.x.',
     openHat: '..........x.....',
     rim: '.............o..',
+  },
+  dnbTwoStep: {
+    kick: 'X.........X.....',
+    snare: '....X..o....X..o',
+    clap: '....o.......o...',
+    closedHat: 'x.x.x.x.x.x.x.xx',
+    openHat: '..............x.',
+    rim: '..o......o......',
+  },
+  amenJungle: {
+    kick: 'X.x.......xx....',
+    snare: '....X..o.o.X...o',
+    clap: '....o...........',
+    closedHat: 'x.x.x.x.x.x.x.x.',
+    openHat: '..........x.....',
+    rim: '.......o.......o',
+  },
+  dubstep: {
+    kick: 'X.....o....x....',
+    snare: '........X......o',
+    clap: '........x.......',
+    closedHat: 'x..o..x.x..o..x.',
+    openHat: '....x...........',
+    rim: '..o.........o...',
+  },
+  futureBass: {
+    kick: 'X..x......x.....',
+    snare: '........X.......',
+    clap: '........X..o....',
+    closedHat: 'x.x.x.xox.x.x.xo',
+    openHat: '......x.......x.',
+    rim: '....o.......o...',
+  },
+  ukGrime: {
+    kick: 'X.....x...x.....',
+    snare: '........X..o....',
+    clap: '....o...X.......',
+    closedHat: '..x...x...x..xxo',
+    openHat: '..............x.',
+    rim: '...x......x.....',
   },
   afroLatin: {
     kick: 'X.....x.X.....x.',
@@ -78,6 +305,86 @@ const PATTERNS: Record<DrumStyleId, Record<Lane, string>> = {
     openHat: '...........x....',
     rim: 'X..X..X...X.X...',
   },
+  afrobeats: {
+    kick: 'X.....x.X...x...',
+    snare: '......o.......o.',
+    clap: '............x...',
+    closedHat: 'xoxoxoxoxoxoxoxo',
+    openHat: '..........x.....',
+    rim: '...X..X...X...X.',
+  },
+  amapiano: {
+    kick: 'X...x...X...x...',
+    snare: '.......o........',
+    clap: '....o.......o...',
+    closedHat: 'xoxoxoxoxoxoxoxo',
+    openHat: '..............x.',
+    rim: '..x...x...x..x..',
+  },
+  reggaeton: {
+    kick: 'X...X...X...X...',
+    snare: '...X..x....X..x.',
+    clap: '...o.......o....',
+    closedHat: 'x.x.x.x.x.x.x.xo',
+    openHat: '..............x.',
+    rim: '......o.......o.',
+  },
+  bossaNova: {
+    kick: 'X..xX..xX..xX..x',
+    snare: '.......o.......o',
+    clap: '............o...',
+    closedHat: 'x.x.x.x.x.x.x.x.',
+    openHat: '..............o.',
+    rim: 'X..X..X...X..X..',
+  },
+  baileFunk: {
+    kick: 'X..X..x...X.x...',
+    snare: '....o.......o...',
+    clap: '....X.......X...',
+    closedHat: 'x.xox.x.x.xox.x.',
+    openHat: '..............x.',
+    rim: '..x...x...x...x.',
+  },
+  funkPocket: {
+    kick: 'X.x....x..X.....',
+    snare: '....X..o.o..X..o',
+    clap: '....o.......o...',
+    closedHat: 'xoxoxoxoxoxox.xo',
+    openHat: '.............x..',
+    rim: '..o.......o.....',
+  },
+  discoFunk: {
+    kick: 'X...X...X...X...',
+    snare: '....X.......X..o',
+    clap: '....x.......x...',
+    closedHat: 'xx.xxx.xxx.xxx.x',
+    openHat: '..x...x...x...x.',
+    rim: '.......o........',
+  },
+  indieRock: {
+    kick: 'X..x....X.x.....',
+    snare: '....X.......X..o',
+    clap: '............o...',
+    closedHat: 'x.x.x.x.x.x.x...',
+    openHat: '..............x.',
+    rim: '..o.............',
+  },
+  halfTimeShuffle: {
+    kick: 'X.....o...x.....',
+    snare: '.o.o.o..X..o.o.o',
+    clap: '........o.......',
+    closedHat: 'x..x..x.x..x..x.',
+    openHat: '..............x.',
+    rim: '....o.......o...',
+  },
+  jazzRide: {
+    kick: 'o.......o.....o.',
+    snare: '......o....o....',
+    clap: '............o...',
+    closedHat: 'x..xx.x.x..xx.x.',
+    openHat: '....x.......x...',
+    rim: '..o....o...o....',
+  },
   synthwave: {
     kick: 'X.......X.x.....',
     snare: '....X.......X...',
@@ -86,13 +393,21 @@ const PATTERNS: Record<DrumStyleId, Record<Lane, string>> = {
     openHat: '......x.........',
     rim: '...........o....',
   },
-  minimal: {
-    kick: 'X.......x.......',
-    snare: '............o...',
-    clap: '....x...........',
-    closedHat: '..x...x...x....o',
+  electro808: {
+    kick: 'X.....x...x.....',
+    snare: '....x.......x...',
+    clap: '....X.......X...',
+    closedHat: 'x.xox.xox.xox.xo',
     openHat: '..............x.',
-    rim: '.......o........',
+    rim: 'x..x..x.x..x..x.',
+  },
+  idmGlitch: {
+    kick: 'X..o..x..o...x..',
+    snare: '....x..o...x...o',
+    clap: '.........x......',
+    closedHat: 'xxx.o.xx.o.xxx.o',
+    openHat: '.....x..........',
+    rim: '.x....o..x....o.',
   },
 };
 
@@ -113,6 +428,14 @@ const FILLS: [number, Lane, number][][] = [
   [[1, 'snare', 0.3], [2, 'kick', 0.65], [3, 'snare', 0.62]],
   // clap and hat lift
   [[1, 'closedHat', 0.5], [2, 'clap', 0.58], [3, 'openHat', 0.78]],
+  // rapid snare roll
+  [[0, 'snare', 0.42], [1, 'snare', 0.52], [2, 'snare', 0.68], [3, 'snare', 0.88]],
+  // syncopated rim & kick turnaround
+  [[0, 'rim', 0.55], [1, 'kick', 0.62], [2, 'rim', 0.68], [3, 'openHat', 0.74]],
+  // trap hat stutter & kick drop
+  [[0, 'closedHat', 0.6], [1, 'closedHat', 0.72], [2, 'kick', 0.78], [3, 'clap', 0.82]],
+  // funk ghost-snare flam
+  [[1, 'kick', 0.55], [2, 'snare', 0.42], [3, 'snare', 0.84], [3, 'clap', 0.58]],
 ];
 
 /**

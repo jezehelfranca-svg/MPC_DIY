@@ -5,6 +5,7 @@ import {
   ARP_PATTERNS,
   BASS_STYLES,
   COLOR_TOKENS,
+  DRUM_CATEGORIES,
   DRUM_MIDI,
   DRUM_STYLES,
   EXTENSIONS,
@@ -36,7 +37,12 @@ import {
   type PartId,
   type VoicingStyle,
 } from '../engine/harmony';
-import { INSTRUMENTS } from '../engine/harmony/instruments';
+import {
+  INSTRUMENTS,
+  MELODIC_INSTRUMENT_GROUPS,
+  type InstrumentGroup,
+  type InstrumentInfo,
+} from '../engine/harmony/instruments';
 import { LoopScheduler, previewChord, type SchedulerPart } from '../engine/harmony/scheduler';
 import { DEFAULT_PROGRAMS, downloadMidi, writeMidiFile } from '../engine/harmony/midiFile';
 
@@ -65,11 +71,18 @@ const PART_COLOR: Record<PartId, string> = { chords: '#f43f5e', arp: '#f59e0b', 
 const PART_CHANNEL: Record<PartId, number> = { chords: 0, arp: 1, bass: 2, drums: 9 };
 const PART_IDS: PartId[] = ['chords', 'arp', 'bass', 'drums'];
 const MELODIC_PART_IDS: PartId[] = ['chords', 'arp', 'bass'];
-const INSTRUMENT_GROUPS = [
-  { group: 'classic', label: 'Classic' },
-  { group: 'edm', label: 'EDM & Electronic' },
-] as const;
 const DRUM_KIT_OPTIONS = INSTRUMENTS.filter((ins) => ins.group === 'drums');
+const MELODIC_INSTRUMENTS = INSTRUMENTS.filter((ins) => ins.group !== 'drums');
+const INSTRUMENT_BY_ID = new Map<InstrumentId, InstrumentInfo>(
+  INSTRUMENTS.map((ins) => [ins.id, ins]),
+);
+const GROUP_COUNTS = (() => {
+  const map: Record<string, number> = {};
+  for (const ins of MELODIC_INSTRUMENTS) {
+    map[ins.group] = (map[ins.group] ?? 0) + 1;
+  }
+  return map;
+})();
 /** Piano roll drum lanes, top to bottom. */
 const DRUM_LANES = [
   { label: 'OH', midi: DRUM_MIDI.openHat },
@@ -128,6 +141,7 @@ export const HarmonyLabScreen: React.FC<HarmonyLabScreenProps> = ({ onNotify, en
   const [centerMidi, setCenterMidi] = useState(60);
   const [voiceLeading, setVoiceLeading] = useState(true);
   const [arpPatternId, setArpPatternId] = useState(ARP_PATTERNS[0].id);
+  const [arpSearch, setArpSearch] = useState('');
   const [arpRate, setArpRate] = useState<number | null>(null);
   const [arpGate, setArpGate] = useState<number | null>(null);
   const [arpOctaves, setArpOctaves] = useState<number | null>(null);
@@ -144,8 +158,51 @@ export const HarmonyLabScreen: React.FC<HarmonyLabScreenProps> = ({ onNotify, en
     bass: { on: true, instrument: 'subBass', volume: 0.8 },
     drums: { on: true, instrument: 'kitMpc808', volume: 0.78 },
   });
+  const [soundGroupFilter, setSoundGroupFilter] = useState<'all' | Exclude<InstrumentGroup, 'drums'>>('all');
+  const [soundSearch, setSoundSearch] = useState('');
   const [playing, setPlaying] = useState(false);
   const [activeSlot, setActiveSlot] = useState(-1);
+
+  const filteredMelodicInstruments = useMemo(() => {
+    const q = soundSearch.trim().toLowerCase();
+    return MELODIC_INSTRUMENTS.filter((ins) => {
+      if (soundGroupFilter !== 'all' && ins.group !== soundGroupFilter) return false;
+      if (!q) return true;
+      return ins.name.toLowerCase().includes(q) || ins.description.toLowerCase().includes(q);
+    });
+  }, [soundGroupFilter, soundSearch]);
+
+  const filteredMelodicIdSet = useMemo(
+    () => new Set<InstrumentId>(filteredMelodicInstruments.map((i) => i.id)),
+    [filteredMelodicInstruments],
+  );
+
+  const melodicOptGroups = useMemo(() => {
+    const byGroup = new Map<string, InstrumentInfo[]>();
+    for (const ins of filteredMelodicInstruments) {
+      let arr = byGroup.get(ins.group);
+      if (!arr) {
+        arr = [];
+        byGroup.set(ins.group, arr);
+      }
+      arr.push(ins);
+    }
+    return MELODIC_INSTRUMENT_GROUPS.map(({ group, label }) => ({
+      group,
+      label,
+      items: byGroup.get(group) ?? [],
+    }))
+      .filter((g) => g.items.length > 0)
+      .map((g) => (
+        <optgroup key={g.group} label={`${g.label} (${g.items.length})`}>
+          {g.items.map((ins) => (
+            <option key={ins.id} value={ins.id} title={ins.description}>
+              {ins.name}
+            </option>
+          ))}
+        </optgroup>
+      ));
+  }, [filteredMelodicInstruments]);
 
   const schedulerRef = useRef<LoopScheduler | null>(null);
   if (!schedulerRef.current) {
@@ -449,15 +506,25 @@ export const HarmonyLabScreen: React.FC<HarmonyLabScreenProps> = ({ onNotify, en
     setParts((prev) => ({ ...prev, [id]: { ...prev[id], ...patch } }));
 
   const arpPattern = getArpPattern(arpPatternId);
+  const filteredArpPatterns = useMemo(() => {
+    const q = arpSearch.trim().toLowerCase();
+    if (!q) return ARP_PATTERNS;
+    return ARP_PATTERNS.filter(
+      (p) =>
+        p.name.toLowerCase().includes(q) ||
+        p.category.toLowerCase().includes(q) ||
+        p.order.toLowerCase().includes(q)
+    );
+  }, [arpSearch]);
   const arpCategories = useMemo(() => {
     const map = new Map<string, typeof ARP_PATTERNS>();
-    for (const p of ARP_PATTERNS) {
+    for (const p of filteredArpPatterns) {
       const list = map.get(p.category) ?? [];
       list.push(p);
       map.set(p.category, list);
     }
     return [...map.entries()];
-  }, []);
+  }, [filteredArpPatterns]);
   const noteNames = flats ? PITCH_NAMES_FLAT : PITCH_NAMES_SHARP;
 
   return (
@@ -755,7 +822,7 @@ export const HarmonyLabScreen: React.FC<HarmonyLabScreenProps> = ({ onNotify, en
       </div>
 
       {/* 5. Panels */}
-      <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-4 gap-3">
+      <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
         <div className={panelCls}>
           <span className={headCls}>Voicing</span>
           <label className={labelCls}>
@@ -806,90 +873,126 @@ export const HarmonyLabScreen: React.FC<HarmonyLabScreenProps> = ({ onNotify, en
           </button>
         </div>
 
-        <div className={panelCls}>
-          <span className={headCls}>Arpeggiator</span>
-          <div className="flex flex-col gap-1.5 max-h-64 overflow-y-auto pr-1" aria-label="Arp pattern">
-            {arpCategories.map(([cat, list]) => (
-              <div key={cat} className="flex flex-wrap items-center gap-1">
-                <span className="text-[10px] text-[#5d687e] w-16 shrink-0">{cat}</span>
-                {list.map((p) => (
-                  <button
-                    key={p.id}
-                    type="button"
-                    aria-pressed={arpPatternId === p.id}
-                    onClick={() => {
-                      setArpPatternId(p.id);
-                      setArpGate(null);
-                      setArpOctaves(null);
-                    }}
-                    className={`px-1.5 py-0.5 rounded border border-[#222836] bg-[#141824] text-[11px] hover:border-amber-500/60 ${
-                      arpPatternId === p.id ? 'border-amber-500 bg-amber-500/15 text-amber-200' : ''
-                    }`}
-                  >
-                    {p.name}
-                  </button>
-                ))}
-              </div>
-            ))}
+        <div className={`${panelCls} md:col-span-3 order-first`}>
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <span className={`${headCls} whitespace-nowrap`}>Arpeggiator ({ARP_PATTERNS.length})</span>
+            <button
+              type="button"
+              onClick={() => {
+                const pool = filteredArpPatterns.length > 0 ? filteredArpPatterns : ARP_PATTERNS;
+                const candidates = pool.filter((p) => p.id !== arpPatternId);
+                const pick =
+                  candidates.length > 0
+                    ? candidates[Math.floor(Math.random() * candidates.length)]
+                    : pool[0];
+                if (pick) {
+                  setArpPatternId(pick.id);
+                  setArpGate(null);
+                  setArpOctaves(null);
+                }
+              }}
+              className="px-2 py-0.5 rounded border border-[#2a3245] bg-[#181e2c] hover:border-amber-500/60 text-[11px] text-[#cbd5e1] whitespace-nowrap shrink-0 cursor-pointer"
+              title="Pick a random arpeggiator pattern"
+            >
+              Random Arp
+            </button>
           </div>
-          <label className={labelCls}>
-            Rate
-            <select
-              className={selectCls}
-              value={arpRate ?? ''}
-              onChange={(e) => setArpRate(e.target.value ? Number(e.target.value) : null)}
-              aria-label="Arp rate"
-            >
-              <option value="">Pattern ({arpPattern.division}/beat)</option>
-              {[2, 3, 4, 6].map((r) => (
-                <option key={r} value={r}>
-                  {r}/beat
-                </option>
-              ))}
-            </select>
-          </label>
-          <Slider
-            label={`Gate ${Math.round((arpGate ?? arpPattern.gate) * 100)}%${arpGate === null ? ' (auto)' : ''}`}
-            value={arpGate ?? arpPattern.gate}
-            min={0.05}
-            max={1}
-            step={0.05}
-            onChange={setArpGate}
+          <input
+            type="search"
+            value={arpSearch}
+            onChange={(e) => setArpSearch(e.target.value)}
+            placeholder="Filter patterns (e.g. house, travis, trap, waltz...)"
+            aria-label="Filter arpeggiator patterns"
+            className="w-full rounded border border-[#222836] bg-[#0f131d] px-2 py-1 text-[11px] text-[#e8ecf4] placeholder-[#5d687e] focus:outline-none focus:border-amber-500/60"
           />
-          <label className={labelCls}>
-            Octaves
-            <select
-              className={selectCls}
-              value={arpOctaves ?? ''}
-              onChange={(e) => setArpOctaves(e.target.value ? Number(e.target.value) : null)}
-              aria-label="Arp octaves"
-            >
-              <option value="">{`Pattern (${arpPattern.octaves} oct)`}</option>
-              {[1, 2, 3].map((o) => (
-                <option key={o} value={o}>
-                  {o} oct
-                </option>
-              ))}
-            </select>
-          </label>
-          <Slider
-            label={`Density ${Math.round(arpDensity * 100)}%`}
-            value={arpDensity}
-            min={0.25}
-            max={1}
-            step={0.05}
-            onChange={setArpDensity}
-          />
-          <Slider label={`Rotate ${arpRotate} steps`} value={arpRotate} min={0} max={7} step={1} onChange={setArpRotate} />
-          <Slider label={`Swing ${Math.round(swing * 100)}%`} value={swing} min={0} max={0.5} step={0.01} onChange={setSwing} />
-          <Slider
-            label={`Humanize ${Math.round(humanize * 100)}%`}
-            value={humanize}
-            min={0}
-            max={1}
-            step={0.05}
-            onChange={setHumanize}
-          />
+          <div className="flex flex-col gap-1.5 max-h-64 overflow-y-auto pr-1" aria-label="Arp pattern">
+            {arpCategories.length === 0 ? (
+              <span className="text-[11px] text-[#6b768d] py-2">No matching arpeggiator patterns.</span>
+            ) : (
+              arpCategories.map(([cat, list]) => (
+                <div key={cat} className="flex flex-wrap items-center gap-1">
+                  <span className="text-[10px] text-[#5d687e] w-16 shrink-0">{cat}</span>
+                  {list.map((p) => (
+                    <button
+                      key={p.id}
+                      type="button"
+                      aria-pressed={arpPatternId === p.id}
+                      onClick={() => {
+                        setArpPatternId(p.id);
+                        setArpGate(null);
+                        setArpOctaves(null);
+                      }}
+                      className={`px-1.5 py-0.5 rounded border border-[#222836] bg-[#141824] text-[11px] hover:border-amber-500/60 cursor-pointer ${
+                        arpPatternId === p.id ? 'border-amber-500 bg-amber-500/15 text-amber-200' : ''
+                      }`}
+                    >
+                      {p.name}
+                    </button>
+                  ))}
+                </div>
+              ))
+            )}
+          </div>
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-x-3 gap-y-2 pt-1 border-t border-[#1e2433]">
+            <label className={labelCls}>
+              Rate
+              <select
+                className={selectCls}
+                value={arpRate ?? ''}
+                onChange={(e) => setArpRate(e.target.value ? Number(e.target.value) : null)}
+                aria-label="Arp rate"
+              >
+                <option value="">Pattern ({arpPattern.division}/beat)</option>
+                {[2, 3, 4, 6].map((r) => (
+                  <option key={r} value={r}>
+                    {r}/beat
+                  </option>
+                ))}
+              </select>
+            </label>
+            <label className={labelCls}>
+              Octaves
+              <select
+                className={selectCls}
+                value={arpOctaves ?? ''}
+                onChange={(e) => setArpOctaves(e.target.value ? Number(e.target.value) : null)}
+                aria-label="Arp octaves"
+              >
+                <option value="">{`Pattern (${arpPattern.octaves} oct)`}</option>
+                {[1, 2, 3].map((o) => (
+                  <option key={o} value={o}>
+                    {o} oct
+                  </option>
+                ))}
+              </select>
+            </label>
+            <Slider
+              label={`Gate ${Math.round((arpGate ?? arpPattern.gate) * 100)}%${arpGate === null ? ' (auto)' : ''}`}
+              value={arpGate ?? arpPattern.gate}
+              min={0.05}
+              max={1}
+              step={0.05}
+              onChange={setArpGate}
+            />
+            <Slider
+              label={`Density ${Math.round(arpDensity * 100)}%`}
+              value={arpDensity}
+              min={0.25}
+              max={1}
+              step={0.05}
+              onChange={setArpDensity}
+            />
+            <Slider label={`Rotate ${arpRotate} steps`} value={arpRotate} min={0} max={7} step={1} onChange={setArpRotate} />
+            <Slider label={`Swing ${Math.round(swing * 100)}%`} value={swing} min={0} max={0.5} step={0.01} onChange={setSwing} />
+            <Slider
+              label={`Humanize ${Math.round(humanize * 100)}%`}
+              value={humanize}
+              min={0}
+              max={1}
+              step={0.05}
+              onChange={setHumanize}
+            />
+          </div>
         </div>
 
         <div className={panelCls}>
@@ -912,22 +1015,46 @@ export const HarmonyLabScreen: React.FC<HarmonyLabScreenProps> = ({ onNotify, en
         </div>
 
         <div className={panelCls}>
-          <span className={headCls}>Drums &amp; Perc</span>
-          <label className={labelCls}>
-            Beat
-            <select
-              className={selectCls}
-              value={drumStyle}
-              onChange={(e) => setDrumStyle(e.target.value as DrumStyleId)}
-              aria-label="Drum beat style"
+          <div className="flex items-center justify-between gap-2">
+            <span className={headCls}>Drums &amp; Perc</span>
+            <span className="font-mono text-[10px] text-[#7b879e] tabular-nums">
+              {DRUM_STYLES.length} beats
+            </span>
+          </div>
+          <div className="flex items-center gap-1 min-w-0">
+            <label className={`${labelCls} flex-1 min-w-0`}>
+              <span>Beat</span>
+              <select
+                className={`${selectCls} flex-1 w-full`}
+                value={drumStyle}
+                onChange={(e) => setDrumStyle(e.target.value as DrumStyleId)}
+                aria-label="Drum beat style"
+              >
+                {DRUM_CATEGORIES.map((category) => (
+                  <optgroup key={category} label={category}>
+                    {DRUM_STYLES.filter((d) => d.category === category).map((d) => (
+                      <option key={d.id} value={d.id} title={d.description}>
+                        {d.name}
+                      </option>
+                    ))}
+                  </optgroup>
+                ))}
+              </select>
+            </label>
+            <button
+              type="button"
+              onClick={() => {
+                const others = DRUM_STYLES.filter((d) => d.id !== drumStyle);
+                const pick = others[Math.floor(Math.random() * others.length)];
+                if (pick) setDrumStyle(pick.id);
+              }}
+              aria-label="Random drum beat"
+              title="Random drum beat"
+              className={`${btnCls} !px-1.5 !py-1 shrink-0`}
             >
-              {DRUM_STYLES.map((d) => (
-                <option key={d.id} value={d.id} title={d.description}>
-                  {d.name}
-                </option>
-              ))}
-            </select>
-          </label>
+              <Dices className="w-3 h-3" />
+            </button>
+          </div>
           <button
             type="button"
             aria-pressed={drumPerc}
@@ -945,65 +1072,178 @@ export const HarmonyLabScreen: React.FC<HarmonyLabScreenProps> = ({ onNotify, en
 
       {/* 6. Mixer */}
       <div className={panelCls}>
-        <span className={headCls}>Parts</span>
-        <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-2">
-          {PART_IDS.map((id) => (
-            <div key={id} className="rounded border border-[#222836] bg-[#141824] p-2 flex flex-col gap-1.5">
-              <div className="flex items-center gap-2">
-                <button
-                  type="button"
-                  aria-pressed={parts[id].on}
-                  aria-label={`${PART_LABEL[id]} ${parts[id].on ? 'on' : 'off'}`}
-                  onClick={() => setPart(id, { on: !parts[id].on })}
-                  className={`px-2 py-0.5 rounded text-xs border ${parts[id].on ? 'text-black' : 'text-[#8e9ab0] border-[#222836]'}`}
-                  style={parts[id].on ? { background: PART_COLOR[id], borderColor: PART_COLOR[id] } : undefined}
-                >
-                  {PART_LABEL[id]}
-                </button>
-                <button
-                  type="button"
-                  onClick={() => exportMidi(id)}
-                  aria-label={`Export ${PART_LABEL[id]} as MIDI`}
-                  className={`${btnCls} ml-auto !py-0.5`}
-                >
-                  MIDI
-                </button>
-              </div>
-              <label className={labelCls}>
-                Sound
-                <select
-                  className={selectCls}
-                  value={parts[id].instrument}
-                  onChange={(e) => setPart(id, { instrument: e.target.value as InstrumentId })}
-                  aria-label={`${PART_LABEL[id]} instrument`}
-                >
-                  {id === 'drums'
-                    ? DRUM_KIT_OPTIONS.map((ins) => (
-                        <option key={ins.id} value={ins.id} title={ins.description}>
-                          {ins.name}
-                        </option>
-                      ))
-                    : INSTRUMENT_GROUPS.map(({ group, label }) => (
-                        <optgroup key={group} label={label}>
-                          {INSTRUMENTS.filter((ins) => ins.group === group).map((ins) => (
-                            <option key={ins.id} value={ins.id} title={ins.description}>
-                              {ins.name}
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex items-center gap-2">
+            <span className={headCls}>Parts</span>
+            <span className="font-mono text-[10px] text-[#7b879e] tabular-nums">
+              {filteredMelodicInstruments.length === MELODIC_INSTRUMENTS.length
+                ? `${MELODIC_INSTRUMENTS.length.toLocaleString()} sounds`
+                : `${filteredMelodicInstruments.length.toLocaleString()} / ${MELODIC_INSTRUMENTS.length.toLocaleString()}`}
+            </span>
+          </div>
+          <div className="flex flex-wrap items-center gap-1.5">
+            <select
+              aria-label="Filter part sounds by category"
+              data-testid="harmony-sound-category"
+              value={soundGroupFilter}
+              onChange={(e) =>
+                setSoundGroupFilter(e.target.value as 'all' | Exclude<InstrumentGroup, 'drums'>)
+              }
+              className={selectCls}
+            >
+              <option value="all">All Categories ({MELODIC_INSTRUMENTS.length})</option>
+              {MELODIC_INSTRUMENT_GROUPS.map(({ group, label }) => (
+                <option key={group} value={group}>
+                  {label} ({GROUP_COUNTS[group] ?? 0})
+                </option>
+              ))}
+            </select>
+            <input
+              type="text"
+              aria-label="Search part sounds"
+              data-testid="harmony-sound-search"
+              value={soundSearch}
+              onChange={(e) => setSoundSearch(e.target.value)}
+              placeholder="Filter sounds..."
+              className="bg-[#0b0d12] border border-[#222836] rounded px-2 py-1 text-xs text-[#e8ecf4] placeholder-[#606c82] focus:outline-none focus:border-rose-500 w-36 sm:w-44"
+            />
+          </div>
+        </div>
+        <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+          {PART_IDS.map((id) => {
+            const currentIns = INSTRUMENT_BY_ID.get(parts[id].instrument);
+            const showFallbackCurrent =
+              id !== 'drums' && currentIns && !filteredMelodicIdSet.has(currentIns.id);
+            return (
+              <div key={id} className="rounded border border-[#222836] bg-[#141824] p-2 flex flex-col gap-1.5">
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    aria-pressed={parts[id].on}
+                    aria-label={`${PART_LABEL[id]} ${parts[id].on ? 'on' : 'off'}`}
+                    onClick={() => setPart(id, { on: !parts[id].on })}
+                    className={`px-2 py-0.5 rounded text-xs border ${parts[id].on ? 'text-black' : 'text-[#8e9ab0] border-[#222836]'}`}
+                    style={parts[id].on ? { background: PART_COLOR[id], borderColor: PART_COLOR[id] } : undefined}
+                  >
+                    {PART_LABEL[id]}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => exportMidi(id)}
+                    aria-label={`Export ${PART_LABEL[id]} as MIDI`}
+                    className={`${btnCls} ml-auto !py-0.5`}
+                  >
+                    MIDI
+                  </button>
+                </div>
+                <div className="flex items-center gap-1 min-w-0">
+                  <label className={`${labelCls} flex-1 min-w-0`}>
+                    <span>Sound</span>
+                    <select
+                      className={`${selectCls} flex-1 w-full`}
+                      value={parts[id].instrument}
+                      onChange={(e) => setPart(id, { instrument: e.target.value as InstrumentId })}
+                      aria-label={`${PART_LABEL[id]} instrument`}
+                    >
+                      {id === 'drums' ? (
+                        DRUM_KIT_OPTIONS.map((ins) => (
+                          <option key={ins.id} value={ins.id} title={ins.description}>
+                            {ins.name}
+                          </option>
+                        ))
+                      ) : (
+                        <>
+                          {showFallbackCurrent && currentIns && (
+                            <option value={currentIns.id} title={currentIns.description}>
+                              {currentIns.name} (Active)
                             </option>
-                          ))}
-                        </optgroup>
-                      ))}
-                </select>
-              </label>
-              <Slider
-                label={`Volume ${Math.round(parts[id].volume * 100)}%`}
-                value={parts[id].volume}
-                min={0}
-                max={1}
-                step={0.01}
-                onChange={(v) => setPart(id, { volume: v })}
-              />
-            </div>
-          ))}
+                          )}
+                          {melodicOptGroups}
+                        </>
+                      )}
+                    </select>
+                  </label>
+                  {id === 'drums' ? (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const others = DRUM_KIT_OPTIONS.filter((k) => k.id !== parts.drums.instrument);
+                        const pick = others[Math.floor(Math.random() * others.length)];
+                        if (pick) setPart('drums', { instrument: pick.id });
+                      }}
+                      aria-label="Random Drums kit"
+                      title="Random Drums kit"
+                      className={`${btnCls} !px-1.5 !py-1 shrink-0`}
+                    >
+                      <Dices className="w-3 h-3" />
+                    </button>
+                  ) : (
+                    <button
+                      type="button"
+                      disabled={filteredMelodicInstruments.length === 0}
+                      onClick={() => {
+                        if (filteredMelodicInstruments.length === 0) return;
+                        const pick =
+                          filteredMelodicInstruments[
+                            Math.floor(Math.random() * filteredMelodicInstruments.length)
+                          ];
+                        setPart(id, { instrument: pick.id });
+                      }}
+                      aria-label={`Random ${PART_LABEL[id]} sound`}
+                      title={`Random ${PART_LABEL[id]} sound`}
+                      className={`${btnCls} !px-1.5 !py-1 shrink-0 disabled:opacity-40`}
+                    >
+                      <Dices className="w-3 h-3" />
+                    </button>
+                  )}
+                </div>
+                {id === 'drums' && (
+                  <div className="flex items-center gap-1 min-w-0">
+                    <label className={`${labelCls} flex-1 min-w-0`}>
+                      <span>Beat</span>
+                      <select
+                        className={`${selectCls} flex-1 w-full`}
+                        value={drumStyle}
+                        onChange={(e) => setDrumStyle(e.target.value as DrumStyleId)}
+                        aria-label="Drums beat pattern"
+                      >
+                        {DRUM_CATEGORIES.map((category) => (
+                          <optgroup key={category} label={category}>
+                            {DRUM_STYLES.filter((d) => d.category === category).map((d) => (
+                              <option key={d.id} value={d.id} title={d.description}>
+                                {d.name}
+                              </option>
+                            ))}
+                          </optgroup>
+                        ))}
+                      </select>
+                    </label>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const others = DRUM_STYLES.filter((d) => d.id !== drumStyle);
+                        const pick = others[Math.floor(Math.random() * others.length)];
+                        if (pick) setDrumStyle(pick.id);
+                      }}
+                      aria-label="Random Drums beat"
+                      title="Random Drums beat"
+                      className={`${btnCls} !px-1.5 !py-1 shrink-0`}
+                    >
+                      <Dices className="w-3 h-3" />
+                    </button>
+                  </div>
+                )}
+                <Slider
+                  label={`Volume ${Math.round(parts[id].volume * 100)}%`}
+                  value={parts[id].volume}
+                  min={0}
+                  max={1}
+                  step={0.01}
+                  onChange={(v) => setPart(id, { volume: v })}
+                />
+              </div>
+            );
+          })}
         </div>
       </div>
 

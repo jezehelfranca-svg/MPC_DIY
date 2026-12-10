@@ -47,6 +47,10 @@ import {
   type SynthPatch,
 } from './engine/patchDesigner';
 import {
+  findSoundDesignByName,
+  getSoundDesignPatchById,
+} from './engine/soundDesignCatalog';
+import {
   createBlankSequence,
   createDefaultPadConfigs,
   createDefaultSongBlocks,
@@ -2601,7 +2605,10 @@ export default function App() {
         // (opened from file://) has none, so it falls back to the built-in designer.
         const serverless = import.meta.env.MODE === 'single' || window.location.protocol === 'file:';
         if (aiEngineMode === 'builtin' || serverless) {
-          const designed = runOfflineSoundDesigner(promptText, patch);
+          const exactEntry = findSoundDesignByName(promptText);
+          const designed = exactEntry
+            ? JSON.parse(JSON.stringify(getSoundDesignPatchById(exactEntry.id)!))
+            : runOfflineSoundDesigner(promptText, patch);
           applyNewPatch(designed);
           notify(
             serverless && aiEngineMode !== 'builtin'
@@ -2632,6 +2639,17 @@ export default function App() {
       }
     },
     [aiEngineMode, applyNewPatch, ensureAudioReady, handleAuditionChord, isLydianLatched, isPlaying, notify, patch]
+  );
+
+  const handleLoadPreset = useCallback(
+    (presetKey: string) => {
+      const preset = PRESET_PATCHES[presetKey] ?? getSoundDesignPatchById(presetKey);
+      if (!preset) return;
+      ensureAudioReady();
+      applyNewPatch(JSON.parse(JSON.stringify(preset)));
+      notify(`Loaded sound "${preset.name}".`, 'success');
+    },
+    [applyNewPatch, ensureAudioReady, notify]
   );
 
   // -------------------------
@@ -4256,13 +4274,7 @@ export default function App() {
                 arpOctaves={arpOctaves}
                 onAiEngineModeChange={setAiEngineMode}
                 onPromptDesign={handlePromptDesign}
-                onLoadPreset={(presetKey) => {
-                  const preset = PRESET_PATCHES[presetKey];
-                  if (!preset) return;
-                  ensureAudioReady();
-                  applyNewPatch(JSON.parse(JSON.stringify(preset)));
-                  notify(`Loaded preset "${preset.name}".`, 'success');
-                }}
+                onLoadPreset={handleLoadPreset}
                 onUpdatePatch={applyNewPatch}
                 onCycleMirror={() => {
                   const order: MirrorMode[] = ['off', 'mirror', 'dual'];
@@ -4385,11 +4397,13 @@ export default function App() {
           activeNotes={activeNotes}
           keybedTarget={keybedTarget}
           selectedPadName={selectedPadConfig.shortLabel}
+          activePatchName={patch.name}
           pitchBend={pitchBend}
           modWheel={modWheel}
           keyFocus={keyFocus}
           onOctaveChange={(delta) => setBaseOctave((o) => Math.max(1, Math.min(5, o + delta)))}
           onKeybedTargetChange={setKeybedTarget}
+          onSelectSoundDesign={handleLoadPreset}
           onPitchBendChange={(st) => {
             setPitchBend(st);
             mpcAudio.setPitchBend(st);

@@ -23,10 +23,10 @@ function assertValid(notes: NoteEvent[], loopBeats: number, label: string) {
   }
 }
 
-test('DRUM_STYLES lists 8 unique styles and is re-exported from the index', () => {
-  assert.equal(DRUM_STYLES.length, 8);
-  assert.equal(new Set(DRUM_STYLES.map((s) => s.id)).size, 8);
-  assert.ok(DRUM_STYLES.every((s) => s.name && s.description));
+test('DRUM_STYLES lists 36 unique categorized styles and is re-exported from the index', () => {
+  assert.equal(DRUM_STYLES.length, 36);
+  assert.equal(new Set(DRUM_STYLES.map((s) => s.id)).size, 36);
+  assert.ok(DRUM_STYLES.every((s) => s.name && s.description && s.category));
   assert.equal(harmony.generateDrums, generateDrums);
   assert.equal(harmony.DRUM_STYLES, DRUM_STYLES);
   assert.equal(harmony.DRUM_MIDI, DRUM_MIDI);

@@ -1,13 +1,30 @@
 import { PRESET_PATCHES, sanitizePatch, type SynthPatch } from '../patchDesigner';
+import {
+  getSoundDesignPatchById,
+  HARMONY_SOUND_DESIGNS,
+  SOUND_DESIGN_CATEGORIES,
+  type SoundDesignCategory,
+} from '../soundDesignCatalog';
 import { DRUM_MIDI } from './drums';
 import type { DrumInstrumentId, EdmInstrumentId, InstrumentId } from './types';
+
+export type InstrumentGroup = 'classic' | 'edm' | 'drums' | SoundDesignCategory;
 
 export interface InstrumentInfo {
   id: InstrumentId;
   name: string;
   description: string;
-  group: 'classic' | 'edm' | 'drums';
+  group: InstrumentGroup;
 }
+
+export const MELODIC_INSTRUMENT_GROUPS: ReadonlyArray<{
+  group: Exclude<InstrumentGroup, 'drums'>;
+  label: string;
+}> = [
+  { group: 'classic', label: 'Classic' },
+  { group: 'edm', label: 'EDM & Electronic' },
+  ...SOUND_DESIGN_CATEGORIES.map((c) => ({ group: c.id, label: c.label })),
+];
 
 /** Per-kit synthesis settings. Frequencies in Hz, times in seconds. */
 interface DrumKit {
@@ -65,6 +82,90 @@ const DRUM_KITS: Record<DrumInstrumentId, DrumKit> = {
     hat: { highpass: 7200, closed: 0.055, open: 0.48 },
     rim: { freq: 2050, q: 10, decay: 0.045 },
   },
+  kitBoomBap: {
+    name: 'SP-1200 Boom Bap Kit',
+    description: 'Crunchy 12-bit punch kick, gritty snare and tight dusty hats.',
+    level: 0.5,
+    tone: 6400,
+    kick: { from: 155, to: 54, sweep: 0.065, decay: 0.34, drive: 0.28 },
+    snare: { tone: 195, toneDecay: 0.11, highpass: 1100, noiseDecay: 0.19 },
+    clap: { freq: 1050, spacing: 0.013, decay: 0.2 },
+    hat: { highpass: 5400, closed: 0.042, open: 0.26 },
+    rim: { freq: 1550, q: 8, decay: 0.055 },
+  },
+  kitTrapSub: {
+    name: 'Trap Sub 808 Kit',
+    description: 'Massive sustained sub-808 kick, razor trap snare and glassy hats.',
+    level: 0.5,
+    kick: { from: 125, to: 38, sweep: 0.14, decay: 0.85, drive: 0.32 },
+    snare: { tone: 245, toneDecay: 0.07, highpass: 2400, noiseDecay: 0.16 },
+    clap: { freq: 1750, spacing: 0.008, decay: 0.24 },
+    hat: { highpass: 10500, closed: 0.028, open: 0.32 },
+    rim: { freq: 2700, q: 12, decay: 0.038 },
+  },
+  kitDnbBreak: {
+    name: 'Jungle / DnB Break Kit',
+    description: 'Tight high-punch kick, sharp breakbeat snare and brisk hats.',
+    level: 0.48,
+    kick: { from: 210, to: 62, sweep: 0.045, decay: 0.24, drive: 0.34 },
+    snare: { tone: 265, toneDecay: 0.085, highpass: 1900, noiseDecay: 0.15 },
+    clap: { freq: 1550, spacing: 0.008, decay: 0.18 },
+    hat: { highpass: 8600, closed: 0.032, open: 0.22 },
+    rim: { freq: 2300, q: 11, decay: 0.035 },
+  },
+  kitAcoustic: {
+    name: 'Studio Acoustic Kit',
+    description: 'Natural warm kick, woody studio snare and balanced brass hats.',
+    level: 0.48,
+    tone: 9500,
+    kick: { from: 135, to: 56, sweep: 0.06, decay: 0.28, drive: 0.08 },
+    snare: { tone: 185, toneDecay: 0.13, highpass: 1400, noiseDecay: 0.22 },
+    clap: { freq: 1200, spacing: 0.015, decay: 0.19 },
+    hat: { highpass: 6800, closed: 0.048, open: 0.38 },
+    rim: { freq: 1400, q: 7, decay: 0.06 },
+  },
+  kitAfroPerc: {
+    name: 'Afro / Latin Perc Kit',
+    description: 'Warm resonant kick, woody clave rim and crisp shaker hats.',
+    level: 0.5,
+    tone: 8200,
+    kick: { from: 150, to: 52, sweep: 0.075, decay: 0.36, drive: 0.12 },
+    snare: { tone: 215, toneDecay: 0.09, highpass: 1650, noiseDecay: 0.14 },
+    clap: { freq: 1350, spacing: 0.011, decay: 0.17 },
+    hat: { highpass: 6200, closed: 0.058, open: 0.24 },
+    rim: { freq: 1850, q: 14, decay: 0.065 },
+  },
+  kitSynthwave: {
+    name: 'LinnDrum 80s Kit',
+    description: 'Big retro stadium kick, gated-feel snare and airy 80s clap.',
+    level: 0.48,
+    kick: { from: 190, to: 48, sweep: 0.07, decay: 0.44, drive: 0.24 },
+    snare: { tone: 175, toneDecay: 0.14, highpass: 1300, noiseDecay: 0.32 },
+    clap: { freq: 1400, spacing: 0.013, decay: 0.34 },
+    hat: { highpass: 7800, closed: 0.044, open: 0.42 },
+    rim: { freq: 1950, q: 9, decay: 0.05 },
+  },
+  kitTechno: {
+    name: 'Berlin Techno Kit',
+    description: 'Heavy driven industrial kick, metallic clap and piercing hats.',
+    level: 0.46,
+    kick: { from: 240, to: 44, sweep: 0.065, decay: 0.52, drive: 0.55 },
+    snare: { tone: 220, toneDecay: 0.08, highpass: 2500, noiseDecay: 0.2 },
+    clap: { freq: 1900, spacing: 0.007, decay: 0.28 },
+    hat: { highpass: 9800, closed: 0.036, open: 0.44 },
+    rim: { freq: 2900, q: 13, decay: 0.042 },
+  },
+  kitJazzBrush: {
+    name: 'Neo-Soul / Jazz Kit',
+    description: 'Soft feathered kick, delicate rim and mellow brushed hats.',
+    level: 0.46,
+    tone: 5600,
+    kick: { from: 118, to: 52, sweep: 0.08, decay: 0.26, drive: 0.04 },
+    snare: { tone: 170, toneDecay: 0.12, highpass: 950, noiseDecay: 0.16 },
+    clap: { freq: 980, spacing: 0.016, decay: 0.15 },
+    hat: { highpass: 4600, closed: 0.065, open: 0.34 },
+    rim: { freq: 1280, q: 7, decay: 0.055 },
+  },
 };
 
 function isDrumInstrument(id: InstrumentId): id is DrumInstrumentId {
@@ -108,6 +209,14 @@ export const INSTRUMENTS: InstrumentInfo[] = [
       name: DRUM_KITS[id].name,
       description: DRUM_KITS[id].description,
       group: 'drums',
+    }),
+  ),
+  ...HARMONY_SOUND_DESIGNS.map(
+    (entry): InstrumentInfo => ({
+      id: entry.id,
+      name: entry.name,
+      description: entry.description,
+      group: entry.category,
     }),
   ),
 ];
@@ -477,8 +586,11 @@ export function playNote(
       break;
     }
     default: {
-      // EDM patches (chorus/delay/reverb sends are not rendered per voice).
-      const patch = EDM_PATCHES[instrument];
+      // SynthPatch playback for EDM presets and Sound Design Library entries.
+      const patch =
+        (instrument in EDM_PATCHES
+          ? EDM_PATCHES[instrument as EdmInstrumentId]
+          : getSoundDesignPatchById(instrument)) ?? EDM_PATCHES.electronight;
       const { type, spread } = patch.oscillator;
       const fat = type.startsWith('fat');
       const wave = (fat ? type.slice(3) : type) as OscillatorType;

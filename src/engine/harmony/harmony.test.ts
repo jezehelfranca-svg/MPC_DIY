@@ -132,6 +132,21 @@ test('arp traversal engines', () => {
   assert.deepEqual(first('infiniteSpiral', 11), [60, 79, 64, 76, 67, 72, 67, 76, 64, 79, 60]);
   // Dyads a third apart in pool steps, each pair sounding together.
   assert.deepEqual(first('divisiDyads', 8), [60, 67, 64, 72, 67, 76, 72, 79]);
+  // New traversal engines: inclusive up-down, double-tap, descending thirds, pyramid, travis pick, waltz oom-pah, bass-chord
+  assert.deepEqual(first('junoTurnaround', 12), [60, 64, 67, 72, 76, 79, 79, 76, 72, 67, 64, 60]);
+  assert.deepEqual(first('doubleTapClimb', 6), [60, 60, 64, 64, 67, 67]);
+  assert.deepEqual(first('neoclassicalFall', 8), [79, 72, 76, 67, 72, 64, 67, 60]);
+  assert.deepEqual(first('glassPyramid', 10), [60, 60, 64, 60, 64, 67, 60, 64, 67, 72]);
+  // Travis picking over a 4-note chord alternates thumb (0/1) with upper fingers (2/3)
+  assert.deepEqual(
+    generateArp([[60, 64, 67, 71]], [2], getArpPattern('travisPicking'), { seed: 1 }).map((n) => n.midi),
+    [60, 67, 64, 71, 60, 71, 64, 67]
+  );
+  // Waltz Oom-Pah: root bass then upper chord twice
+  assert.deepEqual(first('waltzOomPah', 5), [60, 64, 67, 64, 67]);
+  // Reggae Skank: root bass on downbeat, upper chord on offbeat
+  assert.deepEqual(first('reggaeSkank', 6), [60, 64, 67, 60, 64, 67]);
+  assert.ok(ARP_PATTERNS.length >= 66);
   // Tiny pools must not index out of range.
   for (const p of ARP_PATTERNS) {
     for (const chord of [[60], [60, 67]]) {

@@ -1,4 +1,5 @@
 /** Shared contracts for the Harmony Lab modules. Times and durations are in beats (quarter notes). */
+import type { SoundDesignId } from '../soundDesignCatalog';
 
 export interface NoteEvent {
   midi: number; // 0..127
@@ -31,6 +32,20 @@ export type EdmInstrumentId =
   | 'chasingCar'
   | 'coinSweeper';
 
-export type DrumInstrumentId = 'kitMpc808' | 'kitElectro' | 'kitLofi' | 'kitHouse';
+export type DrumInstrumentId =
+  | 'kitMpc808'
+  | 'kitElectro'
+  | 'kitLofi'
+  | 'kitHouse'
+  | 'kitBoomBap'
+  | 'kitTrapSub'
+  | 'kitDnbBreak'
+  | 'kitAcoustic'
+  | 'kitAfroPerc'
+  | 'kitSynthwave'
+  | 'kitTechno'
+  | 'kitJazzBrush';
 
-export type InstrumentId = ClassicInstrumentId | EdmInstrumentId | DrumInstrumentId;
+export type SoundDesignInstrumentId = SoundDesignId;
+
+export type InstrumentId = ClassicInstrumentId | EdmInstrumentId | DrumInstrumentId | SoundDesignInstrumentId;
