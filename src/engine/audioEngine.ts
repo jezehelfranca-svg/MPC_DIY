@@ -1,5 +1,6 @@
 import { noteNameToFreq, semitonesToPlaybackRate } from './musicTheory';
 import { DEFAULT_PATCH, sanitizePatch, type SynthPatch } from './patchDesigner';
+import { computeKeygroupGateEnvelope } from './pianoRoll';
 import { getKeygroupSemitoneOffset } from './pitchDetect';
 import { getPreviewPadBuffer, synthesizePadBuffer } from './sampleFactory';
 import type { PadConfig } from './sequencerLogic';
@@ -11,6 +12,9 @@ import {
   type PerformFxId,
   type PerformFxValues,
 } from './performFx';
+
+/** Overlapping sequencer synth notes allowed before the oldest is faded out. */
+export const MAX_SCHEDULED_SYNTH_VOICES = 32;
 
 const SILENT_WAV_URI =
   'data:audio/wav;base64,UklGRigAAABXQVZFZm10IBIAAAABAAEARKwAAIhYAQACABAAAABkYXRhAgAAAAEA';
@@ -176,6 +180,8 @@ export class MpcAudioEngine {
   private scheduledSynthVoices = new Set<ScheduledSynthVoice>();
   private scheduledSynthByKey = new Map<string, ScheduledSynthVoice>();
   private keygroupVoices = new Map<string, ActivePadVoice>();
+  /** Sequencer keygroup notes, kept apart from the live (held key) `keygroupVoices`. */
+  private scheduledKeygroupVoices = new Map<ActivePadVoice, { key: string; startAt: number; endAt: number }>();
   private activePadVoices = new Set<ActivePadVoice>();
   private padBuffers = new Map<string, AudioBuffer>();
   /** Decoded PCM waiting for an AudioContext (browsers without the AudioBuffer constructor). */
@@ -722,6 +728,7 @@ export class MpcAudioEngine {
         }
       } catch (_) {}
       this.activePadVoices.delete(active);
+      this.scheduledKeygroupVoices.delete(active);
       for (const [note, voice] of Array.from(this.keygroupVoices)) {
         if (voice === active) this.keygroupVoices.delete(note);
       }
@@ -814,11 +821,13 @@ export class MpcAudioEngine {
       chokeGroupOverride?: number;
       /** Audio-clock time to start at (sequencer lookahead). Omit to play now. */
       when?: number;
+      /** Fixed note length: replaces the one-shot decay and stops the voice when it elapses. */
+      gateSec?: number;
     }
-  ): void {
-    if (pad.muted || !this.ctx || !this.drumBus) return;
+  ): ActivePadVoice | null {
+    if (pad.muted || !this.ctx || !this.drumBus) return null;
     const rawBuffer = this.ensurePadBuffer(pad);
-    if (!rawBuffer) return;
+    if (!rawBuffer) return null;
 
     const effectiveChokeGroup = overrides?.chokeGroupOverride ?? pad.chokeGroup;
 
@@ -857,8 +866,9 @@ export class MpcAudioEngine {
     const gain = this.ctx.createGain();
     const targetGain = Math.max(0.01, Math.min(1.8, pad.gain * velocity));
     const attack = Math.max(0.001, pad.attack);
+    const gateSec = overrides?.gateSec;
     gain.gain.setValueAtTime(0.0001, now);
-    gain.gain.linearRampToValueAtTime(targetGain, now + attack);
+    if (gateSec === undefined) gain.gain.linearRampToValueAtTime(targetGain, now + attack);
 
     const rawStartNorm = overrides?.startNorm ?? pad.startNorm;
     const rawEndNorm = overrides?.endNorm ?? pad.endNorm;
@@ -902,6 +912,7 @@ export class MpcAudioEngine {
 
     source.onended = () => {
       this.activePadVoices.delete(voiceRecord);
+      this.scheduledKeygroupVoices.delete(voiceRecord);
       if (overrides?.keygroupNote && this.keygroupVoices.get(overrides.keygroupNote) === voiceRecord) {
         this.keygroupVoices.delete(overrides.keygroupNote);
       }
@@ -913,6 +924,21 @@ export class MpcAudioEngine {
 
     const effectiveRate = baseRate * this.tapeRate;
     const realDuration = playDurSec / Math.max(0.15, effectiveRate);
+    if (gateSec !== undefined) {
+      const env = computeKeygroupGateEnvelope({
+        gateSec,
+        regionSec: realDuration,
+        attackSec: attack,
+        targetGain,
+        releaseSec: pad.release,
+      });
+      gain.gain.linearRampToValueAtTime(env.peakGain, now + env.attackEndSec);
+      gain.gain.setValueAtTime(env.peakGain, now + env.fadeStartSec);
+      gain.gain.linearRampToValueAtTime(0.0001, now + env.endSec);
+      source.start(now, offsetSec, playDurSec);
+      source.stop(now + env.stopSec);
+      return voiceRecord;
+    }
     let decayScheduled = false;
     if (pad.triggerMode === 'oneshot' && !overrides?.keygroupNote) {
       const decayTime = Math.min(realDuration, Math.max(0.05, pad.decay));
@@ -934,20 +960,65 @@ export class MpcAudioEngine {
       gain.gain.setValueAtTime(targetGain, relStart);
       gain.gain.linearRampToValueAtTime(0.0001, now + realDuration);
     }
+    return voiceRecord;
   }
 
-  public triggerKeygroupNote(pad: PadConfig, noteName: string, velocity = 0.85): void {
+  /**
+   * Sequencer keygroup note: plays the pad pitched to `noteName` at audio time
+   * `when` for `durationSec`. Notes are polyphonic (the pad's choke group is
+   * ignored); a new note with the same name and voiceId cuts the previous one.
+   * Dropped unless the context is already running: a deferred start could sound
+   * after Stop, out of reach of `cancelScheduledNotes`.
+   */
+  public scheduleKeygroupNote(
+    pad: PadConfig,
+    noteName: string,
+    velocity: number,
+    when: number,
+    durationSec: number,
+    voiceId?: string
+  ): void {
+    if (pad.muted || !this.ctx || !this.drumBus || this.ctx.state !== 'running') return;
+    const tuneSemitones = pad.tune + getKeygroupSemitoneOffset(noteName, pad.rootNote);
+    const gateSec = Math.max(0.03, durationSec);
+    const key = synthVoiceKey(noteName, voiceId);
+    const startAt = Math.max(this.ctx.currentTime, when);
+
+    for (const [voice, meta] of this.scheduledKeygroupVoices) {
+      if (meta.key !== key || meta.startAt > startAt || meta.endAt <= startAt) continue;
+      meta.endAt = startAt;
+      fadeOutAt(voice.gain.gain, startAt, 0.02);
+      try {
+        voice.source.stop(startAt + 0.025);
+      } catch (_) {}
+    }
+    const voice = this.triggerPadImmediate(pad, velocity, {
+      tuneSemitones,
+      chokeGroupOverride: 0,
+      when: startAt,
+      gateSec,
+    });
+    if (voice) this.scheduledKeygroupVoices.set(voice, { key, startAt, endAt: startAt + gateSec });
+  }
+
+  /**
+   * Held keygroup note. A `voiceId` gives the caller its own voices: they neither
+   * replace nor choke the keybed / MIDI notes, and are released with the same id.
+   */
+  public triggerKeygroupNote(pad: PadConfig, noteName: string, velocity = 0.85, voiceId?: string): void {
     const semitoneOffset = getKeygroupSemitoneOffset(noteName, pad.rootNote); // unset keynote = C4
     this.triggerPad(pad, velocity, {
       tuneSemitones: pad.tune + semitoneOffset,
-      keygroupNote: noteName,
+      keygroupNote: synthVoiceKey(noteName, voiceId),
+      chokeGroupOverride: voiceId ? 0 : undefined,
     });
   }
 
-  public releaseKeygroupNote(noteName: string): void {
-    const voice = this.keygroupVoices.get(noteName);
+  public releaseKeygroupNote(noteName: string, voiceId?: string): void {
+    const key = synthVoiceKey(noteName, voiceId);
+    const voice = this.keygroupVoices.get(key);
     if (!voice || !this.ctx) return;
-    this.keygroupVoices.delete(noteName);
+    this.keygroupVoices.delete(key);
     const now = this.ctx.currentTime;
     try {
       voice.gain.gain.cancelScheduledValues(now);
@@ -1145,10 +1216,10 @@ export class MpcAudioEngine {
 
     // Polyphony guard: fade the oldest overlapping scheduled voices
     const live = Array.from(this.scheduledSynthVoices).filter((v) => v.endAt > startAt);
-    if (live.length >= 16) {
+    if (live.length >= MAX_SCHEDULED_SYNTH_VOICES) {
       live
         .sort((a, b) => a.startAt - b.startAt)
-        .slice(0, live.length - 15)
+        .slice(0, live.length - (MAX_SCHEDULED_SYNTH_VOICES - 1))
         .forEach((v) => this.endScheduledVoice(v, startAt, 0.02));
     }
 
@@ -1210,6 +1281,20 @@ export class MpcAudioEngine {
         this.endScheduledVoice(v, now, 0.03);
       }
     }
+    for (const [voice, meta] of Array.from(this.scheduledKeygroupVoices)) {
+      try {
+        if (meta.startAt > now) {
+          voice.gain.gain.cancelScheduledValues(0);
+          voice.gain.gain.setValueAtTime(0, now);
+          voice.source.stop(now);
+        } else {
+          fadeOutAt(voice.gain.gain, now, 0.03);
+          voice.source.stop(now + 0.04);
+        }
+      } catch (_) {}
+      this.activePadVoices.delete(voice);
+    }
+    this.scheduledKeygroupVoices.clear();
     for (const active of Array.from(this.activePadVoices)) {
       if (active.startAt !== undefined && active.startAt > now) {
         try {

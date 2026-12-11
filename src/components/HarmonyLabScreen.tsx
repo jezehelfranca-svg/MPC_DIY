@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { ArrowLeft, ArrowRight, Download, Dices, Play, Plus, Square, Trash2, X } from 'lucide-react';
+import { ArrowLeft, ArrowRight, Download, Dices, Piano, Play, Plus, Square, Trash2, X } from 'lucide-react';
 import { mpcAudio } from '../engine/audioEngine';
 import {
   ARP_PATTERNS,
@@ -49,6 +49,7 @@ import { DEFAULT_PROGRAMS, downloadMidi, writeMidiFile } from '../engine/harmony
 interface HarmonyLabScreenProps {
   onNotify: (text: string, tone?: 'info' | 'success' | 'error') => void;
   ensureAudioReady: () => boolean | void;
+  onSendToPianoRoll?: (events: NoteEvent[], label: string) => void;
 }
 
 interface ProgItem {
@@ -123,7 +124,11 @@ function initialProgression(): { items: ProgItem[]; nextId: number } {
   };
 }
 
-export const HarmonyLabScreen: React.FC<HarmonyLabScreenProps> = ({ onNotify, ensureAudioReady }) => {
+export const HarmonyLabScreen: React.FC<HarmonyLabScreenProps> = ({
+  onNotify,
+  ensureAudioReady,
+  onSendToPianoRoll,
+}) => {
   const initial = useMemo(initialProgression, []);
   const nextIdRef = useRef(initial.nextId);
   const [progression, setProgression] = useState<ProgItem[]>(initial.items);
@@ -502,6 +507,19 @@ export const HarmonyLabScreen: React.FC<HarmonyLabScreenProps> = ({ onNotify, en
     onNotify(`Exported ${filename}`, 'success');
   };
 
+  /** Sends the arpeggio when its part is on, otherwise the voiced chords. */
+  const sendToPianoRoll = () => {
+    if (!onSendToPianoRoll) return;
+    const useArp = parts.arp.on && arpNotes.length > 0;
+    const events = useArp ? arpNotes : chordNotes;
+    if (events.length === 0) {
+      onNotify('Add a chord to the progression first', 'info');
+      return;
+    }
+    stopPlayback();
+    onSendToPianoRoll(events, `${keyName} ${SCALES[scaleId]?.name ?? scaleId} ${useArp ? 'arp' : 'chords'}`);
+  };
+
   const setPart = (id: PartId, patch: Partial<PartState>) =>
     setParts((prev) => ({ ...prev, [id]: { ...prev[id], ...patch } }));
 
@@ -672,7 +690,17 @@ export const HarmonyLabScreen: React.FC<HarmonyLabScreenProps> = ({ onNotify, en
             />
             Follow style key
           </label>
-          <button type="button" data-testid="harmony-export" onClick={() => exportMidi()} className={`${btnCls} ml-auto`}>
+          <button
+            type="button"
+            data-testid="harmony-to-piano-roll"
+            onClick={sendToPianoRoll}
+            disabled={!onSendToPianoRoll}
+            title="Replace the active sequence's Piano Roll notes with this arpeggio (or the chords when Arp is off)"
+            className={`${btnCls} ml-auto disabled:opacity-40`}
+          >
+            <Piano size={13} /> → Piano Roll
+          </button>
+          <button type="button" data-testid="harmony-export" onClick={() => exportMidi()} className={btnCls}>
             <Download size={13} /> Export MIDI
           </button>
         </div>

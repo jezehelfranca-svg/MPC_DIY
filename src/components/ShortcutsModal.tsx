@@ -48,6 +48,28 @@ const SECTIONS: ShortcutSection[] = [
     ],
   },
   {
+    title: 'Piano Roll & LoopCraft',
+    rows: [
+      { keys: ['Ctrl+B'], action: 'Duplicate the selected notes (or all notes) into the next bar' },
+      { keys: ['↑', '↓'], action: 'Transpose the selected notes by a semitone' },
+      { keys: ['Shift+↑', 'Shift+↓'], action: 'Transpose the selected notes by an octave' },
+      { keys: ['Delete', 'Backspace'], action: 'Delete the selected notes' },
+      { keys: ['Ctrl+A'], action: 'Select all notes (Esc clears the selection)' },
+      {
+        keys: ['L', 'Shift+L'],
+        action: 'Switch Pattern ↔ Song playback (use Shift+L while QWERTY focus is Piano)',
+      },
+    ],
+  },
+  {
+    title: 'Workspace Views',
+    rows: [
+      { keys: ['Alt+1', 'Alt+2', 'Alt+3', 'Alt+4'], action: 'Sampler · Chop Studio · Sequencer · Piano Roll' },
+      { keys: ['Alt+5', 'Alt+6', 'Alt+7', 'Alt+8'], action: 'Synth & AI · Torus Matrix · Mixer · Harmony Lab' },
+      { keys: ['F6', 'F7', 'F9'], action: 'Sequencer · Piano Roll · Mixer' },
+    ],
+  },
+  {
     title: 'Classic MPC Workflows',
     rows: [
       {

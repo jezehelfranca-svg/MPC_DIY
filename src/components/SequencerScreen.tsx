@@ -6,6 +6,7 @@ import {
   CopyPlus,
   Download,
   GitBranch,
+  GanttChart,
   Layers,
   ListMusic,
   Merge,
@@ -28,6 +29,7 @@ import {
   type SongBlock,
 } from '../engine/sequencerLogic';
 import { LayerChip } from './LayerChip';
+import { PlaylistTimelineView } from './PlaylistTimelineView';
 import { SongFlowView } from './SongFlowView';
 
 interface SequencerScreenProps {
@@ -81,6 +83,8 @@ interface SequencerScreenProps {
   stackStep: number;
   onReorderSongBlock: (fromIdx: number, toIdx: number) => void;
   onToggleSongPlay: () => void;
+  onToggleSongMode: () => void;
+  onDuplicateSongBlock: (blockId: string) => void;
   onAddSongBlock: (seqId: string) => void;
   onUpdateSongBlock: (blockId: string, patch: Partial<Pick<SongBlock, 'seqId' | 'repeats'>>) => void;
   onMoveSongBlock: (blockId: string, dir: -1 | 1) => void;
@@ -133,6 +137,8 @@ export const SequencerScreen: React.FC<SequencerScreenProps> = ({
   onClearPattern,
   onAuditionTrack,
   onToggleSongPlay,
+  onToggleSongMode,
+  onDuplicateSongBlock,
   onAddSongBlock,
   onUpdateSongBlock,
   onMoveSongBlock,
@@ -147,7 +153,7 @@ export const SequencerScreen: React.FC<SequencerScreenProps> = ({
   stackStep,
   onReorderSongBlock,
 }) => {
-  const [subView, setSubView] = useState<'grid' | 'song' | 'flow'>('grid');
+  const [subView, setSubView] = useState<'grid' | 'playlist' | 'song' | 'flow'>('grid');
   const [viewedBar, setViewedBar] = useState<number>(0);
   const [resamplePadChoice, setResamplePadChoice] = useState<string | null>(null);
   const resamplePadId =
@@ -211,7 +217,9 @@ export const SequencerScreen: React.FC<SequencerScreenProps> = ({
         <div className="flex flex-wrap items-center gap-2.5">
           <div>
             <h2 className="font-display text-sm font-semibold text-[#f1f5f9]">
-              {subView === 'flow'
+              {subView === 'playlist'
+                ? 'Playlist · Arrangement Timeline'
+                : subView === 'flow'
                 ? 'Song Flow · Node Chain'
                 : subView === 'song'
                 ? 'MPC Song Mode · Arranger'
@@ -256,6 +264,19 @@ export const SequencerScreen: React.FC<SequencerScreenProps> = ({
               }`}
             >
               Grid
+            </button>
+            <button
+              type="button"
+              onClick={() => setSubView('playlist')}
+              aria-pressed={subView === 'playlist'}
+              className={`px-2 py-1 rounded font-semibold flex items-center gap-1 cursor-pointer transition-colors ${
+                subView === 'playlist'
+                  ? 'bg-violet-500 text-slate-950'
+                  : 'text-[#9aa5ba] hover:text-white'
+              }`}
+            >
+              <GanttChart className="w-3 h-3" />
+              <span>Playlist</span>
             </button>
             <button
               type="button"
@@ -411,7 +432,28 @@ export const SequencerScreen: React.FC<SequencerScreenProps> = ({
         )}
       </div>
 
-      {subView === 'flow' ? (
+      {subView === 'playlist' ? (
+        <PlaylistTimelineView
+          sequences={sequences}
+          songBlocks={songBlocks}
+          activeSeqIndex={activeSeqIndex}
+          playbackMode={songModePlaying ? 'song' : 'pattern'}
+          isPlaying={isPlaying}
+          playingBlockIndex={activeSongBlockIndex}
+          playingRepeat={activeSongRepeat}
+          playingStackStep={stackStep}
+          currentStep={currentStep}
+          onPlaybackModeChange={(mode) => {
+            if ((mode === 'song') !== songModePlaying) onToggleSongMode();
+          }}
+          onSelectSequence={onSelectSequence}
+          onAppendBlock={onAddSongBlock}
+          onDuplicateBlock={onDuplicateSongBlock}
+          onSetBlockRepeats={(blockId, repeats) => onUpdateSongBlock(blockId, { repeats })}
+          onMoveBlock={onReorderSongBlock}
+          onRemoveBlock={onRemoveSongBlock}
+        />
+      ) : subView === 'flow' ? (
         <SongFlowView
           sequences={sequences}
           activeSeqIndex={activeSeqIndex}
