@@ -168,8 +168,8 @@ const DRUM_KITS: Record<DrumInstrumentId, DrumKit> = {
   },
 };
 
-function isDrumInstrument(id: InstrumentId): id is DrumInstrumentId {
-  return id in DRUM_KITS;
+export function isDrumInstrument(id: unknown): id is DrumInstrumentId {
+  return typeof id === 'string' && Object.prototype.hasOwnProperty.call(DRUM_KITS, id);
 }
 
 // Explicit list: PRESET_PATCHES also has `pad`, `keys` and `pluck`, which must stay classic here.
@@ -220,6 +220,16 @@ export const INSTRUMENTS: InstrumentInfo[] = [
     }),
   ),
 ];
+
+const instrumentNames = new Map(INSTRUMENTS.map(({ id, name }) => [id, name]));
+
+export function isMelodicInstrument(id: unknown): id is InstrumentId {
+  return instrumentNames.has(id as InstrumentId) && !isDrumInstrument(id);
+}
+
+export function instrumentName(id: InstrumentId): string {
+  return instrumentNames.get(id) ?? id;
+}
 
 export interface Voice {
   stop(at?: number): void;
@@ -290,7 +300,13 @@ function startVoice(
     stop(at?: number) {
       if (stopped) return;
       stopped = true;
-      const t = Math.max(at ?? ctx.currentTime, when);
+      const t = at ?? ctx.currentTime;
+      if (t < when) {
+        // A lookahead voice can be cancelled before its scheduled attack.
+        for (const s of sources) s.stop(t);
+        voice.endTime = t;
+        return;
+      }
       const fade = 0.03;
       try {
         amp.gain.cancelScheduledValues(t);

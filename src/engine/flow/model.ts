@@ -95,6 +95,10 @@ export interface FlowRuntimeState {
   returnCounts: Record<string, number>;
   /** Pending manual scene launch quantized to the next eligible bar. */
   pendingLaunch: PendingSceneLaunch | null;
+  /** A queued launch displaced an exit whose downbeat is still uncommitted. */
+  deferredExit?: boolean;
+  /** Natural transition to report once, when the next section actually starts. */
+  entryReason?: TransitionReason;
   /** Hold repeats the whole active scene without consuming counted returns. */
   hold: boolean;
   /** Whether playback reached an explicit End node. */

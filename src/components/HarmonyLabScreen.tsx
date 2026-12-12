@@ -69,7 +69,7 @@ import type { FullSongTemplateOptions } from '../engine/harmony/fullSongTemplate
 interface HarmonyLabScreenProps {
   onNotify: (text: string, tone?: 'info' | 'success' | 'error') => void;
   ensureAudioReady: () => boolean | void;
-  onSendToPianoRoll?: (events: NoteEvent[], label: string) => void;
+  onSendToPianoRoll?: (events: NoteEvent[], label: string, instrument: InstrumentId) => void;
   /** PR 07: Existing Flow scenes available for Replace / Duplicate targets. */
   flowScenes?: { id: string; name: string }[];
   /** PR 07: Commit selected Harmony Lab parts into a scene with native tick-precision notes. */
@@ -612,7 +612,8 @@ export const HarmonyLabScreen: React.FC<HarmonyLabScreenProps> = ({
       return;
     }
     stopPlayback();
-    onSendToPianoRoll(events, `${keyName} ${SCALES[scaleId]?.name ?? scaleId} ${useArp ? 'arp' : 'chords'}`);
+    const part = useArp ? 'arp' : 'chords';
+    onSendToPianoRoll(events, `${keyName} ${SCALES[scaleId]?.name ?? scaleId} ${part}`, parts[part].instrument);
   };
 
   /** PR 07: Send selected Harmony Lab parts directly into a Scene preserving exact timing & metadata. */

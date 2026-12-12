@@ -586,3 +586,39 @@ test('Release 2: V2 projects round-trip timelineSession and automationLanes with
 });
 
 
+
+test('New Project commits the replacement in the same transaction that clears old audio and sequences', async () => {
+  const calls: string[] = [];
+  const replacement = serializeProject(makeSnapshot());
+  const db = {
+    close() {},
+    transaction(stores: string[], mode: string) {
+      assert.equal(mode, 'readwrite');
+      assert.deepEqual(stores, ['project', 'audio']);
+      const tx = {
+        oncomplete: () => {},
+        objectStore(name: string) {
+          return {
+            clear() { calls.push('clear ' + name); },
+            put(value: unknown, key: string) {
+              assert.equal(value, replacement);
+              calls.push('put ' + name + ' ' + key);
+            },
+          };
+        },
+      };
+      queueMicrotask(() => tx.oncomplete());
+      return tx;
+    },
+  };
+  const factory = {
+    open() {
+      const req = { result: db, onsuccess: () => {} };
+      queueMicrotask(() => req.onsuccess());
+      return req;
+    },
+  } as unknown as IDBFactory;
+  const result = await clearProjectStorage({ indexedDB: factory, replacement });
+  assert.ok(result.ok);
+  assert.deepEqual(calls, ['clear project', 'clear audio', 'put project latest']);
+});

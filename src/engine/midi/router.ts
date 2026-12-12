@@ -18,6 +18,7 @@ import { midiNumberToNoteName } from '../musicTheory';
 import { PERFORM_FX, type PerformFxId } from '../performFx';
 import {
   resolvePadIndexForNote,
+  updateTransportBinding,
   type ControllerProfile,
   type MidiTransportBinding,
   type TransportActionId,
@@ -57,7 +58,7 @@ export interface MidiRouterCallbacks {
 }
 
 type HeldVoice =
-  | { kind: 'note'; portId: string; noteName: string; midi: number; sustained: boolean }
+  | { kind: 'note'; portId: string; channel: number; noteName: string; midi: number; sustained: boolean }
   | { kind: 'pad'; portId: string; padIndex: number };
 
 export class MidiRouter {
@@ -66,6 +67,8 @@ export class MidiRouter {
   private ctrlPortId: string | null = null;
   private heldVoices = new Map<string, HeldVoice>();
   private sustainDown = false;
+  private pitchBend = 0;
+  private pressedControlCcs = new Set<string>();
   private learnTarget: TransportActionId | null = null;
   private monitorSeq = 1;
   private callbacks: MidiRouterCallbacks;
@@ -76,11 +79,19 @@ export class MidiRouter {
   }
 
   public setProfile(profile: ControllerProfile): void {
+    const keyChannelChanged = this.profile.keyChannel !== profile.keyChannel;
     this.profile = profile;
+    if (keyChannelChanged) {
+      this.handleSustainChange(false);
+      this.resetPitchBend();
+    }
   }
 
   public setResolvedPorts(perfPortId: string | null, ctrlPortId: string | null): void {
-    this.perfPortId = perfPortId;
+    const nextPerfPortId = perfPortId === ctrlPortId ? null : perfPortId;
+    if (this.perfPortId && this.perfPortId !== nextPerfPortId) this.releasePort(this.perfPortId);
+    if (this.ctrlPortId !== ctrlPortId) this.pressedControlCcs.clear();
+    this.perfPortId = nextPerfPortId;
     this.ctrlPortId = ctrlPortId;
   }
 
@@ -121,127 +132,56 @@ export class MidiRouter {
   /** Releases all voices owned by a disconnected port. */
   public releasePort(portId: string): void {
     for (const [key, voice] of Array.from(this.heldVoices.entries())) {
-      if (voice.portId !== portId) continue;
-      this.heldVoices.delete(key);
-      if (voice.kind === 'note') {
-        this.callbacks.onNoteOff(voice.noteName, voice.midi);
-      } else {
-        this.callbacks.onPadUp(voice.padIndex);
-      }
+      if (voice.portId === portId) this.releaseKey(key, true);
     }
-    if (this.perfPortId === portId && this.sustainDown) {
+    if (this.perfPortId === portId) {
       this.sustainDown = false;
+      this.resetPitchBend();
     }
+    if (this.ctrlPortId === portId) this.pressedControlCcs.clear();
   }
 
   /** Panic: releases all held voices, clears sustain, and recenters pitch bend. */
   public panic(): void {
-    for (const [key, voice] of Array.from(this.heldVoices.entries())) {
-      this.heldVoices.delete(key);
-      if (voice.kind === 'note') {
-        this.callbacks.onNoteOff(voice.noteName, voice.midi);
-      } else {
-        this.callbacks.onPadUp(voice.padIndex);
-      }
-    }
+    for (const key of this.heldVoices.keys()) this.releaseKey(key, true);
     this.sustainDown = false;
+    this.pitchBend = 0;
+    this.callbacks.onPitchBend(0);
+  }
+
+  private resetPitchBend(): void {
+    if (this.pitchBend === 0) return;
+    this.pitchBend = 0;
     this.callbacks.onPitchBend(0);
   }
 
   public handleMessage(packet: MidiPacket): void {
     const { portId, portName, data } = packet;
-    if (!data || data.length < 2) return;
+    if (data.length < 3) return;
 
-    const status = data[0];
-    // Ignore System Realtime / Common messages (0xf0+) in Release 1 router
-    if (status >= 0xf0) return;
-
-    const rawCmd = status & 0xf0;
+    const [status, data1, data2] = data;
+    const command = status & 0xf0;
     const channel = (status & 0x0f) + 1; // 1..16
-    const data1 = data[1] ?? 0;
-    const data2 = data[2] ?? 0;
 
     // Normalize Note-On velocity 0 to Note-Off
-    const isNoteOn = rawCmd === 0x90 && data2 > 0;
-    const isNoteOff = rawCmd === 0x80 || (rawCmd === 0x90 && data2 === 0);
-    const isCC = rawCmd === 0xb0;
-    const isPitchBend = rawCmd === 0xe0;
+    const isNoteOn = command === 0x90 && data2 > 0;
+    const isNoteOff = command === 0x80 || (command === 0x90 && data2 === 0);
+    const isCC = command === 0xb0;
+    const isPitchBend = command === 0xe0;
+    if (!isNoteOn && !isNoteOff && !isCC && !isPitchBend) return;
 
-    const isControlPort = this.ctrlPortId !== null && portId === this.ctrlPortId;
-    const isPerfPort =
-      this.perfPortId !== null
-        ? portId === this.perfPortId
-        : !isControlPort && this.profile.performancePortId !== '__none__';
+    const summary = isCC ? `CC ${data1} val ${data2}`
+      : isPitchBend ? `Pitch Bend ${data2 * 128 + data1}`
+        : isNoteOn ? `Note ${data1} vel ${data2}` : `Note Off ${data1}`;
 
-    const role: 'performance' | 'control' | 'unassigned' = isControlPort
-      ? 'control'
-      : isPerfPort
-        ? 'performance'
-        : 'unassigned';
-
-    // 1. MIDI Learn mode intercepts first Note-On or CC press (> 0)
-    if (this.learnTarget && (isNoteOn || (isCC && data2 > 0))) {
-      const action = this.learnTarget;
-      const binding: MidiTransportBinding = {
-        kind: isNoteOn ? 'note' : 'cc',
-        channel,
-        number: data1,
-        portName: portName || undefined,
-        verified: true,
-      };
-      this.learnTarget = null;
-      this.callbacks.onLearnedBinding?.(action, binding);
-      this.emitMonitor(
-        portName,
-        role,
-        channel,
-        isNoteOn ? `Note ${data1} vel ${data2}` : `CC ${data1} val ${data2}`,
-        `Learned → ${action}`
-      );
-      return;
-    }
-
-    // 2. Check learned transport bindings BEFORE instrument routing (prevents sound bleed)
-    if (isNoteOn || isNoteOff || isCC) {
-      const matchedAction = this.findMatchingTransportBinding(
-        isCC ? 'cc' : 'note',
-        channel,
-        data1,
-        portName,
-        isControlPort
-      );
-      if (matchedAction) {
-        const isPress = isNoteOn || (isCC && data2 > 0);
-        if (isPress) {
-          this.callbacks.onTransportAction(matchedAction);
-          this.emitMonitor(
-            portName,
-            role,
-            channel,
-            isCC ? `CC ${data1} val ${data2}` : `Note ${data1} vel ${data2}`,
-            `Transport: ${matchedAction}`
-          );
-        }
-        // Release messages (note-off or CC value 0) are consumed silently
-        return;
-      }
-    }
-
-    // Software Control Port never plays synth or drum sounds even if unmapped
-    if (isControlPort && !isPerfPort) {
-      if (isNoteOn || (isCC && data2 > 0)) {
-        this.emitMonitor(
-          portName,
-          'control',
-          channel,
-          isCC ? `CC ${data1} val ${data2}` : `Note ${data1} vel ${data2}`,
-          'Unmapped control (ignored)'
-        );
+    if (portId === this.ctrlPortId) {
+      if (!isPitchBend) {
+        this.handleControl(portName, isCC ? 'cc' : 'note', channel, data1, isNoteOn || (isCC && data2 > 0), summary);
       }
       return;
     }
-
-    if (!isPerfPort) {
+    if (portId !== this.perfPortId) {
+      this.emitMonitor(portName, 'unassigned', channel, summary, 'Ignored');
       return;
     }
 
@@ -250,20 +190,21 @@ export class MidiRouter {
       const raw14 = ((data2 & 0x7f) << 7) | (data1 & 0x7f);
       const norm = (raw14 - 8192) / 8192; // -1..+1
       const semitones = Number((norm * 2).toFixed(3));
+      this.pitchBend = semitones;
       this.callbacks.onPitchBend(semitones);
       this.emitMonitor(portName, 'performance', channel, `Pitch Bend ${raw14}`, `Bend ${semitones.toFixed(2)}st`);
       return;
     }
 
     // 4. Performance Port: Control Change (Mod, Sustain, Perform FX)
-    if (isCC) {
+    if (isCC && channel === this.profile.keyChannel) {
       const norm = data2 / 127;
-      if (data1 === 1 && channel === this.profile.keyChannel) {
+      if (data1 === 1) {
         this.callbacks.onModWheel(norm);
         this.emitMonitor(portName, 'performance', channel, `CC1 Mod ${data2}`, `Mod ${Math.round(norm * 100)}%`);
         return;
       }
-      if (data1 === 64 && channel === this.profile.keyChannel) {
+      if (data1 === 64) {
         const down = data2 >= 64;
         this.handleSustainChange(down);
         this.emitMonitor(portName, 'performance', channel, `CC64 Sustain ${data2}`, down ? 'Sustain ON' : 'Sustain OFF');
@@ -282,6 +223,8 @@ export class MidiRouter {
     // 5. Performance Port: Note-On
     const voiceKey = `${portId}:${channel}:${data1}`;
     if (isNoteOn) {
+      const isPad = channel === this.profile.padChannel && data1 >= 36 && data1 <= 51;
+      if (!isPad && channel !== this.profile.keyChannel) return;
       if (this.callbacks.onChopTap?.()) {
         this.emitMonitor(portName, 'performance', channel, `Note ${data1} vel ${data2}`, 'Chop tap');
         return;
@@ -289,7 +232,7 @@ export class MidiRouter {
       const velocity = Math.max(0.12, Math.min(1, data2 / 127));
 
       // Pad channel (default Ch 10)
-      if (channel === this.profile.padChannel && data1 >= 36 && data1 <= 51) {
+      if (isPad) {
         const offset = data1 - 36;
         // Bank B (notes 44..51) in Perform mode launches scenes 0..6 or toggles Hold (slot 7)
         if (offset >= 8 && this.profile.bankBMode === 'perform') {
@@ -328,11 +271,11 @@ export class MidiRouter {
       }
 
       // Keyboard channel (default Ch 1, or non-pad notes when channels match)
-      if (channel === this.profile.keyChannel || this.profile.keyChannel === this.profile.padChannel) {
+      if (channel === this.profile.keyChannel) {
         const noteName = midiNumberToNoteName(data1);
         // If re-striking a sustained note on the same key, release prior voice cleanly first
         this.releaseKey(voiceKey, true);
-        this.heldVoices.set(voiceKey, { kind: 'note', portId, noteName, midi: data1, sustained: false });
+        this.heldVoices.set(voiceKey, { kind: 'note', portId, channel, noteName, midi: data1, sustained: false });
         this.callbacks.onNoteOn(noteName, velocity, data1);
         this.emitMonitor(
           portName,
@@ -348,6 +291,7 @@ export class MidiRouter {
     // 6. Performance Port: Note-Off (always releases original destination owned by voiceKey)
     if (isNoteOff) {
       this.releaseKey(voiceKey);
+      this.emitMonitor(portName, 'performance', channel, summary, 'Release');
     }
   }
 
@@ -356,10 +300,13 @@ export class MidiRouter {
     if (!voice) return;
     if (voice.kind === 'pad') {
       this.heldVoices.delete(voiceKey);
-      this.callbacks.onPadUp(voice.padIndex);
+      const stillHeld = [...this.heldVoices.values()].some((other) =>
+        other.kind === 'pad' && other.padIndex === voice.padIndex
+      );
+      if (!stillHeld) this.callbacks.onPadUp(voice.padIndex);
       return;
     }
-    if (this.sustainDown && !forceImmediate) {
+    if (this.sustainDown && voice.channel === this.profile.keyChannel && !forceImmediate) {
       voice.sustained = true;
       return;
     }
@@ -372,31 +319,54 @@ export class MidiRouter {
     if (!down) {
       for (const [key, voice] of Array.from(this.heldVoices.entries())) {
         if (voice.kind === 'note' && voice.sustained) {
-          this.heldVoices.delete(key);
-          this.callbacks.onNoteOff(voice.noteName, voice.midi);
+          this.releaseKey(key, true);
         }
       }
     }
   }
 
-  private findMatchingTransportBinding(
+  private handleControl(
+    portName: string,
     kind: 'note' | 'cc',
     channel: number,
     number: number,
-    portName: string,
-    isControlPort: boolean
-  ): TransportActionId | null {
-    for (const [action, binding] of Object.entries(this.profile.transportBindings) as [
-      TransportActionId,
-      MidiTransportBinding | undefined,
-    ][]) {
-      if (!binding) continue;
-      if (binding.kind !== kind || binding.channel !== channel || binding.number !== number) continue;
-      // Match if port is Software Control Port or matches recorded portName (or binding has no portName filter)
-      if (!binding.portName || binding.portName === portName || isControlPort) {
-        return action;
-      }
+    isPress: boolean,
+    summary: string
+  ): void {
+    const key = `${channel}:${number}`;
+    if (!isPress) {
+      if (kind === 'cc') this.pressedControlCcs.delete(key);
+      this.emitMonitor(portName, 'control', channel, summary, 'Release');
+      return;
     }
-    return null;
+    // MPK transport can send Note On only. CC buttons use a zero value to re-arm.
+    if (kind === 'cc') {
+      if (this.pressedControlCcs.has(key)) return;
+      this.pressedControlCcs.add(key);
+    }
+
+    if (this.learnTarget) {
+      const action = this.learnTarget;
+      const binding: MidiTransportBinding = {
+        kind, channel, number, portName: portName || undefined, verified: true,
+      };
+      this.learnTarget = null;
+      this.profile = updateTransportBinding(this.profile, action, binding);
+      this.callbacks.onLearnedBinding?.(action, binding);
+      this.emitMonitor(portName, 'control', channel, summary, `Learned → ${action}`);
+      return;
+    }
+
+    const match = Object.entries(this.profile.transportBindings).find(([, binding]) =>
+      binding && binding.kind === kind && binding.channel === channel && binding.number === number &&
+      (!binding.portName || binding.portName === portName)
+    );
+    if (match) {
+      const action = match[0] as TransportActionId;
+      this.callbacks.onTransportAction(action);
+      this.emitMonitor(portName, 'control', channel, summary, `Transport: ${action}`);
+    } else {
+      this.emitMonitor(portName, 'control', channel, summary, 'Unmapped');
+    }
   }
 }

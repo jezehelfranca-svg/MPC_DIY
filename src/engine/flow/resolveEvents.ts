@@ -48,7 +48,7 @@ export function resolveSpansToScheduledSteps(
     maxEndTick = Math.max(maxEndTick, span.endTick);
 
     const startStepGlobal = Math.floor(span.startTick / TICKS_PER_SIXTEENTH);
-    const stepCount = Math.floor(spanTicks / TICKS_PER_SIXTEENTH);
+    const stepCount = Math.ceil(spanTicks / TICKS_PER_SIXTEENTH);
     const sourceOffsetSteps = Math.floor((span.sourceOffsetTicks || 0) / TICKS_PER_SIXTEENTH);
 
     for (let relStep = 0; relStep < stepCount; relStep++) {
@@ -59,6 +59,7 @@ export function resolveSpansToScheduledSteps(
 
       const swingSec = getSwingOffsetMs(globalStep, bpm, swing) / 1000;
       const timeSec = globalStep * baseStepSec + swingSec;
+      if (timeSec >= (span.endTick / TICKS_PER_SIXTEENTH) * baseStepSec) continue;
       const bar = Math.floor(globalStep / 16);
 
       for (const layer of resolved.stack) {
@@ -67,6 +68,8 @@ export function resolveSpansToScheduledSteps(
           stepIdx: getLayerStepIndex(resolved.stackStep, layer.seq),
           timeSec,
           stepDurationSec: baseStepSec,
+          stepWindowSec: baseStepSec + getSwingOffsetMs(globalStep + 1, bpm, swing) / 1000 - swingSec,
+          spanEndSec: (span.endTick / TICKS_PER_SIXTEENTH) * baseStepSec,
           sequence: layer.seq,
           velocityScale: layer.volume,
         });
@@ -74,7 +77,7 @@ export function resolveSpansToScheduledSteps(
     }
   }
 
-  const totalSteps = Math.floor(maxEndTick / TICKS_PER_SIXTEENTH);
+  const totalSteps = maxEndTick / TICKS_PER_SIXTEENTH;
   return {
     events,
     totalTicks: maxEndTick,

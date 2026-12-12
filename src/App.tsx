@@ -12,6 +12,7 @@ import { HarmonyLabScreen } from './components/HarmonyLabScreen';
 import { PianoRollScreen } from './components/PianoRollScreen';
 import {
   buildPianoRollStepMap,
+  pianoRollOnsetSec,
   duplicateSelectionNextBar,
   importHarmonyEventsToPianoRoll,
   removePianoNotes,
@@ -19,6 +20,7 @@ import {
   type PianoRollNote,
 } from './engine/pianoRoll';
 import { duplicateBlockClip } from './engine/playlist';
+import type { InstrumentId } from './engine/harmony/types';
 import type { NoteEvent } from './engine/harmony';
 import { ChopStudioScreen, type ProgramRequest } from './components/ChopStudioScreen';
 import { slicesToDrumProgram } from './engine/chop/drumProgram';
@@ -122,7 +124,7 @@ import { ShortcutsModal } from './components/ShortcutsModal';
 import { MidiSettings } from './components/MidiSettings';
 import { FlStudioExportModal } from './components/FlStudioExportModal';
 import { useMidiInputs } from './hooks/useMidiInputs';
-import { applyHarmonySendToScene, type SendHarmonyToSceneRequest } from './engine/harmony/sceneBridge';
+import { applyHarmonySendToScene, harmonyDrumMidi, type SendHarmonyToSceneRequest } from './engine/harmony/sceneBridge';
 import {
   createFullSongDemo,
   generateFullSongTemplate,
@@ -152,6 +154,8 @@ import {
 } from './engine/automation';
 import {
   advanceOneFlowStep,
+  captureStopTick,
+  relativeTakeSpans,
   compileFlowPlan,
   convertTakeToSongBlocks,
   createFlowState,
@@ -165,7 +169,6 @@ import {
   recordTakeSpanEntry,
   renameTake,
   requestSceneLaunch,
-  resolveSpansToScheduledSteps,
   startTakeCapture,
   TICKS_PER_SIXTEENTH,
   toggleFlowHold,
@@ -539,6 +542,8 @@ export default function App() {
   const [projectName, setProjectName] = useState(DEFAULT_PROJECT_NAME);
   const [restoreState, setRestoreState] = useState<'pending' | 'done'>('pending');
   const [saveStatus, setSaveStatus] = useState<ProjectSaveStatus>('unsaved');
+  const newProjectDialog = useRef<HTMLDialogElement>(null);
+  const [resettingProject, setResettingProject] = useState(false);
   const [showShortcuts, setShowShortcuts] = useState(false);
   const [eraseToggled, setEraseToggled] = useState(false);
   const [eraseKeyHeld, setEraseKeyHeld] = useState(false);
@@ -597,8 +602,11 @@ export default function App() {
   bpmRef.current = bpm;
   // Dub delay and FX gates follow the tempo
   useEffect(() => {
-    mpcAudio.setTempo(bpm);
-  }, [bpm]);
+    const playingTake = isPlaying && playbackSource === 'take'
+      ? takes.find((take) => take.id === selectedTakeId) ?? takes.at(-1)
+      : undefined;
+    mpcAudio.setTempo(playingTake?.bpm ?? bpm);
+  }, [bpm, isPlaying, playbackSource, takes, selectedTakeId]);
   const swingRef = useRef(swing);
   swingRef.current = swing;
   const metronomeRef = useRef(metronomeOn);
@@ -647,6 +655,7 @@ export default function App() {
   const flowSourceRevisionRef = useRef(1);
   const liveTakeBufferRef = useRef<LiveTakeCaptureBuffer | null>(null);
   const liveTakeLastTickRef = useRef(0);
+  const flowClockRef = useRef<{ gridTime: number; tick: number; stepSec: number } | null>(null);
   const midiPanicRef = useRef<() => void>(() => {});
   const patchRef = useRef(patch);
   patchRef.current = patch;
@@ -1103,7 +1112,7 @@ export default function App() {
   }, []);
 
   const handleSendHarmonyToPianoRoll = useCallback(
-    (events: NoteEvent[], label: string) => {
+    (events: NoteEvent[], label: string, instrument: InstrumentId) => {
       const seq = sequencesRef.current[activeSeqIndexRef.current];
       if (!seq) return;
       const { notes, truncatedCount } = importHarmonyEventsToPianoRoll(events, seq.stepsCount);
@@ -1111,7 +1120,8 @@ export default function App() {
         notify('Nothing to send: Harmony Lab has no notes for the Piano Roll.', 'info');
         return;
       }
-      setPianoRollNotes(seq.id, notes);
+      setPianoRollNotes(seq.id, notes.map((note) => ({ ...note, harmonyInstrument: instrument })));
+      handleUpdatePianoRollTarget('synth');
       setSelectedPianoNoteIds(new Set());
       commitHistory();
       setActiveScreen('pianoroll');
@@ -1123,7 +1133,7 @@ export default function App() {
         truncatedCount > 0 ? 'info' : 'success'
       );
     },
-    [commitHistory, notify, setPianoRollNotes]
+    [commitHistory, notify, setPianoRollNotes, handleUpdatePianoRollTarget]
   );
 
   // -------------------------
@@ -1384,9 +1394,9 @@ export default function App() {
       setIsOverdubRecording(false);
       const buf = overdubBufferRef.current;
       const current = timelineSessionRef.current;
+      const stopTick = getCurrentOverdubTick();
       overdubBufferRef.current = null;
       if (buf && current) {
-        const stopTick = getCurrentOverdubTick();
         const { session: committed, createdClipIds } = commitMidiOverdubToSession(current, buf, stopTick);
         if (createdClipIds.length > 0) {
           timelineSessionRef.current = committed;
@@ -1563,12 +1573,13 @@ export default function App() {
   // SYNTH & KEYGROUP NOTE ROUTING
   // -------------------------
   const triggerNoteOn = useCallback(
-    (noteName: string, velocity = 0.84, bypassMirror = false) => {
+    (noteName: string, velocity = 0.84, bypassMirror = false, source = 'key') => {
+      const inputId = source + ':' + noteName;
       ensureAudioReady();
       if (keybedTargetRef.current === 'keygroup' && !bypassMirror) {
         const pad = findPadById(selectedPadIdRef.current);
         mpcAudio.triggerKeygroupNote(pad, noteName, velocity);
-        sourceNoteMapRef.current.set(noteName, [noteName]);
+        sourceNoteMapRef.current.set(inputId, [noteName]);
         setActiveNotes((prev) => {
           const next = new Set(prev);
           next.add(noteName);
@@ -1578,7 +1589,7 @@ export default function App() {
       }
 
       const targets = bypassMirror ? [noteName] : resolveMirroredNotes(noteName, mirrorModeRef.current);
-      sourceNoteMapRef.current.set(noteName, targets);
+      sourceNoteMapRef.current.set(inputId, targets);
       const gainScale = targets.length > 1 ? 0.78 : 1.0;
 
       targets.forEach((n) => mpcAudio.triggerSynthNoteOn(n, velocity * gainScale));
@@ -1605,9 +1616,11 @@ export default function App() {
     [ensureAudioReady, findPadById, getCurrentOverdubTick]
   );
 
-  const triggerNoteOff = useCallback((noteName: string) => {
-    const targets = sourceNoteMapRef.current.get(noteName) || [noteName];
-    sourceNoteMapRef.current.delete(noteName);
+  const triggerNoteOff = useCallback((noteName: string, source = 'key') => {
+    const inputId = source + ':' + noteName;
+    const targets = sourceNoteMapRef.current.get(inputId);
+    if (!targets) return;
+    sourceNoteMapRef.current.delete(inputId);
 
     if (isOverdubRecordingRef.current && overdubBufferRef.current && timelineSessionRef.current) {
       const tick = getCurrentOverdubTick();
@@ -1910,7 +1923,7 @@ export default function App() {
         if (!chord) return;
         flashPadVisual(`chords-${padIndex}`);
         activeChordPadRef.current.set(padIndex, chord.notes);
-        chord.notes.forEach((n) => triggerNoteOn(n, velocity * 0.85));
+        chord.notes.forEach((n) => triggerNoteOn(n, velocity * 0.85, false, 'chord-' + padIndex));
 
         const chordEvent: ChordStepEvent = {
           symbol: chord.symbol,
@@ -2062,7 +2075,7 @@ export default function App() {
       }
       const heldChord = activeChordPadRef.current.get(padIndex);
       if (heldChord) {
-        heldChord.forEach((n) => triggerNoteOff(n));
+        heldChord.forEach((n) => triggerNoteOff(n, 'chord-' + padIndex));
         activeChordPadRef.current.delete(padIndex);
       }
     },
@@ -2098,7 +2111,9 @@ export default function App() {
     const buf = liveTakeBufferRef.current;
     if (!buf) return;
     liveTakeBufferRef.current = null;
-    const endTick = liveTakeLastTickRef.current;
+    const endTick = captureStopTick(
+      flowClockRef.current, mpcAudio.ctx?.currentTime ?? 0, liveTakeLastTickRef.current
+    );
     const take = finalizeTakeCapture(buf, endTick);
     if (!take) return;
     setTakes((prev) => [...prev, take]);
@@ -2109,9 +2124,9 @@ export default function App() {
   }, [commitHistory, notify]);
 
   const stopSequencer = useCallback(() => {
-    if (playbackSourceRef.current === 'flow') {
-      finalizeActiveTakeCapture();
-    }
+    finalizeActiveTakeCapture();
+    flowClockRef.current = null;
+    if (isOverdubRecordingRef.current) handleToggleOverdubRecord();
     setIsPlaying(false);
     setIsRecording(false);
     setSongModePlaying(false);
@@ -2131,7 +2146,7 @@ export default function App() {
     setStackStep(0);
     setCurrentStep(0);
     setTakePlayheadTick(0);
-  }, [finalizeActiveTakeCapture, releaseActiveSeqChord]);
+  }, [finalizeActiveTakeCapture, handleToggleOverdubRecord, releaseActiveSeqChord]);
 
   const handleToggleSongPlay = useCallback(() => {
     ensureAudioReady();
@@ -2144,6 +2159,7 @@ export default function App() {
       notify('Add at least one sequence block in Song Mode first.', 'info');
       return;
     }
+    if (playbackSourceRef.current === 'flow') stopSequencer();
     const firstSeqIdx = sequencesRef.current.findIndex((s) => s.id === blocks[0].seqId);
     const resolvedIdx = firstSeqIdx >= 0 ? firstSeqIdx : 0;
     activeSeqIndexRef.current = resolvedIdx;
@@ -2217,10 +2233,12 @@ export default function App() {
       'emerald',
     ];
     const scenes: FlowScene[] = [];
-    const sceneBySeq = new Map<string, FlowScene>();
+    const sceneByStack = new Map<string, FlowScene>();
     const nodes = blocks.map((blk, idx) => {
       const seq = seqs.find((s) => s.id === blk.seqId);
-      let scene = sceneBySeq.get(blk.seqId);
+      // Repeated patterns may have different backing layers in each Song block.
+      const sceneKey = JSON.stringify([blk.seqId, blk.layers ?? []]);
+      let scene = sceneByStack.get(sceneKey);
       if (!scene) {
         scene = {
           id: createUniqueId('scene'),
@@ -2228,7 +2246,7 @@ export default function App() {
           color: palette[scenes.length % palette.length],
           blocks: [{ ...blk, id: createUniqueId('sb'), repeats: 1 }],
         };
-        sceneBySeq.set(blk.seqId, scene);
+        sceneByStack.set(sceneKey, scene);
         scenes.push(scene);
       }
       return {
@@ -2287,6 +2305,7 @@ export default function App() {
       flowStateRef.current = initial;
       setFlowRuntime(initial);
       liveTakeLastTickRef.current = 0;
+      flowClockRef.current = null;
       stackStepRef.current = 0;
       currentStepRef.current = 0;
       setStackStep(0);
@@ -2375,27 +2394,26 @@ export default function App() {
   }, [notify]);
 
   const handleToggleCaptureRoute = useCallback(() => {
-    setCaptureRouteArmed((prev) => {
-      const next = !prev;
-      captureRouteArmedRef.current = next;
-      if (next && isPlayingRef.current && playbackSourceRef.current === 'flow' && flowStateRef.current && flowArrangementRef.current) {
-        const buf = startTakeCapture(bpmRef.current, swingRef.current, flowSourceRevisionRef.current);
-        const sc = findScene(flowArrangementRef.current, flowStateRef.current.currentSceneId);
-        if (sc) {
-          recordTakeSpanEntry(buf, {
-            scene: sc,
-            nodeId: flowStateRef.current.currentNodeId,
-            startTick: flowStateRef.current.globalTick,
-            sourceOffsetTicks: flowStateRef.current.localStep * TICKS_PER_SIXTEENTH,
-            reason: 'start',
-          });
-        }
-        liveTakeBufferRef.current = buf;
-      } else if (!next && liveTakeBufferRef.current) {
-        finalizeActiveTakeCapture();
+    // Avoid audio and history side effects in a React state updater.
+    const next = !captureRouteArmedRef.current;
+    setCaptureRouteArmed(next);
+    captureRouteArmedRef.current = next;
+    if (next && isPlayingRef.current && playbackSourceRef.current === 'flow' && flowStateRef.current && flowArrangementRef.current) {
+      const buf = startTakeCapture(bpmRef.current, swingRef.current, flowSourceRevisionRef.current);
+      const sc = findScene(flowArrangementRef.current, flowStateRef.current.currentSceneId);
+      if (sc && !flowStateRef.current.ended) {
+        recordTakeSpanEntry(buf, {
+          scene: sc,
+          nodeId: flowStateRef.current.currentNodeId,
+          startTick: flowStateRef.current.globalTick,
+          sourceOffsetTicks: flowStateRef.current.localStep * TICKS_PER_SIXTEENTH,
+          reason: 'start',
+        });
       }
-      return next;
-    });
+      liveTakeBufferRef.current = buf;
+    } else if (!next && liveTakeBufferRef.current) {
+      finalizeActiveTakeCapture();
+    }
   }, [finalizeActiveTakeCapture]);
 
   const handleToggleUseAlternateExits = useCallback(() => {
@@ -2416,6 +2434,7 @@ export default function App() {
       const take = takesRef.current.find((t) => t.id === takeId);
       if (!take) return;
       ensureAudioReady();
+      if (playbackSourceRef.current === 'flow') stopSequencer();
       selectedTakeIdRef.current = take.id;
       setSelectedTakeId(take.id);
       songModePlayingRef.current = false;
@@ -2430,7 +2449,7 @@ export default function App() {
       if (isPlayingRef.current) setTransportRun((n) => n + 1);
       setIsPlaying(true);
     },
-    [ensureAudioReady]
+    [ensureAudioReady, stopSequencer]
   );
 
   const handleExportFlowPlanWav = useCallback(async () => {
@@ -2484,7 +2503,7 @@ export default function App() {
         const result = await renderFlowSpansToWavBlob({
           kind: 'take',
           label: take.name,
-          spans: take.spans,
+          spans: relativeTakeSpans(take),
           scenes,
           sequences: sequencesRef.current,
           bpm: take.bpm,
@@ -2556,7 +2575,7 @@ export default function App() {
     (takeId: string) => {
       const take = takesRef.current.find((t) => t.id === takeId);
       if (!take) return;
-      const scenes = flowArrangementRef.current?.scenes ?? take.sceneSnapshots ?? [];
+      const scenes = flowArrangementRef.current?.scenes ?? [];
       const res = convertTakeToSongBlocks(take, scenes, sequencesRef.current);
       if (!res.ok) {
         setTakeConvertNotice({ ok: false, message: res.reason });
@@ -2589,6 +2608,12 @@ export default function App() {
     if (!ctx) return;
 
     let cancelled = false;
+    const sourceNow = playbackSourceRef.current;
+    const takeToPlay = sourceNow === 'take'
+      ? takesRef.current.find((t) => t.id === selectedTakeIdRef.current) ?? takesRef.current.at(-1)
+      : undefined;
+    const runBpm = () => takeToPlay?.bpm ?? bpmRef.current;
+    const runSwing = () => takeToPlay?.swing ?? swingRef.current;
     let stepIdx = stackStepRef.current;
     let gridTime = ctx.currentTime + START_OFFSET_SEC;
 
@@ -2598,7 +2623,7 @@ export default function App() {
     countInPendingRef.current = 0;
     const countInTotal = getCountInBeats(countInBarsNow);
     const countInStart = gridTime;
-    const countInBeatSec = stepDurationSec(bpmRef.current) * 4;
+    const countInBeatSec = stepDurationSec(runBpm()) * 4;
     const countInEnd = countInStart + countInTotal * countInBeatSec;
     let countInNext = 0;
     if (countInTotal > 0) {
@@ -2631,16 +2656,9 @@ export default function App() {
     };
     rafId = window.requestAnimationFrame(drainUi);
 
-    const sourceNow = playbackSourceRef.current;
     const inSongMode = () => sourceNow === 'song' && songModePlayingRef.current && songBlocksRef.current.length > 0;
 
-    // Pre-resolved Take steps when replaying a captured Performance Take
-    const takeToPlay =
-      sourceNow === 'take'
-        ? takesRef.current.find((t) => t.id === selectedTakeIdRef.current) ??
-          takesRef.current[takesRef.current.length - 1] ??
-          null
-        : null;
+    // Keep missing source blocks silent without shifting later sections earlier.
     const takeSteps: {
       globalTick: number;
       stack: ReturnType<typeof resolveLayerStack>;
@@ -2651,21 +2669,22 @@ export default function App() {
       const sceneById = new Map(sceneList.map((s) => [s.id, s]));
       for (const span of takeToPlay.spans) {
         const sc = sceneById.get(span.sceneId);
-        if (!sc) continue;
         const startStep = Math.floor(span.startTick / TICKS_PER_SIXTEENTH);
-        const stepCount = Math.floor(Math.max(0, span.endTick - span.startTick) / TICKS_PER_SIXTEENTH);
+        const stepCount = Math.ceil(Math.max(0, span.endTick - span.startTick) / TICKS_PER_SIXTEENTH);
         const offsetSteps = Math.floor((span.sourceOffsetTicks || 0) / TICKS_PER_SIXTEENTH);
         for (let r = 0; r < stepCount; r++) {
-          const blkRes = getSceneBlockAtStep(sc, offsetSteps + r, sequencesRef.current);
-          if (!blkRes) continue;
+          const blkRes = sc && getSceneBlockAtStep(sc, offsetSteps + r, sequencesRef.current);
           takeSteps.push({
             globalTick: (startStep + r) * TICKS_PER_SIXTEENTH,
-            stack: blkRes.stack,
-            stackStep: blkRes.stackStep,
+            stack: blkRes?.stack ?? [],
+            stackStep: blkRes?.stackStep ?? 0,
           });
         }
       }
     }
+    const takeEndTime = takeToPlay
+      ? gridTime + (takeToPlay.endTick - takeToPlay.startTick) / TICKS_PER_SIXTEENTH * stepDurationSec(runBpm())
+      : gridTime;
     let takeCursor = 0;
     let runFinished = false;
     let lastFlowSpanNodeId: string | null = null;
@@ -2678,7 +2697,7 @@ export default function App() {
         flowStateRef.current = createFlowState(arr, { useAlternateExits: !!arr.useAlternateExits });
       }
       if (arr && flowStateRef.current && captureRouteArmedRef.current && !liveTakeBufferRef.current) {
-        const buf = startTakeCapture(bpmRef.current, swingRef.current, flowSourceRevisionRef.current);
+        const buf = startTakeCapture(runBpm(), runSwing(), flowSourceRevisionRef.current);
         const startScene = findScene(arr, flowStateRef.current.currentSceneId);
         if (startScene) {
           recordTakeSpanEntry(buf, {
@@ -2705,7 +2724,7 @@ export default function App() {
       if (metronomeRef.current && localStepIdx % 4 === 0) {
         mpcAudio.triggerMetronomeClick(localStepIdx % 16 === 0, time);
       }
-      const stepSec = stepDurationSec(bpmRef.current);
+      const stepSec = stepDurationSec(runBpm());
       const erasingPadIds =
         activeSeqForErase && eraseActiveRef.current && erasingPadsRef.current.size > 0
           ? new Set(erasingPadsRef.current.values())
@@ -2730,6 +2749,14 @@ export default function App() {
 
           if (track.type === 'pad' && track.padId) {
             const pad = findPadById(track.padId);
+            const drumMidi = harmonyDrumMidi(track);
+            if (track.harmonyKit && drumMidi !== undefined) {
+              if (!pad.muted) {
+                mpcAudio.scheduleHarmonyNote(track.harmonyKit, drumMidi, time, stepSec, vel, true);
+                flashes.push(pad.id);
+              }
+              continue;
+            }
             const stepTune = track.stepTunes?.[layerStep];
             const stepCutoff = track.stepCutoffs?.[layerStep];
             mpcAudio.triggerPad(pad, vel, {
@@ -2770,13 +2797,18 @@ export default function App() {
               ? findPadById(seq.pianoRollPadId ?? selectedPadIdRef.current)
               : null;
           const voiceId = `${seq.id}:pianoroll`;
+          const nextTime = stepPlayTime(gridTime + stepSec, stepIdx + 1, runBpm(), runSwing());
           for (const note of dueNotes) {
+            const onset = pianoRollOnsetSec(note.step, time, nextTime - time);
+            if (takeToPlay && onset >= takeEndTime) continue;
             const noteName = midiNumberToNoteName(note.midi);
             const gateSec = note.durationSteps * stepSec;
             if (keygroupPad) {
-              mpcAudio.scheduleKeygroupNote(keygroupPad, noteName, note.velocity * layerVol, time, gateSec, voiceId);
+              mpcAudio.scheduleKeygroupNote(keygroupPad, noteName, note.velocity * layerVol, onset, gateSec, voiceId);
+            } else if (note.harmonyInstrument) {
+              mpcAudio.scheduleHarmonyNote(note.harmonyInstrument, note.midi, onset, gateSec, note.velocity * layerVol);
             } else {
-              mpcAudio.scheduleSynthNote(noteName, note.velocity * 0.72 * layerVol, time, gateSec, voiceId);
+              mpcAudio.scheduleSynthNote(noteName, note.velocity * 0.72 * layerVol, onset, gateSec, voiceId);
             }
           }
           if (keygroupPad && !keygroupPad.muted) flashes.push(keygroupPad.id);
@@ -2834,7 +2866,7 @@ export default function App() {
         const curState = flowStateRef.current;
         if (!arr || !curState || curState.ended) {
           runFinished = true;
-          queueUi(time + stepDurationSec(bpmRef.current), () => {
+          queueUi(gridTime, () => {
             finalizeActiveTakeCapture();
             flowStateRef.current = null;
             setFlowRuntime(null);
@@ -2847,7 +2879,7 @@ export default function App() {
         if (!stepRes) {
           runFinished = true;
           liveTakeLastTickRef.current = curState.globalTick;
-          queueUi(time + stepDurationSec(bpmRef.current), () => {
+          queueUi(gridTime, () => {
             finalizeActiveTakeCapture();
             flowStateRef.current = null;
             setFlowRuntime(null);
@@ -2857,6 +2889,7 @@ export default function App() {
         }
         flowStateRef.current = stepRes.nextState;
         const active = stepRes.activeState;
+        flowClockRef.current = { gridTime, tick: active.globalTick, stepSec: stepDurationSec(runBpm()) };
 
         // Record transition span entry into active Take Capture buffer when entering a new section
         const enteredNewSection =
@@ -2901,6 +2934,7 @@ export default function App() {
         queueUi(time, () => {
           setFlowRuntime(audibleStateSnapshot);
           setCurrentStep(globalStepNum);
+          setTimelinePlayheadTick(active.globalTick);
           currentStepRef.current = audibleLocalStep;
           flashes.forEach((id) => flashPadVisual(id));
         });
@@ -2908,7 +2942,7 @@ export default function App() {
         if (stepRes.nextState.ended) {
           runFinished = true;
           liveTakeLastTickRef.current = stepRes.nextState.globalTick;
-          queueUi(time + stepDurationSec(bpmRef.current), () => {
+          queueUi(gridTime + stepDurationSec(runBpm()), () => {
             finalizeActiveTakeCapture();
             flowStateRef.current = null;
             setFlowRuntime(null);
@@ -2923,7 +2957,7 @@ export default function App() {
       if (sourceNow === 'take') {
         if (takeCursor >= takeSteps.length) {
           runFinished = true;
-          queueUi(time + stepDurationSec(bpmRef.current), () => {
+          queueUi(takeEndTime, () => {
             setIsPlaying(false);
           });
           return stepIdx;
@@ -2931,19 +2965,21 @@ export default function App() {
         const tStep = takeSteps[takeCursor];
         takeCursor += 1;
         const flashes: string[] = [];
-        if (!silent) {
+        if (!silent && time < takeEndTime) {
           triggerStackAudioAtStep(tStep.stack, tStep.stackStep, time, undefined, flashes);
         }
-        const gStep = Math.floor(tStep.globalTick / TICKS_PER_SIXTEENTH);
-        queueUi(time, () => {
+        const elapsedTicks = tStep.globalTick - (takeToPlay?.startTick ?? 0);
+        const gStep = Math.floor(elapsedTicks / TICKS_PER_SIXTEENTH);
+        if (time < takeEndTime) queueUi(time, () => {
           setTakePlayheadTick(tStep.globalTick);
+          setTimelinePlayheadTick(elapsedTicks);
           setCurrentStep(gStep);
           currentStepRef.current = tStep.stackStep;
           flashes.forEach((id) => flashPadVisual(id));
         });
         if (takeCursor >= takeSteps.length) {
           runFinished = true;
-          queueUi(time + stepDurationSec(bpmRef.current), () => {
+          queueUi(takeEndTime, () => {
             setIsPlaying(false);
           });
         }
@@ -3021,7 +3057,7 @@ export default function App() {
         countingInRef.current = false;
         setCountInBeat(null);
       }
-      const stepSec = stepDurationSec(bpmRef.current);
+      const stepSec = stepDurationSec(runBpm());
       // Page slept for a long time (background tab): jump whole steps so the groove keeps its phase.
       if (gridTime < now - 2) {
         let skip = Math.floor((now - gridTime) / stepSec);
@@ -3031,10 +3067,10 @@ export default function App() {
         for (let i = 0; i < skip && !runFinished; i++) stepIdx = scheduleStep(gridTime, true);
       }
       while (!runFinished && isDue(gridTime, now)) {
-        const playAt = stepPlayTime(gridTime, stepIdx, bpmRef.current, swingRef.current);
+        const playAt = stepPlayTime(gridTime, stepIdx, runBpm(), runSwing());
         // A step that is already late (the page was blocked) is skipped, not played out of time
         stepIdx = scheduleStep(playAt, playAt < now - 0.03);
-        gridTime += stepDurationSec(bpmRef.current);
+        gridTime += stepDurationSec(runBpm());
       }
       recordTimelineRef.current = pruneTimeline(recordTimelineRef.current, now);
     };
@@ -3392,7 +3428,7 @@ export default function App() {
 
   const handleTogglePlay = useCallback(() => {
     ensureAudioReady();
-    if (countingInRef.current) {
+    if (countingInRef.current || (isPlayingRef.current && playbackSourceRef.current === 'flow')) {
       stopSequencer();
       return;
     }
@@ -3779,6 +3815,10 @@ export default function App() {
     synthMuted,
     flowArrangement,
     takes,
+    timelineSession,
+    automationLanes,
+    bpm,
+    swing,
     projectAudioRev,
   ]);
 
@@ -3857,55 +3897,63 @@ export default function App() {
   );
 
   const handleNewProject = useCallback(async () => {
-    if (
-      !window.confirm(
-        'Start a new project? The current project will be cleared from this browser. Use "Save .mpc.json" first to keep it.'
-      )
-    ) {
-      return;
-    }
-    projectEpochRef.current += 1;
-    // Hold autosave while browser storage is wiped so the old project cannot be written back
-    restoreDoneRef.current = false;
-    if (saveTimerRef.current !== null) {
-      window.clearTimeout(saveTimerRef.current);
-      saveTimerRef.current = null;
-    }
+    if (resettingProject) return;
+    setResettingProject(true);
     try {
-      await saveInFlightRef.current;
-    } catch (_) {
-      // a failed save does not block a new project
+      projectEpochRef.current += 1;
+      // Hold autosave while browser storage is wiped so the old project cannot be written back
+      restoreDoneRef.current = false;
+      if (saveTimerRef.current !== null) {
+        window.clearTimeout(saveTimerRef.current);
+        saveTimerRef.current = null;
+      }
+      try {
+        await saveInFlightRef.current;
+      } catch (_) {
+        // a failed save does not block a new project
+      }
+      const blank = createBlankSequence(0, DEMO_SEQUENCES[0].bpm, DEMO_SEQUENCES[0].swing);
+      const fresh = serializeProject(
+        {
+          name: DEFAULT_PROJECT_NAME,
+          padBanks: createDefaultPadConfigs(),
+          sequences: [blank],
+          activeSequenceId: blank.id,
+          songBlocks: [],
+          liveLayers: [],
+          patch: JSON.parse(JSON.stringify(DEFAULT_PATCH)),
+          mixer: { drumVolume: 0.92, synthVolume: 0.85, masterVolume: 0.92, drumMuted: false, synthMuted: false },
+        },
+        { includeAudio: false }
+      );
+      // Remove the previous project and persist Beat 1 in one transaction. A
+      // reload before the usual debounce must not bring back the demo patterns.
+      const cleared = await clearProjectStorage({ replacement: fresh });
+      storageOffRef.current = !cleared.ok;
+      autosaveBlockedRef.current = !cleared.ok;
+      skipNextAutosaveRef.current = cleared.ok;
+      setSaveStatus(cleared.ok ? 'saved' : 'local-off');
+      applyProject(fresh, {});
+      setActiveBank('A');
+      setSelectedPadId('A01');
+      setPerformMode('drums');
+      setSelectedPianoNoteIds(new Set());
+      setCaptureRouteArmed(false);
+      captureRouteArmedRef.current = false;
+      setActiveScreen('sequencer');
+      setSequencerSubViewRequest({ view: 'grid', nonce: Date.now() });
+      resetHistory();
+      if (cleared.ok) notify('New project started.', 'success');
+      else notify('New project opened in memory. Browser storage could not be reset. Save a file before reloading.', 'error');
+    } catch (err) {
+      console.warn('[new project]', err);
+      notify('Could not start a new project. Save your work before retrying.', 'error');
+    } finally {
+      restoreDoneRef.current = true;
+      setResettingProject(false);
+      newProjectDialog.current?.close();
     }
-    const cleared = await clearProjectStorage();
-    if (!cleared.ok) console.warn('[new project]', cleared.reason);
-    // The user explicitly discarded the stored project, so autosave may write again
-    else if (autosaveBlockedRef.current) {
-      autosaveBlockedRef.current = false;
-      storageOffRef.current = false;
-    }
-    const blank = createBlankSequence(0, DEMO_SEQUENCES[0].bpm, DEMO_SEQUENCES[0].swing);
-    const fresh = serializeProject(
-      {
-        name: DEFAULT_PROJECT_NAME,
-        padBanks: createDefaultPadConfigs(),
-        sequences: [blank],
-        activeSequenceId: blank.id,
-        songBlocks: [],
-        liveLayers: [],
-        patch: JSON.parse(JSON.stringify(DEFAULT_PATCH)),
-        mixer: { drumVolume: 0.92, synthVolume: 0.85, masterVolume: 0.92, drumMuted: false, synthMuted: false },
-      },
-      { includeAudio: false }
-    );
-    applyProject(fresh, {});
-    mpcAudio.resetPadBuffers();
-    setActiveBank('A');
-    setSelectedPadId('A01');
-    setPerformMode('drums');
-    restoreDoneRef.current = true;
-    resetHistory();
-    notify('New project started.', 'success');
-  }, [applyProject, notify, resetHistory]);
+  }, [applyProject, notify, resetHistory, resettingProject]);
 
   // -------------------------
   // SYNTH PATCH UPDATE & AI DESIGNER
@@ -4648,10 +4696,10 @@ export default function App() {
   const midi = useMidiInputs({
     onNoteOn: (noteName, velocity) => {
       ensureAudioReady();
-      triggerNoteOn(noteName, velocity);
+      triggerNoteOn(noteName, velocity, false, 'midi');
     },
     onNoteOff: (noteName) => {
-      triggerNoteOff(noteName);
+      triggerNoteOff(noteName, 'midi');
     },
     onPadDown: (padIndex, velocity) => {
       ensureAudioReady();
@@ -4707,7 +4755,7 @@ export default function App() {
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       // The shortcuts dialog owns the keyboard (it closes itself on Escape)
-      if (showShortcutsRef.current) return;
+      if (showShortcutsRef.current || newProjectDialog.current?.open) return;
       // Only text entry swallows keys: range faders and buttons still play pads
       if (isTextEntryTarget(document.activeElement)) return;
 
@@ -4913,7 +4961,9 @@ export default function App() {
       erasingPadsRef.current.clear();
       for (const id of noteRepeatTimersRef.current.values()) window.clearInterval(id);
       noteRepeatTimersRef.current.clear();
-      for (const notes of activeChordPadRef.current.values()) notes.forEach((n) => triggerNoteOff(n));
+      for (const [padIndex, notes] of activeChordPadRef.current) {
+        notes.forEach((n) => triggerNoteOff(n, 'chord-' + padIndex));
+      }
       activeChordPadRef.current.clear();
     };
 
@@ -5445,10 +5495,31 @@ export default function App() {
         saveStatus={saveStatus}
         onSaveProjectFile={handleSaveProjectFile}
         onLoadProjectFile={(file) => void handleLoadProjectFile(file)}
-        onNewProject={() => void handleNewProject()}
+        onNewProject={() => newProjectDialog.current?.showModal()}
         onOpenHelp={() => setShowShortcuts(true)}
       />
 
+      <dialog
+        ref={newProjectDialog}
+        aria-labelledby="new-project-title"
+        onCancel={(event) => { if (resettingProject) event.preventDefault(); }}
+        className="m-auto w-[min(92vw,420px)] rounded-xl border border-slate-600 bg-[#111622] p-5 text-slate-100 shadow-xl backdrop:bg-black/70"
+      >
+        <h2 id="new-project-title" className="text-base font-semibold">Start a new project?</h2>
+        <p className="mt-2 text-sm text-slate-300">
+          Replace “{projectName}” and its browser autosave with one empty sequence.
+          This clears all sequences, scenes, recordings and edits. This cannot be undone.
+        </p>
+        <p className="mt-2 text-sm text-slate-300">To keep a copy, cancel and choose Save .mpc.json first.</p>
+        <div className="mt-5 flex flex-wrap justify-end gap-3 text-sm">
+          <button type="button" disabled={resettingProject} onClick={() => newProjectDialog.current?.close()}
+            className="rounded-md border border-slate-600 px-3 py-2">Cancel</button>
+          <button type="button" disabled={resettingProject} onClick={() => void handleNewProject()}
+            className="rounded-md bg-amber-500 px-3 py-2 font-semibold text-slate-950 disabled:opacity-60">
+            {resettingProject ? 'Starting…' : 'Start New Project'}
+          </button>
+        </div>
+      </dialog>
       <ShortcutsModal open={showShortcuts} onClose={() => setShowShortcuts(false)} />
       <MidiSettings
         open={showMidiSettings}
@@ -5666,6 +5737,11 @@ export default function App() {
                 onResampleToPad={handleResampleSequenceToPad}
                 onExportSongWav={handleExportSongWav}
                 onSelectSequence={(idx) => {
+                  // Opening a pattern editor must not change the running scheduler's source.
+                  if (isPlayingRef.current && playbackSourceRef.current !== 'pattern') {
+                    setActiveSeqIndex(idx);
+                    return;
+                  }
                   setSongModePlaying(false);
                   songModePlayingRef.current = false;
                   playbackSourceRef.current = 'pattern';

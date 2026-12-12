@@ -36,7 +36,7 @@ export interface MidiTransportBinding {
   channel: number;
   /** Note number or CC number (0..127) */
   number: number;
-  /** Optional port name hint (empty = match Software Control Port or any learned port). */
+  /** Name of the Software Control Port where this binding was learned. */
   portName?: string;
   /** Whether the user has verified this binding with a real controller press. */
   verified: boolean;
@@ -48,7 +48,7 @@ export interface ControllerProfile {
   /** Performance input port selection ('' = auto-pick first non-control port, '__none__' = disabled). */
   performancePortId: string;
   performancePortName: string;
-  /** Software Control input port selection ('' = none selected). */
+  /** Software Control input port selection ('' = auto-pick, '__none__' = disabled). */
   controlPortId: string;
   controlPortName: string;
   /** 1-based MIDI channel for keyboard (default 1). */
@@ -153,39 +153,48 @@ export function isLikelyControlPort(portName: string): boolean {
 }
 
 export function autoPickPorts(
-  ports: { id: string; name: string }[],
+  ports: { id: string; name: string; state?: string }[],
   profile: ControllerProfile
 ): { performancePortId: string | null; controlPortId: string | null } {
-  const byId = new Map(ports.map((p) => [p.id, p]));
-  const byName = new Map(ports.map((p) => [p.name, p]));
+  const connected = ports.filter((port) => port.state !== 'disconnected');
+  const resolveSelection = (id: string, name: string): string | null => {
+    if (id === '__none__') return null;
+    if (connected.some((port) => port.id === id)) return id;
+    const matches = connected.filter((port) => name && port.name === name);
+    return matches.length === 1 ? matches[0].id : null;
+  };
 
-  // Performance port resolution
-  let perfId: string | null = null;
-  if (profile.performancePortId === '__none__') {
-    perfId = null;
-  } else if (profile.performancePortId && byId.has(profile.performancePortId)) {
-    perfId = profile.performancePortId;
-  } else if (profile.performancePortName && byName.has(profile.performancePortName)) {
-    perfId = byName.get(profile.performancePortName)!.id;
-  } else {
-    const candidate = ports.find((p) => !isExcludedAutoPort(p.name) && !isLikelyControlPort(p.name));
-    perfId = candidate?.id ?? null;
+  const explicitPerfId = resolveSelection(profile.performancePortId, profile.performancePortName);
+  const ctrlId = profile.controlPortId || profile.controlPortName
+    ? resolveSelection(profile.controlPortId, profile.controlPortName)
+    : connected.find((port) =>
+      port.id !== explicitPerfId && !isExcludedAutoPort(port.name) && isLikelyControlPort(port.name)
+    )?.id ?? null;
+
+  const performanceCandidates = connected.filter((port) =>
+    port.id !== ctrlId && !isExcludedAutoPort(port.name) && !isLikelyControlPort(port.name)
+  );
+  const perfId = profile.performancePortId || profile.performancePortName
+    ? explicitPerfId
+    : (performanceCandidates.find((port) => /\bmidi\s*port\b/i.test(port.name)) ?? performanceCandidates[0])?.id ?? null;
+
+  return { performancePortId: perfId === ctrlId ? null : perfId, controlPortId: ctrlId };
+}
+
+export function updateTransportBinding(
+  profile: ControllerProfile,
+  action: TransportActionId,
+  binding: MidiTransportBinding
+): ControllerProfile {
+  const transportBindings = { ...profile.transportBindings };
+  for (const [otherAction, otherBinding] of Object.entries(transportBindings) as [TransportActionId, MidiTransportBinding][]) {
+    if (otherBinding && otherBinding.kind === binding.kind && otherBinding.channel === binding.channel &&
+      otherBinding.number === binding.number && (!otherBinding.portName || otherBinding.portName === binding.portName)) {
+      delete transportBindings[otherAction];
+    }
   }
-
-  // Control port resolution (only explicit selection or explicit Software Control port)
-  let ctrlId: string | null = null;
-  if (profile.controlPortId === '__none__') {
-    ctrlId = null;
-  } else if (profile.controlPortId && byId.has(profile.controlPortId)) {
-    ctrlId = profile.controlPortId;
-  } else if (profile.controlPortName && byName.has(profile.controlPortName)) {
-    ctrlId = byName.get(profile.controlPortName)!.id;
-  } else {
-    const candidate = ports.find((p) => isLikelyControlPort(p.name) && p.id !== perfId);
-    ctrlId = candidate?.id ?? null;
-  }
-
-  return { performancePortId: perfId, controlPortId: ctrlId };
+  transportBindings[action] = binding;
+  return { ...profile, transportBindings };
 }
 
 const STORAGE_KEY = 'mpc_diy_midi_profile_v1';

@@ -25,6 +25,8 @@ import {
   type SequenceTrack,
   type SongBlock,
 } from './sequencerLogic';
+import { isDrumInstrument, isMelodicInstrument } from './harmony/instruments';
+import { restoreHarmonyRouting } from './harmony/sceneBridge';
 import { sanitizePatch, type SynthPatch } from './patchDesigner';
 import {
   FLOW_END_TARGET,
@@ -465,6 +467,7 @@ function sanitizeTrack(raw: unknown, stepsCount: number, where: string, warnings
     steps: fitArray(raw.steps, stepsCount, (v) => num(v, 0, 1, 0), 0),
     muted: bool(raw.muted, false),
   };
+  if (isDrumInstrument(raw.harmonyKit)) track.harmonyKit = raw.harmonyKit;
   if (typeof raw.padId === 'string') track.padId = raw.padId.slice(0, 16);
   if (typeof raw.synthNote === 'string') track.synthNote = raw.synthNote.slice(0, 32);
   if (Array.isArray(raw.synthNotes)) {
@@ -506,15 +509,17 @@ function sanitizePianoRollNotes(raw: unknown, stepsCount: number, where: string,
       dropped++;
       continue;
     }
-    const step = int(n.step, 0, stepsCount - 1, 0);
+    const step = n.step >= stepsCount ? stepsCount - 1 : Math.max(0, n.step);
+    const gate = num(n.durationSteps, 0, stepsCount, 1);
     let id = typeof n.id === 'string' ? n.id.slice(0, 80) : '';
     for (let suffix = out.length; !id || ids.has(id); suffix++) id = `pn-${suffix}`;
     ids.add(id);
     out.push({
       id,
+      ...(isMelodicInstrument(n.harmonyInstrument) ? { harmonyInstrument: n.harmonyInstrument } : {}),
       midi: int(n.midi, 0, 127, 60),
       step,
-      durationSteps: int(n.durationSteps, 1, stepsCount - step, 1),
+      durationSteps: Math.min(gate || 1, stepsCount - step),
       velocity: num(n.velocity, 0.01, 1, 0.8),
     });
   }
@@ -567,7 +572,7 @@ function deserializeSequences(raw: unknown[], padIds: Set<string>, warnings: str
       ? s.tracks.map((t) => sanitizeTrack(t, stepsCount, where, warnings)).filter((t): t is SequenceTrack => t !== null)
       : [];
     if (!Array.isArray(s.tracks)) warnings.push(`${where}: tracks missing; sequence is empty.`);
-    out.push({
+    out.push(restoreHarmonyRouting({
       id: s.id.slice(0, 80),
       name: str(s.name, `Sequence ${out.length + 1}`, 60),
       bpm: num(s.bpm, 40, 240, 92),
@@ -576,7 +581,7 @@ function deserializeSequences(raw: unknown[], padIds: Set<string>, warnings: str
       tracks,
       ...sanitizePianoRoll(s, stepsCount, padIds, where, warnings),
       ...(Array.isArray(s.harmonyClips) ? { harmonyClips: s.harmonyClips as HarmonyNoteClip[] } : {}),
-    });
+    }));
   });
   return out;
 }
@@ -1022,7 +1027,12 @@ const errorText = (err: unknown): string =>
 function resolveFactory(options: StorageOptions): IDBFactory | null {
   if (options.indexedDB) return options.indexedDB;
   const g = globalThis as { indexedDB?: IDBFactory };
-  return g.indexedDB ?? null;
+  try {
+    return g.indexedDB ?? null;
+  } catch {
+    // Opaque origins can throw SecurityError even when reading the property.
+    return null;
+  }
 }
 
 function openProjectDb(options: StorageOptions): Promise<{ ok: true; db: IDBDatabase } | StorageFailure> {
@@ -1257,8 +1267,8 @@ export async function loadProjectFromStorage(options: StorageOptions = {}): Prom
   }
 }
 
-/** Deletes the saved project and all stored audio. */
-export async function clearProjectStorage(options: StorageOptions = {}): Promise<{ ok: true } | StorageFailure> {
+/** Clear stored audio and project data, optionally installing a blank project atomically. */
+export async function clearProjectStorage(options: StorageOptions & { replacement?: MpcProjectV1 } = {}): Promise<{ ok: true } | StorageFailure> {
   const opened = await openProjectDb(options);
   if (!opened.ok) return opened;
   const { db } = opened;
@@ -1266,6 +1276,7 @@ export async function clearProjectStorage(options: StorageOptions = {}): Promise
     const result = await runTransaction<void>(db, 'readwrite', (tx) => {
       tx.objectStore(PROJECT_STORE).clear();
       tx.objectStore(AUDIO_STORE).clear();
+      if (options.replacement) tx.objectStore(PROJECT_STORE).put(options.replacement, LATEST_KEY);
     });
     return result.ok ? { ok: true } : result;
   } finally {

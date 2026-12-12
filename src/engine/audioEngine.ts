@@ -1,3 +1,5 @@
+import { playNote, type Voice } from './harmony/instruments';
+import type { InstrumentId } from './harmony/types';
 import { noteNameToFreq, semitonesToPlaybackRate } from './musicTheory';
 import { DEFAULT_PATCH, sanitizePatch, type SynthPatch } from './patchDesigner';
 import { computeKeygroupGateEnvelope } from './pianoRoll';
@@ -182,6 +184,7 @@ export class MpcAudioEngine {
   private keygroupVoices = new Map<string, ActivePadVoice>();
   /** Sequencer keygroup notes, kept apart from the live (held key) `keygroupVoices`. */
   private scheduledKeygroupVoices = new Map<ActivePadVoice, { key: string; startAt: number; endAt: number }>();
+  private harmonyVoices = new Set<Voice>();
   private activePadVoices = new Set<ActivePadVoice>();
   private padBuffers = new Map<string, AudioBuffer>();
   /** Decoded PCM waiting for an AudioContext (browsers without the AudioBuffer constructor). */
@@ -1189,6 +1192,19 @@ export class MpcAudioEngine {
     return { oscillators, filter, ampGain, baseFreq, detunes };
   }
 
+  /** Play the original Harmony Lab instrument on the same bus used by its preview. */
+  public scheduleHarmonyNote(
+    instrument: InstrumentId, midi: number, when: number, gate: number, velocity: number, drums = false
+  ): void {
+    const ctx = this.ctx;
+    const bus = drums ? this.drumBus : this.synthBus;
+    if (!ctx || !bus) return;
+    for (const voice of this.harmonyVoices) {
+      if (voice.endTime <= ctx.currentTime) this.harmonyVoices.delete(voice);
+    }
+    this.harmonyVoices.add(playNote(ctx, bus, instrument, midi, Math.max(when, ctx.currentTime), gate, velocity));
+  }
+
   /**
    * Sequencer note with a known start and length, both on the audio clock, so chords,
    * arps and synth steps stay in time however busy the page is. A new note with the same
@@ -1265,6 +1281,8 @@ export class MpcAudioEngine {
   public cancelScheduledNotes(): void {
     if (!this.ctx) return;
     const now = this.ctx.currentTime;
+    for (const voice of this.harmonyVoices) voice.stop(now);
+    this.harmonyVoices.clear();
     for (const v of Array.from(this.scheduledSynthVoices)) {
       if (v.startAt > now) {
         v.endAt = now;

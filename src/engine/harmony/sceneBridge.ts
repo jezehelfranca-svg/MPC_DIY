@@ -19,6 +19,7 @@ import {
   type FlowGraphNode,
   type FlowScene,
 } from '../flow/model';
+import { isDrumInstrument, isMelodicInstrument } from './instruments';
 import { DRUM_MIDI } from './drums';
 import type { InstrumentId, NoteEvent, PartId } from './types';
 
@@ -89,6 +90,31 @@ export const HARMONY_DRUM_TO_PAD: { midi: number; padId: string; label: string; 
   { midi: DRUM_MIDI.rim, padId: 'A07', label: 'A07 Rim', color: 'emerald' },
 ];
 
+export function harmonyDrumMidi(track: SequenceTrack): number | undefined {
+  return track.harmonyKit ? HARMONY_DRUM_TO_PAD.find((map) => map.padId === track.padId)?.midi : undefined;
+}
+
+/** Older projects kept voices only on clips. Attach them to the editable
+ * notes and tracks on import, without regenerating or overwriting edits. */
+export function restoreHarmonyRouting(seq: SequencePattern): SequencePattern {
+  const clips = seq.harmonyClips;
+  if (!clips?.length) return seq;
+  const legacy = seq.pianoRollNotes?.some(n => !n.harmonyInstrument && n.id.startsWith(seq.id + '-chords-'));
+  const kit = clips.find(c => c?.part === 'drums')?.instrument;
+  for (const track of seq.tracks) {
+    if (!track.harmonyKit && track.id.startsWith('hl-trk-') && isDrumInstrument(kit)) track.harmonyKit = kit;
+    if (legacy && seq.id.startsWith('fs-seq-') && track.id === seq.id + '-chords' && track.label === 'Keys Chords') {
+      track.muted = true;
+    }
+  }
+  for (const note of seq.pianoRollNotes ?? []) {
+    if (note.harmonyInstrument) continue;
+    const id = clips.find(c => c && note.id.startsWith(`${seq.id}-${c.part}-`))?.instrument;
+    if (isMelodicInstrument(id)) note.harmonyInstrument = id;
+  }
+  return seq;
+}
+
 export function beatsToTicks(beats: number): number {
   return Math.round(beats * TICKS_PER_QUARTER);
 }
@@ -150,6 +176,7 @@ export function buildSequenceFromHarmonyClips(params: {
         label: map.label,
         type: 'pad',
         padId: map.padId,
+        harmonyKit: isDrumInstrument(drumClip.instrument) ? drumClip.instrument : undefined,
         color: map.color,
         muted: false,
         steps,
@@ -168,6 +195,7 @@ export function buildSequenceFromHarmonyClips(params: {
       pianoRollNotes.push({
         id: `${sequenceId}-${clip.part}-${noteCounter++}`,
         midi: note.midi,
+        harmonyInstrument: clip.instrument,
         step: Number(step.toFixed(4)),
         durationSteps: Number(durationSteps.toFixed(4)),
         velocity: Math.max(0.08, Math.min(1, note.velocity * clip.volume)),
@@ -180,7 +208,7 @@ export function buildSequenceFromHarmonyClips(params: {
   const dedupedPianoRoll: PianoRollNote[] = [];
   for (const n of pianoRollNotes) {
     const prev = dedupedPianoRoll[dedupedPianoRoll.length - 1];
-    if (prev && prev.midi === n.midi && Math.abs(prev.step - n.step) < 0.01) {
+    if (prev && prev.harmonyInstrument === n.harmonyInstrument && prev.midi === n.midi && Math.abs(prev.step - n.step) < 0.01) {
       if (n.velocity > prev.velocity) {
         dedupedPianoRoll[dedupedPianoRoll.length - 1] = n;
       }

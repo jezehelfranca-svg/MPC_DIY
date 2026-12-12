@@ -226,12 +226,19 @@ export function buildPianoRollStepMap(notes: PianoRollNote[]): Map<number, Piano
   if (cached) return cached;
   const map = new Map<number, PianoRollNote[]>();
   for (const note of notes) {
-    const bucket = map.get(note.step);
+    // Harmony Lab emits fractional steps. The transport only visits integers.
+    const step = Math.floor(note.step);
+    const bucket = map.get(step);
     if (bucket) bucket.push(note);
-    else map.set(note.step, [note]);
+    else map.set(step, [note]);
   }
   stepMapCache.set(notes, map);
   return map;
+}
+
+/** Preserve microtiming between consecutive swung grid positions. */
+export function pianoRollOnsetSec(step: number, gridTime: number, windowSec: number): number {
+  return gridTime + (step - Math.floor(step)) * windowSec;
 }
 
 export interface KeygroupGateEnvelope {

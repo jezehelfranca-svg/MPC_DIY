@@ -92,3 +92,12 @@ test('Full Song Demo (Midnight Skyline) builds 56-bar 9-section arrangement and 
   assert.equal(restored.project.flowArrangement?.nodes.length, 9);
   assert.equal(restored.project.timelineSession?.sectionMarkers.length, 9);
 });
+
+test('full-song chord guides do not double the selected sound with the project synth', () => {
+  const { snapshot } = createFullSongDemo();
+  for (const seq of snapshot.sequences) {
+    assert.ok(seq.tracks.find(t => t.type === 'chordProg')?.muted);
+    const instrument = seq.harmonyClips!.find(c => c.part === 'chords')!.instrument;
+    assert.ok(seq.pianoRollNotes!.some(n => n.harmonyInstrument === instrument));
+  }
+});

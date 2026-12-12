@@ -3,10 +3,12 @@ import assert from 'node:assert/strict';
 import {
   applyHarmonySendToScene,
   beatsToTicks,
+  harmonyDrumMidi,
   type HarmonyPartPayload,
   type HarmonySceneMetadata,
 } from './sceneBridge';
-import { createNightLineFlowArrangement, createNightLineSequences } from '../flow/fixtures/nightLine';
+import { deserializeProject, serializeProject } from '../projectStore';
+import { createNightLineProjectSnapshot, createNightLineFlowArrangement, createNightLineSequences } from '../flow/fixtures/nightLine';
 import { finalizeTakeCapture, recordTakeSpanEntry, startTakeCapture } from '../flow/take';
 import { compileFlowPlan } from '../flow/compile';
 import type { PartId } from './types';
@@ -198,4 +200,59 @@ test('PR 07: Duplicate scene creates independent variation while leaving target 
   assert.equal(dup.flowArrangement.nodes.length, flow.nodes.length + 1);
   assert.notEqual(dup.sceneId, 'scene-chorus');
   assert.equal(dup.clips.length, 2);
+});
+
+function soundCheck() {
+  const parts = makeParts();
+  parts.chords.instrument = 'bell';
+  parts.arp.notes[0].midi = 60; // the first chord and arp play the same pitch
+  parts.drums.instrument = 'kitHouse';
+  const result = applyHarmonySendToScene({
+    request: {
+      mode: 'new', sceneName: 'Sound Check', selectedParts: ['chords', 'arp', 'bass', 'drums'],
+      parts, loopBeats: 16, metadata: makeMeta(),
+    },
+    sequences: [], flowArrangement: null,
+  });
+  return serializeProject({
+    ...createNightLineProjectSnapshot(), sequences: result.sequences, songBlocks: [], liveLayers: [],
+    activeSequenceId: result.sequenceId, flowArrangement: result.flowArrangement,
+  });
+}
+
+test('a chord and an arp can sound different instruments on the same pitch and tick', () => {
+  const doc = soundCheck();
+  const notes = doc.sequences[0].pianoRollNotes!;
+  const unison = notes.filter(n => n.step === 0 && n.midi === 60);
+  assert.deepEqual(unison.map(n => n.harmonyInstrument).sort(), ['bell', 'pluck']);
+  assert.equal(notes.find(n => n.midi === 36)?.harmonyInstrument, 'subBass');
+  assert.deepEqual(doc.sequences[0].tracks.map(harmonyDrumMidi), [36, 38, 42]);
+  assert.ok(doc.sequences[0].tracks.every(t => t.harmonyKit === 'kitHouse'));
+});
+
+test('instrument choices survive a file round trip even after note duplication and clip removal', () => {
+  const doc = soundCheck();
+  const seq = doc.sequences[0];
+  delete seq.harmonyClips;
+  seq.pianoRollNotes![0].id = 'new-note';
+  const restored = deserializeProject(doc);
+  assert.ok(restored.ok);
+  assert.deepEqual(restored.project.sequences[0].pianoRollNotes, seq.pianoRollNotes);
+  assert.equal(restored.project.sequences[0].tracks[0].harmonyKit, 'kitHouse');
+});
+
+test('older generated clips restore instrument routing without replacing edited notes or ordinary notes', () => {
+  const doc = soundCheck();
+  const seq = doc.sequences[0];
+  for (const t of seq.tracks) delete t.harmonyKit;
+  for (const n of seq.pianoRollNotes!) delete n.harmonyInstrument;
+  const chord = seq.pianoRollNotes!.find(n => n.id.includes('-chords-'))!;
+  chord.midi = 61;
+  seq.pianoRollNotes!.push({ ...chord, id: 'manual', step: 3 });
+  const restored = deserializeProject(doc);
+  assert.ok(restored.ok);
+  const result = restored.project.sequences[0];
+  assert.equal(result.pianoRollNotes!.find(n => n.midi === 61)?.harmonyInstrument, 'bell');
+  assert.equal(result.pianoRollNotes!.find(n => n.id === 'manual')?.harmonyInstrument, undefined);
+  assert.equal(result.tracks[0].harmonyKit, 'kitHouse');
 });

@@ -77,6 +77,9 @@ export const MidiSettings: React.FC<MidiSettingsProps> = ({
 }) => {
   if (!open) return null;
 
+  const perfSelection = (profile.performancePortId && resolvedPerfPortId) || profile.performancePortId;
+  const ctrlSelection = (profile.controlPortId && resolvedCtrlPortId) || profile.controlPortId;
+
   const applyPreset = (presetId: PadMapPresetId) => {
     const preset = BUILTIN_CONTROLLER_PROFILES.find((p) => p.padMapPreset === presetId);
     if (!preset) return;
@@ -207,7 +210,7 @@ export const MidiSettings: React.FC<MidiSettingsProps> = ({
                 <select
                   aria-label="Performance MIDI Port"
                   data-testid="midi-perf-port-select"
-                  value={profile.performancePortId}
+                  value={perfSelection}
                   onChange={(e) => handleSelectPerfPort(e.target.value)}
                   className="bg-[#121723] border border-[#2a3348] rounded px-2 py-1.5 text-xs text-white focus:outline-none focus:border-amber-400 cursor-pointer"
                 >
@@ -218,8 +221,11 @@ export const MidiSettings: React.FC<MidiSettingsProps> = ({
                       : ' (None connected)'}
                   </option>
                   <option value="__none__">Disabled (No Performance Port)</option>
+                  {perfSelection && perfSelection !== '__none__' && !ports.some((p) => p.id === perfSelection) && (
+                    <option value={perfSelection}>{profile.performancePortName || 'Saved port'} (Disconnected)</option>
+                  )}
                   {ports.map((p) => (
-                    <option key={p.id} value={p.id}>
+                    <option key={p.id} value={p.id} disabled={Boolean(profile.controlPortId) && p.id === resolvedCtrlPortId}>
                       {p.name} {p.manufacturer ? `· ${p.manufacturer}` : ''}
                     </option>
                   ))}
@@ -233,7 +239,7 @@ export const MidiSettings: React.FC<MidiSettingsProps> = ({
                 <select
                   aria-label="Software Control MIDI Port"
                   data-testid="midi-ctrl-port-select"
-                  value={profile.controlPortId}
+                  value={ctrlSelection}
                   onChange={(e) => handleSelectCtrlPort(e.target.value)}
                   className="bg-[#121723] border border-[#2a3348] rounded px-2 py-1.5 text-xs text-white focus:outline-none focus:border-sky-400 cursor-pointer"
                 >
@@ -244,8 +250,11 @@ export const MidiSettings: React.FC<MidiSettingsProps> = ({
                       : ' (None)'}
                   </option>
                   <option value="__none__">Disabled (No Control Port)</option>
+                  {ctrlSelection && ctrlSelection !== '__none__' && !ports.some((p) => p.id === ctrlSelection) && (
+                    <option value={ctrlSelection}>{profile.controlPortName || 'Saved port'} (Disconnected)</option>
+                  )}
                   {ports.map((p) => (
-                    <option key={p.id} value={p.id}>
+                    <option key={p.id} value={p.id} disabled={Boolean(profile.performancePortId) && p.id === resolvedPerfPortId}>
                       {p.name} {p.manufacturer ? `· ${p.manufacturer}` : ''}
                     </option>
                   ))}
@@ -329,12 +338,14 @@ export const MidiSettings: React.FC<MidiSettingsProps> = ({
                     min={0}
                     max={120}
                     value={profile.fxCcStart}
-                    onChange={(e) =>
+                    onChange={(e) => {
+                      const value = e.currentTarget.valueAsNumber;
+                      if (!Number.isFinite(value)) return;
                       onProfileChange((prev) => ({
                         ...prev,
-                        fxCcStart: Math.max(0, Math.min(120, Number(e.target.value) || 20)),
-                      }))
-                    }
+                        fxCcStart: Math.max(0, Math.min(120, Math.round(value))),
+                      }));
+                    }}
                     className="bg-[#121723] border border-[#2a3348] rounded px-2 py-1 font-mono text-xs text-white"
                   />
                 </label>
@@ -417,7 +428,9 @@ export const MidiSettings: React.FC<MidiSettingsProps> = ({
               )}
             </div>
             <p className="text-[11px] text-[#8d98ae]">
-              Hardware transport buttons vary by mode and firmware. Click Learn, then press the controller button once — release events are ignored so one press triggers one action.
+              {resolvedCtrlPortId
+                ? 'Click Learn, then press the controller button once. Hardware messages vary by mode and firmware.'
+                : 'Connect and select a Software Control Port to learn transport buttons.'}
             </p>
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-1.5">
               {TRANSPORT_ACTIONS.map((action) => {
@@ -454,7 +467,8 @@ export const MidiSettings: React.FC<MidiSettingsProps> = ({
                       <button
                         type="button"
                         onClick={() => onStartLearn(isLearning ? null : action)}
-                        className={`px-2 py-1 rounded text-[10px] font-semibold flex items-center gap-1 cursor-pointer ${
+                        disabled={!resolvedCtrlPortId && !isLearning}
+                        className={`px-2 py-1 rounded text-[10px] font-semibold flex items-center gap-1 cursor-pointer disabled:opacity-50 ${
                           isLearning
                             ? 'bg-amber-500 text-slate-950'
                             : 'bg-[#1b2233] hover:bg-[#263047] text-[#d4dceb] border border-[#2d374f]'
@@ -505,6 +519,7 @@ export const MidiSettings: React.FC<MidiSettingsProps> = ({
                   {monitorLog.map((entry) => (
                     <div key={entry.id} className="flex items-center justify-between gap-2">
                       <span className="text-[#8894aa] truncate max-w-[140px]">{entry.portName}</span>
+                      <span className="text-[#8894aa] shrink-0 capitalize">{entry.role}</span>
                       <span className="text-sky-300 shrink-0">Ch {entry.channel}</span>
                       <span className="text-[#e5ebf5] flex-1 truncate">{entry.summary}</span>
                       <span className="text-teal-300 shrink-0">{entry.action}</span>

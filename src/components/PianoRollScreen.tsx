@@ -1,3 +1,4 @@
+import { instrumentName } from '../engine/harmony/instruments';
 import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { CopyPlus, Eraser, Magnet, MousePointer2, Pencil, Trash2 } from 'lucide-react';
 import {
@@ -163,6 +164,9 @@ export const PianoRollScreen: React.FC<PianoRollScreenProps> = ({
   const stepsCount = Math.max(16, sequence.stepsCount || 16);
   const bars = stepsCount / 16;
   const gridW = stepsCount * STEP_W;
+  const harmonyNames = useMemo(() => [...new Set(notes.flatMap(note =>
+    note.harmonyInstrument ? [instrumentName(note.harmonyInstrument)] : []
+  ))].join(' · '), [notes]);
   const target = sequence.pianoRollTarget ?? 'synth';
   const targetPadId = sequence.pianoRollPadId ?? selectedPadId;
 
@@ -639,7 +643,7 @@ export const PianoRollScreen: React.FC<PianoRollScreenProps> = ({
             onClick={() => onUpdateTarget('synth')}
             className={segment(target === 'synth')}
           >
-            Synth AI ({patchName})
+            {harmonyNames ? `Harmony Lab · ${harmonyNames}` : `Synth AI (${patchName})`}
           </button>
           <button
             type="button"

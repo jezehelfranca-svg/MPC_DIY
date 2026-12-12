@@ -324,10 +324,10 @@ function buildChordProgTrackFromVoicing(
 
   return {
     id: `${seqId}-chords`,
-    label: 'Keys Chords',
+    label: 'Chord guide',
     type: 'chordProg',
     color: 'violet',
-    muted: false,
+    muted: true,
     steps,
     stepChords,
     stepGates,
@@ -465,7 +465,7 @@ export function generateFullSongTemplate(options: FullSongTemplateOptions): Full
       clips,
     });
 
-    // Add a real chordProg track so Web Audio synth chords play identically in Grid, Flow & WAV export
+    // Keep the editable guide muted. The piano roll already contains the voiced chord rhythm.
     const chordTrack = buildChordProgTrackFromVoicing(bp.seqId, resolvedChords, voiced, bp.volumes.chords);
     const enrichedSeq: SequencePattern = {
       ...seq,
