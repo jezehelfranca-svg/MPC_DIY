@@ -1,11 +1,14 @@
 import { PerformFxChain, type PerformFxId, type PerformFxValues } from './performFx';
 import {
+  midiNumberToNoteName,
   noteNameToFreq,
   resolveMirroredNotes,
   semitonesToPlaybackRate,
   type MirrorMode,
 } from './musicTheory';
 import { sanitizePatch, type SynthPatch } from './patchDesigner';
+import { buildPianoRollStepMap, computeKeygroupGateEnvelope, type KeygroupGateEnvelope } from './pianoRoll';
+import { getKeygroupSemitoneOffset } from './pitchDetect';
 import { synthesizePadBuffer } from './sampleFactory';
 import type { ChopSlot } from './chopArranger';
 import {
@@ -117,6 +120,30 @@ export function computeSongSchedule(
     totalBars,
     totalDurationSec: cursorSec,
   };
+}
+
+const KEYGROUP_RETRIGGER_FADE_SEC = 0.018;
+
+/** Gain of a gated keygroup voice `t` seconds after it starts. */
+function keygroupGainAt(env: KeygroupGateEnvelope, t: number): number {
+  const floor = 0.0001;
+  if (t < env.attackEndSec) return floor + (env.peakGain - floor) * (t / env.attackEndSec);
+  if (t <= env.fadeStartSec) return env.peakGain;
+  if (t >= env.endSec) return floor;
+  return env.peakGain + (floor - env.peakGain) * ((t - env.fadeStartSec) / (env.endSec - env.fadeStartSec));
+}
+
+/** Time the last scheduled piano-roll note ends (0 when there are none). */
+export function getPianoRollEndSec(events: ScheduledStepTime[]): number {
+  let end = 0;
+  for (const ev of events) {
+    const notes = ev.sequence?.pianoRollNotes;
+    if (!notes || (ev.velocityScale ?? 1) <= 0) continue;
+    for (const note of buildPianoRollStepMap(notes).get(ev.stepIdx) ?? []) {
+      end = Math.max(end, ev.timeSec + note.durationSteps * ev.stepDurationSec);
+    }
+  }
+  return end;
 }
 
 /**
@@ -444,7 +471,7 @@ async function renderEventsToWavBlob(params: {
   const cleanPatch = sanitizePatch(params.patch);
   const sampleRate = 44100;
   const tailSec = 0.65;
-  const renderDurationSec = Math.max(0.5, totalDurationSec) + tailSec;
+  const renderDurationSec = Math.max(0.5, totalDurationSec, getPianoRollEndSec(events)) + tailSec;
   const totalFrames = Math.ceil(renderDurationSec * sampleRate);
 
   const offlineCtx = new OfflineAudioContext(2, totalFrames, sampleRate);
@@ -507,12 +534,99 @@ async function renderEventsToWavBlob(params: {
   const scheduleSynthNote = (noteName: string, startTime: number, gateSec: number, velocity: number) =>
     scheduleOfflineSynthVoice(offlineCtx, synthBus, cleanPatch, noteName, startTime, gateSec, velocity);
 
+  /** Latest keygroup voice per `${voiceId}:${noteName}`, so a retrigger can cut it. */
+  const keygroupVoices = new Map<
+    string,
+    { source: AudioBufferSourceNode; gain: AudioParam; env: KeygroupGateEnvelope; startTime: number }
+  >();
+
+  // Piano-roll note on a pad: pitched from the pad's keynote and gated, like the live engine
+  const scheduleKeygroupNote = (
+    pad: PadConfig,
+    noteName: string,
+    startTime: number,
+    gateSec: number,
+    velocity: number,
+    voiceId: string
+  ) => {
+    if (pad.muted) return;
+    const buffer = getPadRenderBuffer(pad);
+    if (!buffer) return;
+    const rate = semitonesToPlaybackRate(
+      pad.tune + getKeygroupSemitoneOffset(noteName, pad.rootNote),
+      pad.fineTune
+    );
+    const source = offlineCtx.createBufferSource();
+    source.buffer = buffer;
+    source.playbackRate.setValueAtTime(rate, startTime);
+
+    const filter = offlineCtx.createBiquadFilter();
+    filter.type = 'lowpass';
+    filter.frequency.setValueAtTime(Math.max(80, Math.min(18000, pad.filterCutoff)), startTime);
+    filter.Q.setValueAtTime(pad.filterQ, startTime);
+
+    const offsetSec = Math.max(0, Math.min(buffer.duration - 0.01, pad.startNorm * buffer.duration));
+    const playDurSec = Math.max(0.02, (pad.endNorm - pad.startNorm) * buffer.duration);
+    const env = computeKeygroupGateEnvelope({
+      gateSec,
+      regionSec: playDurSec / Math.max(0.15, rate),
+      attackSec: pad.attack,
+      targetGain: Math.max(0.01, Math.min(1.8, pad.gain * velocity)),
+      releaseSec: pad.release,
+    });
+    const gain = offlineCtx.createGain();
+    gain.gain.setValueAtTime(0.0001, startTime);
+    gain.gain.linearRampToValueAtTime(env.peakGain, startTime + env.attackEndSec);
+    gain.gain.setValueAtTime(env.peakGain, startTime + env.fadeStartSec);
+    gain.gain.linearRampToValueAtTime(0.0001, startTime + env.endSec);
+
+    source.connect(filter);
+    filter.connect(gain);
+    if (typeof offlineCtx.createStereoPanner === 'function') {
+      const panner = offlineCtx.createStereoPanner();
+      panner.pan.setValueAtTime(pad.pan, startTime);
+      gain.connect(panner);
+      panner.connect(drumBus);
+    } else {
+      gain.connect(drumBus);
+    }
+    const key = `${voiceId}:${noteName}`;
+    const previous = keygroupVoices.get(key);
+    if (previous && previous.startTime <= startTime && previous.startTime + previous.env.stopSec > startTime) {
+      // Ramping to the computed level works without cancelAndHoldAtTime
+      const held = keygroupGainAt(previous.env, startTime - previous.startTime);
+      previous.gain.cancelScheduledValues(startTime);
+      previous.gain.linearRampToValueAtTime(held, startTime);
+      previous.gain.linearRampToValueAtTime(0.0001, startTime + KEYGROUP_RETRIGGER_FADE_SEC);
+      previous.source.stop(startTime + KEYGROUP_RETRIGGER_FADE_SEC);
+    }
+    keygroupVoices.set(key, { source, gain: gain.gain, env, startTime });
+
+    source.start(startTime, offsetSec, playDurSec);
+    source.stop(startTime + env.stopSec);
+  };
+
   for (const ev of events) {
     const seq = ev.sequence;
     if (!seq) continue;
     const { stepIdx, timeSec, stepDurationSec } = ev;
     const velScale = ev.velocityScale ?? 1;
     if (velScale <= 0) continue;
+
+    if (seq.pianoRollNotes) {
+      const keygroupPad =
+        seq.pianoRollTarget === 'keygroup' && seq.pianoRollPadId ? findPadById(seq.pianoRollPadId) : null;
+      for (const note of buildPianoRollStepMap(seq.pianoRollNotes).get(stepIdx) ?? []) {
+        const noteName = midiNumberToNoteName(note.midi);
+        const gateSec = note.durationSteps * stepDurationSec;
+        const vel = note.velocity * velScale;
+        if (keygroupPad) {
+          scheduleKeygroupNote(keygroupPad, noteName, timeSec, gateSec, vel, `${seq.id}:pianoroll`);
+        }
+        else scheduleSynthNote(noteName, timeSec, gateSec, vel * 0.72); // same level as synth tracks
+      }
+    }
+
     for (const track of seq.tracks) {
       if (track.muted) continue;
       const vel = (track.steps[stepIdx] || 0) * velScale;

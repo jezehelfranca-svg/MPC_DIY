@@ -20,6 +20,7 @@ import {
   type PadBankId,
   type PadConfig,
   type PadTriggerMode,
+  type PianoRollNote,
   type SequencePattern,
   type SequenceTrack,
   type SongBlock,
@@ -198,6 +199,13 @@ function toSerializablePad(pad: PadConfig): PadConfig {
   return { ...rest, rootNote: isValidRootNote(pad.rootNote) ? pad.rootNote : '' };
 }
 
+/** Copy of a sequence as written to disk: piano-roll notes are sanitized, and omitted when empty. */
+function toSerializableSequence(seq: SequencePattern): SequencePattern {
+  const { pianoRollNotes, ...rest } = seq;
+  const notes = sanitizePianoRollNotes(pianoRollNotes, seq.stepsCount, `sequence "${seq.id}"`, []);
+  return notes.length > 0 ? { ...rest, pianoRollNotes: notes } : rest;
+}
+
 function toIsoString(value: Date | string | undefined): string {
   if (value instanceof Date && !Number.isNaN(value.getTime())) return value.toISOString();
   if (typeof value === 'string' && !Number.isNaN(Date.parse(value))) return value;
@@ -246,7 +254,7 @@ export function serializeProject(input: ProjectSnapshot, options: SerializeOptio
     name: input.name,
     savedAt: toIsoString(input.savedAt),
     padBanks: plain(padBanks),
-    sequences: plain(input.sequences),
+    sequences: plain(input.sequences.map(toSerializableSequence)),
     activeSequenceId: input.activeSequenceId,
     songBlocks: plain(input.songBlocks),
     liveLayers: plain(input.liveLayers),
@@ -424,7 +432,69 @@ function sanitizeStepsCount(v: unknown): number {
   return STEP_COUNTS.find((c) => n <= c) ?? 64;
 }
 
-function deserializeSequences(raw: unknown[], warnings: string[]): SequencePattern[] {
+/** Above every cell of a 4-bar roll (64 steps × 73 pitches), so real patterns are never cut. */
+const MAX_PIANO_ROLL_NOTES = 16384;
+
+function sanitizePianoRollNotes(raw: unknown, stepsCount: number, where: string, warnings: string[]): PianoRollNote[] {
+  if (raw === undefined) return [];
+  if (!Array.isArray(raw)) {
+    warnings.push(`${where}: pianoRollNotes malformed; cleared.`);
+    return [];
+  }
+  if (raw.length > MAX_PIANO_ROLL_NOTES) {
+    warnings.push(`${where}: piano roll truncated to ${MAX_PIANO_ROLL_NOTES} notes.`);
+  }
+  const isFiniteNumber = (v: unknown): v is number => typeof v === 'number' && Number.isFinite(v);
+  const out: PianoRollNote[] = [];
+  const ids = new Set<string>();
+  let dropped = 0;
+  for (const n of raw.slice(0, MAX_PIANO_ROLL_NOTES)) {
+    if (!isObject(n) || !isFiniteNumber(n.midi) || !isFiniteNumber(n.step)) {
+      dropped++;
+      continue;
+    }
+    const step = int(n.step, 0, stepsCount - 1, 0);
+    let id = typeof n.id === 'string' ? n.id.slice(0, 80) : '';
+    for (let suffix = out.length; !id || ids.has(id); suffix++) id = `pn-${suffix}`;
+    ids.add(id);
+    out.push({
+      id,
+      midi: int(n.midi, 0, 127, 60),
+      step,
+      durationSteps: int(n.durationSteps, 1, stepsCount - step, 1),
+      velocity: num(n.velocity, 0.01, 1, 0.8),
+    });
+  }
+  if (dropped > 0) warnings.push(`${where}: dropped ${dropped} invalid piano-roll note(s).`);
+  return out;
+}
+
+/** Piano-roll fields of a saved sequence. A pad reference that does not resolve reverts to the synth. */
+function sanitizePianoRoll(
+  s: Raw,
+  stepsCount: number,
+  padIds: Set<string>,
+  where: string,
+  warnings: string[]
+): Pick<SequencePattern, 'pianoRollNotes' | 'pianoRollTarget' | 'pianoRollPadId'> {
+  const out: Pick<SequencePattern, 'pianoRollNotes' | 'pianoRollTarget' | 'pianoRollPadId'> = {};
+  const notes = sanitizePianoRollNotes(s.pianoRollNotes, stepsCount, where, warnings);
+  if (notes.length > 0) out.pianoRollNotes = notes;
+
+  if (s.pianoRollTarget === 'synth' || s.pianoRollTarget === 'keygroup') out.pianoRollTarget = s.pianoRollTarget;
+  else if (s.pianoRollTarget !== undefined) warnings.push(`${where}: unknown pianoRollTarget; using the synth.`);
+
+  const padId = s.pianoRollPadId;
+  if (typeof padId === 'string' && padIds.has(padId)) {
+    out.pianoRollPadId = padId;
+  } else if (padId !== undefined || out.pianoRollTarget === 'keygroup') {
+    warnings.push(`${where}: pianoRollPadId missing or unknown; piano roll plays the synth.`);
+    out.pianoRollTarget = 'synth';
+  }
+  return out;
+}
+
+function deserializeSequences(raw: unknown[], padIds: Set<string>, warnings: string[]): SequencePattern[] {
   const out: SequencePattern[] = [];
   const seen = new Set<string>();
   raw.forEach((s, i) => {
@@ -451,6 +521,7 @@ function deserializeSequences(raw: unknown[], warnings: string[]): SequencePatte
       swing: num(s.swing, 50, 75, 50),
       stepsCount,
       tracks,
+      ...sanitizePianoRoll(s, stepsCount, padIds, where, warnings),
     });
   });
   return out;
@@ -527,11 +598,13 @@ export function deserializeProject(raw: unknown, options: DeserializeOptions = {
   if (!Array.isArray(raw.sequences)) return { ok: false, error: 'Project is missing sequences.' };
 
   const warnings: string[] = [];
-  const sequences = deserializeSequences(raw.sequences, warnings);
+  // Pads load first: sequences validate their piano-roll pad against them.
+  const padBanks = deserializePadBanks(raw.padBanks, warnings);
+  const padIds = new Set(PAD_BANK_IDS.flatMap((b) => padBanks[b].map((p) => p.id)));
+
+  const sequences = deserializeSequences(raw.sequences, padIds, warnings);
   if (sequences.length === 0) return { ok: false, error: 'Project contains no valid sequences.' };
   const seqIds = new Set(sequences.map((s) => s.id));
-
-  const padBanks = deserializePadBanks(raw.padBanks, warnings);
 
   let activeSequenceId = typeof raw.activeSequenceId === 'string' ? raw.activeSequenceId : '';
   if (!seqIds.has(activeSequenceId)) {
@@ -566,7 +639,6 @@ export function deserializeProject(raw: unknown, options: DeserializeOptions = {
     }
   }
   const available = new Set(options.availableAudioIds ?? Object.keys(audioAssets));
-  const padIds = new Set(PAD_BANK_IDS.flatMap((b) => padBanks[b].map((p) => p.id)));
   const padAudioRefs: Record<string, string> = {};
   if (raw.padAudioRefs !== undefined && !isObject(raw.padAudioRefs)) warnings.push('padAudioRefs malformed; ignored.');
   if (isObject(raw.padAudioRefs)) {

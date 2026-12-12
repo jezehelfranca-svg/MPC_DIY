@@ -9,6 +9,17 @@ import { SynthAiScreen } from './components/SynthAiScreen';
 import { TorusMatrixScreen } from './components/TorusMatrixScreen';
 import { MixerScreen } from './components/MixerScreen';
 import { HarmonyLabScreen } from './components/HarmonyLabScreen';
+import { PianoRollScreen } from './components/PianoRollScreen';
+import {
+  buildPianoRollStepMap,
+  duplicateSelectionNextBar,
+  importHarmonyEventsToPianoRoll,
+  removePianoNotes,
+  transposePianoNotes,
+  type PianoRollNote,
+} from './engine/pianoRoll';
+import { duplicateBlockClip } from './engine/playlist';
+import type { NoteEvent } from './engine/harmony';
 import { ChopStudioScreen, type ProgramRequest } from './components/ChopStudioScreen';
 import { slicesToDrumProgram } from './engine/chop/drumProgram';
 import { sampleToAudioBuffer, stopChopPlayback } from './engine/chop/chopPlayer';
@@ -296,7 +307,28 @@ function isTextEntryTarget(el: Element | null): boolean {
   return false;
 }
 
-type ActiveScreen = 'sampler' | 'chop' | 'sequencer' | 'synth' | 'torus' | 'mixer' | 'harmony';
+type ActiveScreen = 'sampler' | 'chop' | 'sequencer' | 'pianoroll' | 'synth' | 'torus' | 'mixer' | 'harmony';
+
+/** Alt+1..8, in tab order. */
+const SCREEN_HOTKEY_ORDER: readonly ActiveScreen[] = [
+  'sampler',
+  'chop',
+  'sequencer',
+  'pianoroll',
+  'synth',
+  'torus',
+  'mixer',
+  'harmony',
+];
+
+/** F5 is left to the browser (reload). */
+const FUNCTION_KEY_SCREENS: Record<string, ActiveScreen> = {
+  F6: 'sequencer',
+  F7: 'pianoroll',
+  F9: 'mixer',
+};
+
+const PIANO_ROLL_AUDITION_VOICE = 'pianoroll-audition';
 
 interface ToastMessage {
   id: number;
@@ -386,6 +418,9 @@ export default function App() {
   // Sequences layered live under the one being edited (MPC-style layer stack)
   const [liveLayers, setLiveLayers] = useState<LayerSlot[]>([]);
   const [stackStep, setStackStep] = useState(0);
+  // Bumped to restart the scheduler when switching between Pattern and Song during playback
+  const [transportRun, setTransportRun] = useState(0);
+  const [selectedPianoNoteIds, setSelectedPianoNoteIds] = useState<Set<string>>(() => new Set());
 
   // Synth, AI, Mirror, Lydian, Torus & Keybed State
   const [patch, setPatch] = useState<SynthPatch>(() => JSON.parse(JSON.stringify(DEFAULT_PATCH)));
@@ -506,6 +541,12 @@ export default function App() {
   countInBarsRef.current = countInBars;
   const showShortcutsRef = useRef(showShortcuts);
   showShortcutsRef.current = showShortcuts;
+  const activeScreenRef = useRef(activeScreen);
+  activeScreenRef.current = activeScreen;
+  const selectedPianoNoteIdsRef = useRef(selectedPianoNoteIds);
+  selectedPianoNoteIdsRef.current = selectedPianoNoteIds;
+  // Instrument each auditioned piano-roll key started on, so its release matches
+  const pianoAuditionRef = useRef<Map<number, 'synth' | 'keygroup'>>(new Map());
   // Undo/redo: `present` always mirrors the state after the latest commit
   const historyRef = useRef<HistoryState<HistoryEntry> | null>(null);
   const pendingCommitRef = useRef<CommitRequest | null>(null);
@@ -615,6 +656,12 @@ export default function App() {
     return padBanks.A[0];
   }, [padBanks, selectedPadId]);
   const mutedPadCount = useMemo(() => countMutedPads(padBanks), [padBanks]);
+  const allPadsFlat = useMemo(() => PAD_BANK_IDS.flatMap((b) => padBanks[b]), [padBanks]);
+
+  const activeSequenceId = sequences[activeSeqIndex]?.id;
+  useEffect(() => {
+    setSelectedPianoNoteIds(new Set());
+  }, [activeSequenceId]);
 
   const ensureAudioReady = useCallback(() => {
     const ok = mpcAudio.init();
@@ -863,6 +910,96 @@ export default function App() {
     sequencesRef.current = nextSeqs;
     setSequences(nextSeqs);
   }, []);
+
+  // -------------------------
+  // PIANO ROLL
+  // -------------------------
+  /** Replaces one sequence's piano-roll notes; the field is dropped when there are none. */
+  const setPianoRollNotes = useCallback((seqId: string, notes: PianoRollNote[]) => {
+    setSequences((prev) =>
+      prev.map((seq) => {
+        if (seq.id !== seqId) return seq;
+        const { pianoRollNotes: _replaced, ...rest } = seq;
+        return notes.length > 0 ? { ...rest, pianoRollNotes: notes } : rest;
+      })
+    );
+  }, []);
+
+  const handleUpdatePianoRollTarget = useCallback(
+    (target: 'synth' | 'keygroup', padId?: string) => {
+      const seq = sequencesRef.current[activeSeqIndexRef.current];
+      if (!seq) return;
+      const nextPadId =
+        padId ?? seq.pianoRollPadId ?? (target === 'keygroup' ? selectedPadIdRef.current : undefined);
+      if ((seq.pianoRollTarget ?? 'synth') === target && seq.pianoRollPadId === nextPadId) return;
+      setSequences((prev) =>
+        prev.map((s) =>
+          s.id === seq.id
+            ? { ...s, pianoRollTarget: target, ...(nextPadId ? { pianoRollPadId: nextPadId } : {}) }
+            : s
+        )
+      );
+      commitHistory();
+    },
+    [commitHistory]
+  );
+
+  const handlePianoAuditionDown = useCallback(
+    (midi: number, velocity: number) => {
+      ensureAudioReady();
+      const seq = sequencesRef.current[activeSeqIndexRef.current];
+      const target = seq?.pianoRollTarget ?? 'synth';
+      const noteName = midiNumberToNoteName(midi);
+      pianoAuditionRef.current.set(midi, target);
+      if (target === 'keygroup') {
+        const targetPad = findPadById(seq?.pianoRollPadId ?? selectedPadIdRef.current);
+        mpcAudio.triggerKeygroupNote(targetPad, noteName, velocity, PIANO_ROLL_AUDITION_VOICE);
+      } else {
+        mpcAudio.triggerSynthNoteOn(noteName, velocity, PIANO_ROLL_AUDITION_VOICE);
+      }
+    },
+    [ensureAudioReady, findPadById]
+  );
+
+  const handlePianoAuditionUp = useCallback((midi: number) => {
+    const target = pianoAuditionRef.current.get(midi);
+    pianoAuditionRef.current.delete(midi);
+    const noteName = midiNumberToNoteName(midi);
+    if (target === 'keygroup') mpcAudio.releaseKeygroupNote(noteName, PIANO_ROLL_AUDITION_VOICE);
+    else mpcAudio.releaseSynthNote(noteName, false, PIANO_ROLL_AUDITION_VOICE);
+  }, []);
+
+  const handleSendHarmonyToPianoRoll = useCallback(
+    (events: NoteEvent[], label: string) => {
+      const seq = sequencesRef.current[activeSeqIndexRef.current];
+      if (!seq) return;
+      const { notes, truncatedCount } = importHarmonyEventsToPianoRoll(events, seq.stepsCount);
+      if (notes.length === 0) {
+        notify('Nothing to send: Harmony Lab has no notes for the Piano Roll.', 'info');
+        return;
+      }
+      setPianoRollNotes(seq.id, notes);
+      setSelectedPianoNoteIds(new Set());
+      commitHistory();
+      setActiveScreen('pianoroll');
+      notify(
+        `Sent ${label} to the Piano Roll of "${seq.name}" (${notes.length} notes).` +
+          (truncatedCount > 0
+            ? ` Warning: ${truncatedCount} notes past the end of the sequence were left out.`
+            : ''),
+        truncatedCount > 0 ? 'info' : 'success'
+      );
+    },
+    [commitHistory, notify, setPianoRollNotes]
+  );
+
+  const handleDuplicateSongBlock = useCallback(
+    (blockId: string) => {
+      setSongBlocks((prev) => duplicateBlockClip(prev, blockId));
+      commitHistory();
+    },
+    [commitHistory]
+  );
 
   /**
    * Hold-to-Erase: clears one pad's hit at `step` (one undo step per hold). `seqId` pins the
@@ -1519,8 +1656,28 @@ export default function App() {
     setCurrentStep(0);
     songModePlayingRef.current = true;
     setSongModePlaying(true);
+    // The running scheduler keeps its own song position: restart it so the song begins at block 1
+    if (isPlayingRef.current) setTransportRun((n) => n + 1);
     setIsPlaying(true);
   }, [ensureAudioReady, notify, stopSequencer]);
+
+  /** Pattern ↔ Song. Leaving Song mode keeps the transport running on the current pattern. */
+  const handleToggleSongMode = useCallback(() => {
+    if (!songModePlayingRef.current) {
+      handleToggleSongPlay();
+      return;
+    }
+    songModePlayingRef.current = false;
+    setSongModePlaying(false);
+    // The lookahead already holds Song notes and block switches: drop them and restart the
+    // scheduler at the current step. A count-in has scheduled neither, so it is left to finish.
+    if (isPlayingRef.current && !countingInRef.current) {
+      mpcAudio.cancelScheduledNotes();
+      recordTimelineRef.current = [];
+      setTransportRun((n) => n + 1);
+    }
+    notify('Pattern mode.', 'info');
+  }, [handleToggleSongPlay, notify]);
 
   useEffect(() => {
     if (!isPlaying) {
@@ -1716,6 +1873,25 @@ export default function App() {
             });
           }
         }
+
+        const dueNotes = seq.pianoRollNotes && buildPianoRollStepMap(seq.pianoRollNotes).get(layerStep);
+        if (dueNotes) {
+          const keygroupPad =
+            seq.pianoRollTarget === 'keygroup'
+              ? findPadById(seq.pianoRollPadId ?? selectedPadIdRef.current)
+              : null;
+          const voiceId = `${seq.id}:pianoroll`;
+          for (const note of dueNotes) {
+            const noteName = midiNumberToNoteName(note.midi);
+            const gateSec = note.durationSteps * stepSec;
+            if (keygroupPad) {
+              mpcAudio.scheduleKeygroupNote(keygroupPad, noteName, note.velocity * layerVol, time, gateSec, voiceId);
+            } else {
+              mpcAudio.scheduleSynthNote(noteName, note.velocity * 0.72 * layerVol, time, gateSec, voiceId);
+            }
+          }
+          if (keygroupPad && !keygroupPad.muted) flashes.push(keygroupPad.id);
+        }
       }
 
       queueUi(time, () => {
@@ -1791,7 +1967,7 @@ export default function App() {
         setCountInBeat(null);
       }
     };
-  }, [isPlaying, ensureAudioReady, findPadById, flashPadVisual, releaseActiveSeqChord]);
+  }, [isPlaying, transportRun, ensureAudioReady, findPadById, flashPadVisual, releaseActiveSeqChord]);
 
   // Stopping the transport ends the recording pass
   useEffect(() => {
@@ -3382,6 +3558,10 @@ export default function App() {
 
       const key = e.key.toLowerCase();
 
+      const onPianoRoll = activeScreenRef.current === 'pianoroll';
+      const pianoSeq = sequencesRef.current[activeSeqIndexRef.current];
+      const pianoNotes = pianoSeq?.pianoRollNotes ?? [];
+
       // Modifier chords first, so Ctrl+Z / Ctrl+Y never reach Pad Z or the piano
       if (e.ctrlKey || e.metaKey || e.altKey) {
         if ((e.ctrlKey || e.metaKey) && !e.altKey) {
@@ -3391,8 +3571,43 @@ export default function App() {
           } else if ((key === 'z' && e.shiftKey) || key === 'y') {
             e.preventDefault();
             if (!e.repeat) handleRedo();
+          } else if (onPianoRoll && pianoSeq && key === 'b' && !e.shiftKey) {
+            e.preventDefault();
+            if (e.repeat) return;
+            // An undo can leave stale ids selected; like the Duplicate button, only count real notes
+            const selected = selectedPianoNoteIdsRef.current;
+            const liveIds = pianoNotes.filter((n) => selected.has(n.id)).map((n) => n.id);
+            const result = duplicateSelectionNextBar(pianoNotes, liveIds, pianoSeq.stepsCount);
+            if (result.newIds.length === 0) {
+              notify('No room to duplicate: lengthen the sequence or move the notes earlier.', 'info');
+              return;
+            }
+            setPianoRollNotes(pianoSeq.id, result.notes);
+            setSelectedPianoNoteIds(new Set(result.newIds));
+            commitHistory();
+            notify(
+              `Duplicated ${result.newIds.length} ${result.newIds.length === 1 ? 'note' : 'notes'} to the next bar.`,
+              'success'
+            );
+          } else if (onPianoRoll && key === 'a' && !e.shiftKey) {
+            e.preventDefault();
+            setSelectedPianoNoteIds(new Set(pianoNotes.map((n) => n.id)));
+          }
+        } else if (e.altKey && !e.ctrlKey && !e.metaKey && !e.shiftKey) {
+          // `code`, because Alt changes the typed character on some layouts
+          const digit = /^Digit([1-8])$/.exec(e.code);
+          if (digit) {
+            e.preventDefault();
+            setActiveScreen(SCREEN_HOTKEY_ORDER[Number(digit[1]) - 1]);
           }
         }
+        return;
+      }
+
+      const functionKeyScreen = e.shiftKey ? undefined : FUNCTION_KEY_SCREENS[e.key];
+      if (functionKeyScreen) {
+        e.preventDefault();
+        setActiveScreen(functionKeyScreen);
         return;
       }
 
@@ -3409,6 +3624,38 @@ export default function App() {
               target.getAttribute('role') ?? ''
             ))
         ) {
+          return;
+        }
+      }
+
+      // Piano-roll selection keys come first, so Backspace deletes notes instead of arming Hold-to-Erase
+      if (onPianoRoll && pianoSeq && selectedPianoNoteIdsRef.current.size > 0) {
+        const selected = selectedPianoNoteIdsRef.current;
+        if (e.key === 'Escape') {
+          setSelectedPianoNoteIds(new Set());
+          return;
+        }
+        // An undo can leave ids behind that no longer match a note: those keys keep their usual job
+        const hasSelection = pianoNotes.some((n) => selected.has(n.id));
+        if (hasSelection && (e.key === 'Delete' || e.key === 'Backspace')) {
+          e.preventDefault();
+          if (e.repeat) return;
+          setPianoRollNotes(pianoSeq.id, removePianoNotes(pianoNotes, selected));
+          setSelectedPianoNoteIds(new Set());
+          commitHistory();
+          return;
+        }
+        if (hasSelection && (e.key === 'ArrowUp' || e.key === 'ArrowDown')) {
+          // A focused fader keeps its arrow keys
+          const el = e.target instanceof HTMLElement ? e.target : null;
+          if (el && (el.getAttribute('type') === 'range' || el.getAttribute('role') === 'slider')) return;
+          e.preventDefault();
+          if (e.repeat) return;
+          const semitones = (e.key === 'ArrowUp' ? 1 : -1) * (e.shiftKey ? 12 : 1);
+          const next = transposePianoNotes(pianoNotes, selected, semitones);
+          if (next === pianoNotes) return;
+          setPianoRollNotes(pianoSeq.id, next);
+          commitHistory();
           return;
         }
       }
@@ -3455,6 +3702,13 @@ export default function App() {
       if (key === 'm') {
         e.preventDefault();
         setPerformMode((m) => (m === 'mute' ? 'drums' : 'mute'));
+        return;
+      }
+
+      // In Piano focus a plain L is a note, so only Shift+L switches modes there
+      if (key === 'l' && (e.shiftKey || keyFocus !== 'piano')) {
+        e.preventDefault();
+        handleToggleSongMode();
         return;
       }
 
@@ -3518,14 +3772,18 @@ export default function App() {
     };
   }, [
     baseOctave,
+    commitHistory,
     fullLevel,
     halfLevel,
     handlePadDown,
     handlePadUp,
     handleRedo,
     handleTogglePlay,
+    handleToggleSongMode,
     handleUndo,
     keyFocus,
+    notify,
+    setPianoRollNotes,
     triggerNoteOff,
     triggerNoteOn,
   ]);
@@ -3701,6 +3959,7 @@ export default function App() {
     { id: 'sampler', label: 'Sampler' },
     { id: 'chop', label: 'Chop Studio' },
     { id: 'sequencer', label: 'Sequencer' },
+    { id: 'pianoroll', label: 'Piano Roll' },
     { id: 'synth', label: 'Synth & AI' },
     { id: 'torus', label: 'Torus Matrix' },
     { id: 'mixer', label: 'Mixer' },
@@ -4195,6 +4454,8 @@ export default function App() {
                   commitHistory(`song-layer:${blockId}:${seqId}`, 800);
                 }}
                 onToggleSongPlay={handleToggleSongPlay}
+                onToggleSongMode={handleToggleSongMode}
+                onDuplicateSongBlock={handleDuplicateSongBlock}
                 onAddSongBlock={(seqId) => {
                   // A new block starts with whatever is layered live right now
                   const layers = liveLayers.filter((l) => l.seqId !== seqId).map((l) => ({ ...l }));
@@ -4257,6 +4518,28 @@ export default function App() {
               />
             )}
 
+            {activeScreen === 'pianoroll' && sequences[activeSeqIndex] && (
+              <PianoRollScreen
+                sequence={sequences[activeSeqIndex]}
+                currentStep={currentStep}
+                isPlaying={isPlaying}
+                patchName={patch.name}
+                pads={allPadsFlat}
+                selectedPadId={selectedPadId}
+                selectedNoteIds={selectedPianoNoteIds}
+                onSelectedNoteIdsChange={setSelectedPianoNoteIds}
+                onUpdateNotes={(notes, coalesce) => {
+                  // Mid-drag updates (coalesce) only change state; the drag's final call records the undo step
+                  setPianoRollNotes(sequences[activeSeqIndex].id, notes);
+                  if (!coalesce) commitHistory();
+                }}
+                onUpdateTarget={handleUpdatePianoRollTarget}
+                onAuditionNoteDown={handlePianoAuditionDown}
+                onAuditionNoteUp={handlePianoAuditionUp}
+                onNotify={notify}
+              />
+            )}
+
             {activeScreen === 'synth' && (
               <SynthAiScreen
                 selectedPadId={selectedPadId}
@@ -4316,7 +4599,13 @@ export default function App() {
               />
             )}
 
-            {activeScreen === 'harmony' && <HarmonyLabScreen onNotify={notify} ensureAudioReady={ensureAudioReady} />}
+            {activeScreen === 'harmony' && (
+              <HarmonyLabScreen
+                onNotify={notify}
+                ensureAudioReady={ensureAudioReady}
+                onSendToPianoRoll={handleSendHarmonyToPianoRoll}
+              />
+            )}
 
             {activeScreen === 'mixer' && (
               <MixerScreen

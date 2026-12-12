@@ -80,6 +80,14 @@ export interface SequenceTrack {
   muted: boolean;
 }
 
+export interface PianoRollNote {
+  id: string;
+  midi: number;
+  step: number; // 16th-note step the note starts on
+  durationSteps: number;
+  velocity: number; // 0.01..1
+}
+
 export interface SequencePattern {
   id: string;
   name: string;
@@ -87,6 +95,19 @@ export interface SequencePattern {
   swing: number; // 50..75 (%)
   stepsCount: number; // 16 (1 bar), 32 (2 bars), or 64 (4 bars)
   tracks: SequenceTrack[];
+  pianoRollNotes?: PianoRollNote[];
+  pianoRollTarget?: 'synth' | 'keygroup'; // unset = synth
+  pianoRollPadId?: string; // pad played chromatically when the target is 'keygroup'
+}
+
+let uniqueIdCounter = 0;
+
+/** Collision-proof id: random UUID, or timestamp + counter where `crypto.randomUUID` is missing. */
+export function createUniqueId(prefix: string): string {
+  const cryptoApi = (globalThis as { crypto?: { randomUUID?: () => string } }).crypto;
+  if (typeof cryptoApi?.randomUUID === 'function') return `${prefix}-${cryptoApi.randomUUID()}`;
+  uniqueIdCounter += 1;
+  return `${prefix}-${Date.now().toString(36)}-${uniqueIdCounter}-${Math.random().toString(36).slice(2, 8)}`;
 }
 
 /**
@@ -342,6 +363,14 @@ export function setSequenceBarLength(seq: SequencePattern, bars: 1 | 2 | 4): Seq
     ...seq,
     stepsCount: targetSteps,
     tracks: nextTracks,
+    // Piano-roll notes are not tiled when growing; shrinking drops or trims what no longer fits.
+    ...(seq.pianoRollNotes
+      ? {
+          pianoRollNotes: seq.pianoRollNotes
+            .filter((n) => n.step < targetSteps)
+            .map((n) => ({ ...n, durationSteps: Math.min(n.durationSteps, targetSteps - n.step) })),
+        }
+      : {}),
   };
 }
 
@@ -547,6 +576,38 @@ export function pruneLayerSlots(layers: LayerSlot[] | undefined, sequences: Sequ
 }
 
 /**
+ * Tiles every layer's piano-roll notes across `totalSteps`, scaled by layer
+ * volume. Notes sharing a pitch and start step are combined (loudest wins).
+ */
+function mergePianoRollNotes(stack: ResolvedLayer[], totalSteps: number): PianoRollNote[] {
+  const byPosition = new Map<string, PianoRollNote>();
+  let serial = 0;
+  for (const layer of stack) {
+    const vol = clampLayerVolume(layer.volume);
+    if (vol <= 0) continue;
+    const loopLen = Math.max(16, layer.seq.stepsCount || 16);
+    for (let offset = 0; offset < totalSteps; offset += loopLen) {
+      for (const note of layer.seq.pianoRollNotes ?? []) {
+        const step = offset + note.step;
+        if (note.step >= loopLen || step >= totalSteps) continue;
+        const velocity = Math.max(0.01, Math.min(1, Number((note.velocity * vol).toFixed(2))));
+        const key = `${note.midi}:${step}`;
+        const existing = byPosition.get(key);
+        if (existing && existing.velocity >= velocity) continue;
+        byPosition.set(key, {
+          id: `${layer.seq.id}-${note.id}-m${serial++}`,
+          midi: note.midi,
+          step,
+          durationSteps: Math.max(1, Math.min(note.durationSteps, loopLen - note.step, totalSteps - step)),
+          velocity,
+        });
+      }
+    }
+  }
+  return Array.from(byPosition.values()).sort((a, b) => a.step - b.step || a.midi - b.midi);
+}
+
+/**
  * MPC "merge down": bakes every layer of a stack into one new sequence.
  * The result is as long as the longest layer, shorter layers are tiled,
  * velocities are scaled by layer volume, and pad tracks that hit the same
@@ -625,6 +686,14 @@ export function mergeLayerStack(
     }
   }
 
+  const pianoRollNotes = mergePianoRollNotes(stack, totalSteps);
+  // A sequence has one piano-roll instrument: the main sequence's when it has
+  // notes, otherwise that of the first audible layer that does.
+  const hasNotes = (l: ResolvedLayer) =>
+    clampLayerVolume(l.volume) > 0 && (l.seq.pianoRollNotes?.length ?? 0) > 0;
+  const instrument =
+    (stack.find((l) => l.seq === main && hasNotes(l)) ?? stack.find(hasNotes))?.seq ?? main;
+
   return {
     id: options.id ?? `seq-merge-${Date.now()}`,
     name: options.name ?? `${main.name} (Merged)`,
@@ -632,6 +701,9 @@ export function mergeLayerStack(
     swing: main.swing,
     stepsCount: totalSteps,
     tracks,
+    ...(pianoRollNotes.length > 0 ? { pianoRollNotes } : {}),
+    ...(instrument.pianoRollTarget ? { pianoRollTarget: instrument.pianoRollTarget } : {}),
+    ...(instrument.pianoRollPadId ? { pianoRollPadId: instrument.pianoRollPadId } : {}),
   };
 }
 

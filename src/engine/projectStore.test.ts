@@ -325,6 +325,90 @@ test('storage helpers report IndexedDB unavailable/blocked/error without throwin
 });
 
 // ---------------------------------------------------------------------------
+// Piano roll
+// ---------------------------------------------------------------------------
+
+test('piano-roll notes, target and pad round-trip; empty note lists are omitted', () => {
+  const sequences = structuredClone(DEMO_SEQUENCES);
+  sequences[0].pianoRollNotes = [
+    { id: 'n1', midi: 60, step: 0, durationSteps: 4, velocity: 0.9 },
+    { id: 'n2', midi: 67, step: 15, durationSteps: 1, velocity: 0.4 },
+  ];
+  sequences[0].pianoRollTarget = 'keygroup';
+  sequences[0].pianoRollPadId = 'A13';
+  sequences[1].pianoRollNotes = [];
+  sequences[1].pianoRollTarget = 'synth';
+
+  const serialized = serializeProject(makeSnapshot({ sequences }));
+  assert.ok(!('pianoRollNotes' in serialized.sequences[1]));
+  const { project, warnings } = roundTrip(serialized);
+  assert.deepEqual(warnings, []);
+  assert.deepEqual(project.sequences[0].pianoRollNotes, sequences[0].pianoRollNotes);
+  assert.equal(project.sequences[0].pianoRollTarget, 'keygroup');
+  assert.equal(project.sequences[0].pianoRollPadId, 'A13');
+  assert.equal(project.sequences[1].pianoRollTarget, 'synth');
+  assert.ok(!('pianoRollNotes' in project.sequences[1]));
+  assert.ok(!('pianoRollTarget' in project.sequences[2]));
+  assert.ok(!('pianoRollPadId' in project.sequences[2]));
+});
+
+test('invalid piano-roll notes are clamped or dropped and ids are made unique', () => {
+  const raw = JSON.parse(projectToJsonString(serializeProject(makeSnapshot())));
+  raw.sequences[0].pianoRollNotes = [
+    { id: 'dup', midi: 500, step: 99, durationSteps: 99, velocity: 9 },
+    { id: 'dup', midi: -5, step: -2, durationSteps: 0, velocity: 0 },
+    { id: '', midi: 60.4, step: 12, durationSteps: 99, velocity: 'x' },
+    { id: 'no-pitch', step: 0 },
+    'garbage',
+    null,
+  ];
+  raw.sequences[1].pianoRollNotes = 'nope';
+  raw.sequences[2].pianoRollNotes = Array.from({ length: 17000 }, (_, i) => ({
+    id: `n${i}`, midi: 60, step: i % 16, durationSteps: 1, velocity: 0.5,
+  }));
+
+  const result = deserializeProject(raw);
+  assert.ok(result.ok);
+  if (!result.ok) return;
+  const [s0, s1, s2] = result.project.sequences;
+  const notes = s0.pianoRollNotes!;
+  assert.deepEqual(
+    notes.map((n) => [n.midi, n.step, n.durationSteps, n.velocity]),
+    [
+      [127, 15, 1, 1],
+      [0, 0, 1, 0.01],
+      [60, 12, 4, 0.8],
+    ]
+  );
+  assert.ok(notes.every((n) => n.id));
+  assert.equal(new Set(notes.map((n) => n.id)).size, 3);
+  assert.ok(!('pianoRollNotes' in s1));
+  assert.equal(s2.pianoRollNotes?.length, 16384);
+  assert.ok(result.warnings.some((w) => /dropped 3 invalid/.test(w)));
+  assert.ok(result.warnings.some((w) => /malformed/.test(w)));
+  assert.ok(result.warnings.some((w) => /16384/.test(w)));
+});
+
+test('an invalid pianoRollPadId or target falls back to the synth with a warning', () => {
+  const raw = JSON.parse(projectToJsonString(serializeProject(makeSnapshot())));
+  Object.assign(raw.sequences[0], { pianoRollTarget: 'keygroup', pianoRollPadId: 'Z99' });
+  Object.assign(raw.sequences[1], { pianoRollTarget: 'keygroup' });
+  Object.assign(raw.sequences[2], { pianoRollTarget: 'theremin', pianoRollPadId: 'B09' });
+
+  const result = deserializeProject(raw);
+  assert.ok(result.ok);
+  if (!result.ok) return;
+  const [s0, s1, s2] = result.project.sequences;
+  assert.equal(s0.pianoRollTarget, 'synth');
+  assert.ok(!('pianoRollPadId' in s0));
+  assert.equal(s1.pianoRollTarget, 'synth');
+  assert.ok(!('pianoRollTarget' in s2));
+  assert.equal(s2.pianoRollPadId, 'B09');
+  assert.equal(result.warnings.filter((w) => /pianoRollPadId/.test(w)).length, 2);
+  assert.ok(result.warnings.some((w) => /pianoRollTarget/.test(w)));
+});
+
+// ---------------------------------------------------------------------------
 // Pad keynote (rootNote)
 // ---------------------------------------------------------------------------
 
