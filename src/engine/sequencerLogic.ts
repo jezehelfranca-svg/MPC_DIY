@@ -68,6 +68,7 @@ export interface SequenceTrack {
   id: string;
   label: string;
   type: 'pad' | 'synth' | 'chordProg';
+  harmonyKit?: import('./harmony/types').DrumInstrumentId;
   padId?: string; // e.g., 'A01'
   synthNote?: string; // e.g., 'C3' or chord label
   synthNotes?: string[]; // optional chord notes
@@ -81,6 +82,8 @@ export interface SequenceTrack {
 }
 
 export interface PianoRollNote {
+  /** Voice chosen in Harmony Lab. Unassigned notes use the project synth. */
+  harmonyInstrument?: import('./harmony/types').InstrumentId;
   id: string;
   midi: number;
   step: number; // 16th-note step the note starts on
@@ -593,10 +596,11 @@ function mergePianoRollNotes(stack: ResolvedLayer[], totalSteps: number): PianoR
         const step = offset + note.step;
         if (note.step >= loopLen || step >= totalSteps) continue;
         const velocity = Math.max(0.01, Math.min(1, Number((note.velocity * vol).toFixed(2))));
-        const key = `${note.midi}:${step}`;
+        const key = `${note.midi}:${step}:${note.harmonyInstrument ?? ''}`;
         const existing = byPosition.get(key);
         if (existing && existing.velocity >= velocity) continue;
         byPosition.set(key, {
+          ...note,
           id: `${layer.seq.id}-${note.id}-m${serial++}`,
           midi: note.midi,
           step,
@@ -654,8 +658,9 @@ export function mergeLayerStack(
             )
           : undefined;
 
-      if (tr.type === 'pad' && tr.padId && padTrackIdx.has(tr.padId)) {
-        const existing = tracks[padTrackIdx.get(tr.padId)!];
+      const padKey = `${tr.padId}:${tr.harmonyKit ?? ''}`;
+      if (tr.type === 'pad' && tr.padId && padTrackIdx.has(padKey)) {
+        const existing = tracks[padTrackIdx.get(padKey)!];
         for (let i = 0; i < totalSteps; i++) {
           if (steps[i] > existing.steps[i]) {
             existing.steps[i] = steps[i];
@@ -683,7 +688,7 @@ export function mergeLayerStack(
         ...(stepChords ? { stepChords } : {}),
         ...(stepGates ? { stepGates } : {}),
       };
-      if (tr.type === 'pad' && tr.padId) padTrackIdx.set(tr.padId, tracks.length);
+      if (tr.type === 'pad' && tr.padId) padTrackIdx.set(padKey, tracks.length);
       tracks.push(merged);
     }
   }

@@ -1,4 +1,5 @@
-import React, { useEffect, useState } from 'react';
+import { instrumentName } from '../engine/harmony/instruments';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
   ArrowDown,
   ArrowUp,
@@ -265,6 +266,18 @@ export const SequencerScreen: React.FC<SequencerScreenProps> = ({
         : (bankPads[0]?.id ?? selectedPadId);
 
   const seq = sequences[activeSeqIndex] ?? sequences[0];
+  const harmonySounds = useMemo(() => {
+    const names = new Set<string>();
+    if (seq.pianoRollTarget !== 'keygroup') {
+      for (const note of seq.pianoRollNotes ?? []) {
+        if (note.harmonyInstrument) names.add(instrumentName(note.harmonyInstrument));
+      }
+    }
+    for (const track of seq.tracks) {
+      if (track.harmonyKit) names.add(instrumentName(track.harmonyKit));
+    }
+    return [...names].join(' · ');
+  }, [seq]);
   const seqSteps = Math.max(16, seq.stepsCount || 16);
   const seqBars = Math.max(1, Math.round(seqSteps / 16)) as 1 | 2 | 4;
 
@@ -359,6 +372,11 @@ export const SequencerScreen: React.FC<SequencerScreenProps> = ({
                 </>
               )}
             </div>
+            {subView === 'grid' && harmonySounds && (
+              <p className="mt-1 text-xs text-emerald-300" data-testid="grid-harmony-sounds">
+                Harmony Lab · {harmonySounds}
+              </p>
+            )}
           </div>
 
           <div

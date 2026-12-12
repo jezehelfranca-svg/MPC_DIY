@@ -20,6 +20,7 @@ import {
   type PianoRollNote,
 } from './engine/pianoRoll';
 import { duplicateBlockClip } from './engine/playlist';
+import type { InstrumentId } from './engine/harmony/types';
 import type { NoteEvent } from './engine/harmony';
 import { ChopStudioScreen, type ProgramRequest } from './components/ChopStudioScreen';
 import { slicesToDrumProgram } from './engine/chop/drumProgram';
@@ -123,7 +124,7 @@ import { ShortcutsModal } from './components/ShortcutsModal';
 import { MidiSettings } from './components/MidiSettings';
 import { FlStudioExportModal } from './components/FlStudioExportModal';
 import { useMidiInputs } from './hooks/useMidiInputs';
-import { applyHarmonySendToScene, type SendHarmonyToSceneRequest } from './engine/harmony/sceneBridge';
+import { applyHarmonySendToScene, harmonyDrumMidi, type SendHarmonyToSceneRequest } from './engine/harmony/sceneBridge';
 import {
   createFullSongDemo,
   generateFullSongTemplate,
@@ -541,6 +542,8 @@ export default function App() {
   const [projectName, setProjectName] = useState(DEFAULT_PROJECT_NAME);
   const [restoreState, setRestoreState] = useState<'pending' | 'done'>('pending');
   const [saveStatus, setSaveStatus] = useState<ProjectSaveStatus>('unsaved');
+  const newProjectDialog = useRef<HTMLDialogElement>(null);
+  const [resettingProject, setResettingProject] = useState(false);
   const [showShortcuts, setShowShortcuts] = useState(false);
   const [eraseToggled, setEraseToggled] = useState(false);
   const [eraseKeyHeld, setEraseKeyHeld] = useState(false);
@@ -1109,7 +1112,7 @@ export default function App() {
   }, []);
 
   const handleSendHarmonyToPianoRoll = useCallback(
-    (events: NoteEvent[], label: string) => {
+    (events: NoteEvent[], label: string, instrument: InstrumentId) => {
       const seq = sequencesRef.current[activeSeqIndexRef.current];
       if (!seq) return;
       const { notes, truncatedCount } = importHarmonyEventsToPianoRoll(events, seq.stepsCount);
@@ -1117,7 +1120,8 @@ export default function App() {
         notify('Nothing to send: Harmony Lab has no notes for the Piano Roll.', 'info');
         return;
       }
-      setPianoRollNotes(seq.id, notes);
+      setPianoRollNotes(seq.id, notes.map((note) => ({ ...note, harmonyInstrument: instrument })));
+      handleUpdatePianoRollTarget('synth');
       setSelectedPianoNoteIds(new Set());
       commitHistory();
       setActiveScreen('pianoroll');
@@ -1129,7 +1133,7 @@ export default function App() {
         truncatedCount > 0 ? 'info' : 'success'
       );
     },
-    [commitHistory, notify, setPianoRollNotes]
+    [commitHistory, notify, setPianoRollNotes, handleUpdatePianoRollTarget]
   );
 
   // -------------------------
@@ -2745,6 +2749,14 @@ export default function App() {
 
           if (track.type === 'pad' && track.padId) {
             const pad = findPadById(track.padId);
+            const drumMidi = harmonyDrumMidi(track);
+            if (track.harmonyKit && drumMidi !== undefined) {
+              if (!pad.muted) {
+                mpcAudio.scheduleHarmonyNote(track.harmonyKit, drumMidi, time, stepSec, vel, true);
+                flashes.push(pad.id);
+              }
+              continue;
+            }
             const stepTune = track.stepTunes?.[layerStep];
             const stepCutoff = track.stepCutoffs?.[layerStep];
             mpcAudio.triggerPad(pad, vel, {
@@ -2793,6 +2805,8 @@ export default function App() {
             const gateSec = note.durationSteps * stepSec;
             if (keygroupPad) {
               mpcAudio.scheduleKeygroupNote(keygroupPad, noteName, note.velocity * layerVol, onset, gateSec, voiceId);
+            } else if (note.harmonyInstrument) {
+              mpcAudio.scheduleHarmonyNote(note.harmonyInstrument, note.midi, onset, gateSec, note.velocity * layerVol);
             } else {
               mpcAudio.scheduleSynthNote(noteName, note.velocity * 0.72 * layerVol, onset, gateSec, voiceId);
             }
@@ -3883,55 +3897,63 @@ export default function App() {
   );
 
   const handleNewProject = useCallback(async () => {
-    if (
-      !window.confirm(
-        'Start a new project? The current project will be cleared from this browser. Use "Save .mpc.json" first to keep it.'
-      )
-    ) {
-      return;
-    }
-    projectEpochRef.current += 1;
-    // Hold autosave while browser storage is wiped so the old project cannot be written back
-    restoreDoneRef.current = false;
-    if (saveTimerRef.current !== null) {
-      window.clearTimeout(saveTimerRef.current);
-      saveTimerRef.current = null;
-    }
+    if (resettingProject) return;
+    setResettingProject(true);
     try {
-      await saveInFlightRef.current;
-    } catch (_) {
-      // a failed save does not block a new project
+      projectEpochRef.current += 1;
+      // Hold autosave while browser storage is wiped so the old project cannot be written back
+      restoreDoneRef.current = false;
+      if (saveTimerRef.current !== null) {
+        window.clearTimeout(saveTimerRef.current);
+        saveTimerRef.current = null;
+      }
+      try {
+        await saveInFlightRef.current;
+      } catch (_) {
+        // a failed save does not block a new project
+      }
+      const blank = createBlankSequence(0, DEMO_SEQUENCES[0].bpm, DEMO_SEQUENCES[0].swing);
+      const fresh = serializeProject(
+        {
+          name: DEFAULT_PROJECT_NAME,
+          padBanks: createDefaultPadConfigs(),
+          sequences: [blank],
+          activeSequenceId: blank.id,
+          songBlocks: [],
+          liveLayers: [],
+          patch: JSON.parse(JSON.stringify(DEFAULT_PATCH)),
+          mixer: { drumVolume: 0.92, synthVolume: 0.85, masterVolume: 0.92, drumMuted: false, synthMuted: false },
+        },
+        { includeAudio: false }
+      );
+      // Remove the previous project and persist Beat 1 in one transaction. A
+      // reload before the usual debounce must not bring back the demo patterns.
+      const cleared = await clearProjectStorage({ replacement: fresh });
+      storageOffRef.current = !cleared.ok;
+      autosaveBlockedRef.current = !cleared.ok;
+      skipNextAutosaveRef.current = cleared.ok;
+      setSaveStatus(cleared.ok ? 'saved' : 'local-off');
+      applyProject(fresh, {});
+      setActiveBank('A');
+      setSelectedPadId('A01');
+      setPerformMode('drums');
+      setSelectedPianoNoteIds(new Set());
+      setCaptureRouteArmed(false);
+      captureRouteArmedRef.current = false;
+      setActiveScreen('sequencer');
+      setSequencerSubViewRequest({ view: 'grid', nonce: Date.now() });
+      resetHistory();
+      if (cleared.ok) notify('New project started.', 'success');
+      else notify('New project opened in memory. Browser storage could not be reset. Save a file before reloading.', 'error');
+    } catch (err) {
+      console.warn('[new project]', err);
+      notify('Could not start a new project. Save your work before retrying.', 'error');
+    } finally {
+      restoreDoneRef.current = true;
+      setResettingProject(false);
+      newProjectDialog.current?.close();
     }
-    const cleared = await clearProjectStorage();
-    if (!cleared.ok) console.warn('[new project]', cleared.reason);
-    // The user explicitly discarded the stored project, so autosave may write again
-    else if (autosaveBlockedRef.current) {
-      autosaveBlockedRef.current = false;
-      storageOffRef.current = false;
-    }
-    const blank = createBlankSequence(0, DEMO_SEQUENCES[0].bpm, DEMO_SEQUENCES[0].swing);
-    const fresh = serializeProject(
-      {
-        name: DEFAULT_PROJECT_NAME,
-        padBanks: createDefaultPadConfigs(),
-        sequences: [blank],
-        activeSequenceId: blank.id,
-        songBlocks: [],
-        liveLayers: [],
-        patch: JSON.parse(JSON.stringify(DEFAULT_PATCH)),
-        mixer: { drumVolume: 0.92, synthVolume: 0.85, masterVolume: 0.92, drumMuted: false, synthMuted: false },
-      },
-      { includeAudio: false }
-    );
-    applyProject(fresh, {});
-    mpcAudio.resetPadBuffers();
-    setActiveBank('A');
-    setSelectedPadId('A01');
-    setPerformMode('drums');
-    restoreDoneRef.current = true;
-    resetHistory();
-    notify('New project started.', 'success');
-  }, [applyProject, notify, resetHistory]);
+  }, [applyProject, notify, resetHistory, resettingProject]);
 
   // -------------------------
   // SYNTH PATCH UPDATE & AI DESIGNER
@@ -4733,7 +4755,7 @@ export default function App() {
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       // The shortcuts dialog owns the keyboard (it closes itself on Escape)
-      if (showShortcutsRef.current) return;
+      if (showShortcutsRef.current || newProjectDialog.current?.open) return;
       // Only text entry swallows keys: range faders and buttons still play pads
       if (isTextEntryTarget(document.activeElement)) return;
 
@@ -5473,10 +5495,31 @@ export default function App() {
         saveStatus={saveStatus}
         onSaveProjectFile={handleSaveProjectFile}
         onLoadProjectFile={(file) => void handleLoadProjectFile(file)}
-        onNewProject={() => void handleNewProject()}
+        onNewProject={() => newProjectDialog.current?.showModal()}
         onOpenHelp={() => setShowShortcuts(true)}
       />
 
+      <dialog
+        ref={newProjectDialog}
+        aria-labelledby="new-project-title"
+        onCancel={(event) => { if (resettingProject) event.preventDefault(); }}
+        className="m-auto w-[min(92vw,420px)] rounded-xl border border-slate-600 bg-[#111622] p-5 text-slate-100 shadow-xl backdrop:bg-black/70"
+      >
+        <h2 id="new-project-title" className="text-base font-semibold">Start a new project?</h2>
+        <p className="mt-2 text-sm text-slate-300">
+          Replace “{projectName}” and its browser autosave with one empty sequence.
+          This clears all sequences, scenes, recordings and edits. This cannot be undone.
+        </p>
+        <p className="mt-2 text-sm text-slate-300">To keep a copy, cancel and choose Save .mpc.json first.</p>
+        <div className="mt-5 flex flex-wrap justify-end gap-3 text-sm">
+          <button type="button" disabled={resettingProject} onClick={() => newProjectDialog.current?.close()}
+            className="rounded-md border border-slate-600 px-3 py-2">Cancel</button>
+          <button type="button" disabled={resettingProject} onClick={() => void handleNewProject()}
+            className="rounded-md bg-amber-500 px-3 py-2 font-semibold text-slate-950 disabled:opacity-60">
+            {resettingProject ? 'Starting…' : 'Start New Project'}
+          </button>
+        </div>
+      </dialog>
       <ShortcutsModal open={showShortcuts} onClose={() => setShowShortcuts(false)} />
       <MidiSettings
         open={showMidiSettings}

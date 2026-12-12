@@ -1,3 +1,5 @@
+import { playNote } from './harmony/instruments';
+import { harmonyDrumMidi } from './harmony/sceneBridge';
 import { PerformFxChain, type PerformFxId, type PerformFxValues } from './performFx';
 import {
   midiNumberToNoteName,
@@ -632,8 +634,9 @@ async function renderEventsToWavBlob(params: {
         const vel = note.velocity * velScale;
         if (keygroupPad) {
           scheduleKeygroupNote(keygroupPad, noteName, onset, gateSec, vel, `${seq.id}:pianoroll`);
-        }
-        else scheduleSynthNote(noteName, onset, gateSec, vel * 0.72); // same level as synth tracks
+        } else if (note.harmonyInstrument) {
+          playNote(offlineCtx, synthBus, note.harmonyInstrument, note.midi, onset, gateSec, vel);
+        } else scheduleSynthNote(noteName, onset, gateSec, vel * 0.72); // same level as synth tracks
       }
     }
 
@@ -645,6 +648,11 @@ async function renderEventsToWavBlob(params: {
       if (track.type === 'pad' && track.padId) {
         const pad = findPadById(track.padId);
         if (pad.muted) continue;
+        const drumMidi = harmonyDrumMidi(track);
+        if (track.harmonyKit && drumMidi !== undefined) {
+          playNote(offlineCtx, drumBus, track.harmonyKit, drumMidi, timeSec, stepDurationSec, vel);
+          continue;
+        }
         const buffer = getPadRenderBuffer(pad);
         if (!buffer) continue;
 

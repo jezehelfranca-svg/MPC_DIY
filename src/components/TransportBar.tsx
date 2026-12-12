@@ -526,7 +526,7 @@ export const TransportBar: React.FC<TransportBarProps> = ({
             className={secondaryBtn}
           >
             <FilePlus className="w-3.5 h-3.5" />
-            <span>New</span>
+            <span>New Project</span>
           </button>
           <button
             type="button"
