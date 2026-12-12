@@ -50,6 +50,7 @@ export type StudioDrumStyleId =
   | 'acidHouse'
   | 'frenchTouch'
   | 'garage2Step'
+  | 'ukGarage2Bar'
   | 'breakbeat'
   | 'dnbTwoStep'
   | 'amenJungle'
@@ -57,16 +58,21 @@ export type StudioDrumStyleId =
   | 'futureBass'
   | 'ukGrime'
   | 'afroLatin'
+  | 'latinClave2Bar'
   | 'afrobeats'
   | 'amapiano'
   | 'reggaeton'
+  | 'reggaeOneDrop'
   | 'bossaNova'
   | 'baileFunk'
   | 'funkPocket'
+  | 'funkGhost2Bar'
   | 'discoFunk'
+  | 'cityPopDisco'
   | 'indieRock'
   | 'halfTimeShuffle'
   | 'jazzRide'
+  | 'jazzShuffleTriplet'
   | 'synthwave'
   | 'electro808'
   | 'idmGlitch';
@@ -78,6 +84,10 @@ export interface DrumStyleInfo {
   name: string;
   category: DrumCategory;
   description: string;
+  /** Number of 4/4 bars in the base pattern cycle (1 or 2). */
+  bars?: 1 | 2;
+  /** Subdivision steps per quarter-note beat (4 = 16th notes, 3 = triplets). */
+  stepsPerBeat?: 3 | 4;
   /** True for live human-played grooves that already embed real microtiming offsets. */
   expressive?: boolean;
   source?: PatternProvenance;
@@ -103,6 +113,7 @@ export const DRUM_STYLES: DrumStyleInfo[] = [
   { id: 'acidHouse', name: 'Acid 303 House', category: 'House & Techno', description: 'Classic 909 jacking groove with accented claps and rims.' },
   { id: 'frenchTouch', name: 'French Touch', category: 'House & Techno', description: 'Pumping filtered-disco kick with big 2 & 4 claps.' },
   { id: 'garage2Step', name: 'UK 2-Step Garage', category: 'House & Techno', description: 'Skipping swung 2-step kick and shuffled garage hi-hats.' },
+  { id: 'ukGarage2Bar', name: 'UK Garage 2-Bar', category: 'House & Techno', description: '2-bar skipping 2-step pocket with bar-2 kick pickup and ghost snare answers.', bars: 2, stepsPerBeat: 4 },
 
   // Bass & UK
   { id: 'breakbeat', name: 'Breakbeat', category: 'Bass & UK', description: 'Broken funk kick and snare with ghost notes.' },
@@ -114,18 +125,23 @@ export const DRUM_STYLES: DrumStyleInfo[] = [
 
   // Afro & Latin
   { id: 'afroLatin', name: 'Afro-Latin', category: 'Afro & Latin', description: 'Son clave rim over a rolling kick and hats.' },
+  { id: 'latinClave2Bar', name: '2-Bar Son Clave (3-2)', category: 'Afro & Latin', description: 'Authentic 2-bar 3-2 Son Clave rim pattern with interlocking cascara hats.', bars: 2, stepsPerBeat: 4 },
   { id: 'afrobeats', name: 'Afrobeats', category: 'Afro & Latin', description: 'Infectious 3-3-2 syncopated rimshot bounce over shaker hats.' },
   { id: 'amapiano', name: 'Amapiano', category: 'Afro & Latin', description: 'Hypnotic deep groove with syncopated rim and steady shakers.' },
   { id: 'reggaeton', name: 'Reggaeton Dembow', category: 'Afro & Latin', description: 'Signature boom-ch-boom-chick dembow pulse.' },
+  { id: 'reggaeOneDrop', name: 'Reggae One-Drop', category: 'Afro & Latin', description: 'Classic roots one-drop kick and rimshot on beat 3 with airy hats.' },
   { id: 'bossaNova', name: 'Bossa Nova', category: 'Afro & Latin', description: 'Gentle surdo kick with classic 3-2 bossa rim clave.' },
   { id: 'baileFunk', name: 'Baile Funk', category: 'Afro & Latin', description: 'High-energy tamborzao kick syncopation and crisp claps.' },
 
   // Funk, Rock & Jazz
   { id: 'funkPocket', name: 'Classic Funk', category: 'Funk, Rock & Jazz', description: 'Tight syncopated funk kick with ghosted 16th snares.' },
+  { id: 'funkGhost2Bar', name: 'Funk Ghost 2-Bar', category: 'Funk, Rock & Jazz', description: '2-bar funk breakbeat evolving ghost-note snare chatter across both bars.', bars: 2, stepsPerBeat: 4 },
   { id: 'discoFunk', name: 'Disco Funk', category: 'Funk, Rock & Jazz', description: 'Driving 4/4 kick with lively closed-to-open hi-hat bark.' },
+  { id: 'cityPopDisco', name: 'City Pop Disco', category: 'Funk, Rock & Jazz', description: 'Four-on-the-floor Tokyo disco groove with crisp offbeat open hats and beat-4 clap.' },
   { id: 'indieRock', name: 'Indie Rock', category: 'Funk, Rock & Jazz', description: 'Energetic eighth-note rock beat with open hat lifts.' },
   { id: 'halfTimeShuffle', name: 'Half-Time Shuffle', category: 'Funk, Rock & Jazz', description: 'Rolling ghost-note shuffle pocket with crisp backbeat.' },
   { id: 'jazzRide', name: 'Jazz Swing', category: 'Funk, Rock & Jazz', description: 'Feathered kick, swinging hats and conversational rim comping.' },
+  { id: 'jazzShuffleTriplet', name: 'Jazz Triplet Shuffle (12/8)', category: 'Funk, Rock & Jazz', description: 'True 12/8 triplet swing feel with spang-a-lang hats and feathered kick.', bars: 1, stepsPerBeat: 3 },
 
   // Retro & Experimental
   { id: 'synthwave', name: 'Synthwave', category: 'Retro & Experimental', description: 'Steady retro drive with a big backbeat.' },
@@ -138,6 +154,7 @@ export const DRUM_STYLES: DrumStyleInfo[] = [
     name: g.name,
     category: 'Magenta Live Grooves (CC BY)' as const,
     description: g.description,
+    bars: 2 as const,
     expressive: true,
     source: g.source,
   })),
@@ -443,14 +460,94 @@ const PATTERNS: Record<StudioDrumStyleId, Record<Lane, string>> = {
     openHat: '.....x..........',
     rim: '.x....o..x....o.',
   },
+  cityPopDisco: {
+    kick: 'X...X...X...X...',
+    snare: '....X......oX...',
+    clap: '............x...',
+    closedHat: 'x..ox..ox..ox..o',
+    openHat: '..x...x...x...x.',
+    rim: '.......o.......o',
+  },
+  reggaeOneDrop: {
+    kick: '........X.......',
+    snare: '........o.......',
+    clap: '........o.......',
+    closedHat: 'x.x.x.x.x.x.x.x.',
+    openHat: '.......x........',
+    rim: '........X......o',
+  },
+  ukGarage2Bar: {
+    kick: 'X......x..X.....X......x..X...o.',
+    snare: '....X.......X..o....X..o....X..o',
+    clap: '....x.......x.......x.......x...',
+    closedHat: '..x..x.o..x..x....x..x.o..x..x..',
+    openHat: '..............x...............x.',
+    rim: '.o....o..o.......o....o....o....',
+  },
+  latinClave2Bar: {
+    kick: 'X.....x...x.....X.....x...x...o.',
+    snare: '.......o.......o.......o.....o..',
+    clap: '............o...............x...',
+    closedHat: 'x.xxx.xxx.x.x.xxx.xxx.xxx.x.x.xx',
+    openHat: '...........x...............x....',
+    rim: 'X..X..X.........X...X...........',
+  },
+  funkGhost2Bar: {
+    kick: 'X.x....x..X.....X.x....x..X..x..',
+    snare: '....X..o.o..X..o....X..o.o..X.oo',
+    clap: '....o.......o.......o.......x...',
+    closedHat: 'xoxoxoxoxoxox.xoxoxoxoxoxoxox.xo',
+    openHat: '.............x...............x..',
+    rim: '..o.......o.......o.......o.....',
+  },
+  jazzShuffleTriplet: {
+    // 12 steps = 1 bar of 4/4 at 3 triplet steps per beat (12/8 feel)
+    kick: 'o.....o...o.',
+    snare: '.....o....o.',
+    clap: '.........o..',
+    closedHat: 'x..x.xx..x.x',
+    openHat: '...x.....x..',
+    rim: '..o....o....',
+  },
 };
 
 const VELOCITY: Record<string, number> = { X: 0.95, x: 0.72, o: 0.35 };
 
-const STEP = 0.25;
-const STEPS_PER_BAR = 16;
+const DEFAULT_STEPS_PER_BEAT = 4;
 /** A 32nd note: short enough that a fully swung hit never overlaps the next 16th. */
 const HIT_LENGTH = 0.125;
+/** Natural open hi-hat ring duration before being choked by a closed hi-hat. */
+const OPEN_HAT_RING = 0.3;
+
+/** Resolve closed/open hat collisions (open hat wins) and apply closed-hat choke semantics. */
+function applyHatChokeAndCollisions(notes: NoteEvent[], loopBeats: number): NoteEvent[] {
+  const sorted = [...notes].sort((a, b) => a.time - b.time || a.midi - b.midi);
+  const openTimes = sorted.filter((n) => n.midi === DRUM_MIDI.openHat).map((n) => n.time);
+
+  // Drop closedHat hits colliding with an openHat at the same onset (open hat wins).
+  const filtered = sorted.filter((n) => {
+    if (n.midi !== DRUM_MIDI.closedHat) return true;
+    return !openTimes.some((ot) => Math.abs(ot - n.time) < 0.03);
+  });
+
+  // Apply hi-hat choke: any closedHat (or subsequent openHat) chokes a ringing openHat.
+  for (let i = 0; i < filtered.length; i++) {
+    const cur = filtered[i];
+    if (cur.midi !== DRUM_MIDI.openHat) continue;
+    let ring = Math.min(OPEN_HAT_RING, loopBeats - cur.time);
+    for (let j = i + 1; j < filtered.length; j++) {
+      const next = filtered[j];
+      if (next.midi === DRUM_MIDI.closedHat || next.midi === DRUM_MIDI.openHat) {
+        const gap = next.time - cur.time;
+        if (gap > 0.005) ring = Math.min(ring, Math.max(0.02, gap - 0.005));
+        break;
+      }
+    }
+    cur.duration = Math.max(0.01, Math.min(ring, loopBeats - cur.time));
+  }
+
+  return filtered;
+}
 
 /** Turnaround fills as [offset within the final beat, lane, velocity]. */
 const FILLS: [number, Lane, number][][] = [
@@ -473,7 +570,7 @@ const FILLS: [number, Lane, number][][] = [
 ];
 
 export interface GenerateDrumsOptions {
-  /** Swing (0..0.5) applied to studio grid beats. Ignored for expressive live grooves to avoid double-swinging. */
+  /** Swing (0..0.5) applied to studio 16th-grid beats. Ignored for expressive live grooves and triplet grids. */
   swing?: number;
   /** Include percussion/rim lane (default true). */
   perc?: boolean;
@@ -485,7 +582,7 @@ export interface GenerateDrumsOptions {
 
 /**
  * Generates drum NoteEvents across [0, loopBeats).
- * - Studio beats tile a 1-bar 16th grid with optional `swing` and a seeded turnaround fill on loops >= 8 beats.
+ * - Studio beats tile 1-bar or 2-bar grids at 16th or triplet subdivisions with optional `swing`, hat choke, and turnaround fills.
  * - Magenta live grooves tile a 2-bar human performance preserving native microtiming and velocity dynamics without double-swinging.
  */
 export function generateDrums(
@@ -525,13 +622,13 @@ export function generateDrums(
       const fillHits = new Map<string, { time: number; lane: Lane; velocity: number }>();
       for (const [offset, lane, velocity] of fill) {
         if (lane === 'rim' && !perc) continue;
-        const time = fillStartBeat + offset * STEP;
+        const time = fillStartBeat + offset * 0.25;
         if (time >= loopBeats - 1e-6) continue;
         fillHits.set(`${offset}:${lane}`, { time, lane, velocity: velocity * (0.9 + rng() * 0.2) });
       }
       if (perc) {
         const rimOffset = Math.floor(rng() * 4);
-        const rimTime = fillStartBeat + rimOffset * STEP;
+        const rimTime = fillStartBeat + rimOffset * 0.25;
         if (rimTime < loopBeats - 1e-6) {
           fillHits.set(`${rimOffset}:rim`, { time: rimTime, lane: 'rim', velocity: 0.25 + rng() * 0.25 });
         }
@@ -546,13 +643,18 @@ export function generateDrums(
       }
     }
 
-    return notes.sort((a, b) => a.time - b.time || a.midi - b.midi);
+    return applyHatChokeAndCollisions(notes, loopBeats);
   }
 
+  const info = getDrumStyle(style);
   const pattern = PATTERNS[style];
-  const swing = Math.min(0.5, Math.max(0, options.swing ?? 0));
+  const stepsPerBeat = info.stepsPerBeat ?? DEFAULT_STEPS_PER_BEAT;
+  const stepLen = 1 / stepsPerBeat;
+  const cycleSteps = pattern.kick.length;
+  // Triplet grids already embed authentic swing; only apply mechanical 16th swing on 4-subdivision grids.
+  const swing = stepsPerBeat === 4 ? Math.min(0.5, Math.max(0, options.swing ?? 0)) : 0;
   const applyFills = options.fills !== false && loopBeats >= 8;
-  const totalSteps = Math.ceil(loopBeats / STEP);
+  const totalSteps = Math.ceil(loopBeats / stepLen - 1e-9);
 
   // Keyed by step and lane so a fill replaces a groove hit instead of doubling it.
   const hits = new Map<string, { step: number; lane: Lane; velocity: number }>();
@@ -563,7 +665,7 @@ export function generateDrums(
 
   for (let step = 0; step < totalSteps; step++) {
     for (const lane of Object.keys(DRUM_MIDI) as Lane[]) {
-      const velocity = VELOCITY[pattern[lane][step % STEPS_PER_BAR]];
+      const velocity = VELOCITY[pattern[lane][step % cycleSteps]];
       if (velocity !== undefined) put(step, lane, velocity);
     }
   }
@@ -571,17 +673,18 @@ export function generateDrums(
   if (applyFills) {
     const rng = createRng(options.seed ?? 1);
     const fill = FILLS[Math.floor(rng() * FILLS.length)];
-    const fillStart = totalSteps - 4;
+    const fillStart = totalSteps - stepsPerBeat;
     for (const [offset, lane, velocity] of fill) {
-      put(fillStart + offset, lane, velocity * (0.9 + rng() * 0.2));
+      const mappedOffset = stepsPerBeat === 4 ? offset : Math.min(stepsPerBeat - 1, Math.floor((offset * stepsPerBeat) / 4));
+      put(fillStart + mappedOffset, lane, velocity * (0.9 + rng() * 0.2));
     }
-    put(fillStart + Math.floor(rng() * 4), 'rim', 0.25 + rng() * 0.25);
+    put(fillStart + Math.floor(rng() * stepsPerBeat), 'rim', 0.25 + rng() * 0.25);
   }
 
   const notes: NoteEvent[] = [];
   for (const { step, lane, velocity } of hits.values()) {
-    const time = step * STEP + (step % 2 === 1 ? swing * STEP : 0);
-    if (time >= loopBeats) continue;
+    const time = step * stepLen + (step % 2 === 1 ? swing * stepLen : 0);
+    if (time >= loopBeats - 1e-9) continue;
     notes.push({
       midi: DRUM_MIDI[lane],
       time,
@@ -589,5 +692,5 @@ export function generateDrums(
       velocity: Math.min(1, velocity),
     });
   }
-  return notes.sort((a, b) => a.time - b.time || a.midi - b.midi);
+  return applyHatChokeAndCollisions(notes, loopBeats);
 }

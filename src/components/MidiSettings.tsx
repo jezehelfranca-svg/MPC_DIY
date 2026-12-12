@@ -1,0 +1,521 @@
+/**
+ * MIDI Settings & Controller Profile Drawer/Modal (PR 02).
+ *
+ * Exposes separate Performance Port and Software Control Port selectors,
+ * MPK mini IV & legacy controller profiles, Key/Pad MIDI channel isolation,
+ * Bank B Kit/Perform mode, Knob Pickup mode, Software Control Learn table,
+ * live MIDI Monitor log, and Panic button.
+ */
+import React from 'react';
+import {
+  Activity,
+  CheckCircle2,
+  CircleDot,
+  OctagonX,
+  Radio,
+  Trash2,
+  X,
+} from 'lucide-react';
+import {
+  BANK_A_LABELS,
+  BANK_B_PERFORM_LABELS,
+  BUILTIN_CONTROLLER_PROFILES,
+  TRANSPORT_ACTION_LABELS,
+  type BankBMode,
+  type ControllerProfile,
+  type KnobPickupMode,
+  type PadMapPresetId,
+  type TransportActionId,
+} from '../engine/midi/profiles';
+import type { MidiMonitorEntry } from '../engine/midi/router';
+import type { MidiPortSummary } from '../hooks/useMidiInputs';
+
+export interface MidiSettingsProps {
+  open: boolean;
+  onClose: () => void;
+  supported: boolean;
+  permissionState: 'pending' | 'granted' | 'denied' | 'unsupported';
+  ports: MidiPortSummary[];
+  resolvedPerfPortId: string | null;
+  resolvedCtrlPortId: string | null;
+  profile: ControllerProfile;
+  onProfileChange: (next: ControllerProfile | ((prev: ControllerProfile) => ControllerProfile)) => void;
+  learnAction: TransportActionId | null;
+  onStartLearn: (action: TransportActionId | null) => void;
+  onClearBinding: (action: TransportActionId) => void;
+  monitorLog: MidiMonitorEntry[];
+  onClearMonitor: () => void;
+  onPanic: () => void;
+}
+
+const TRANSPORT_ACTIONS: TransportActionId[] = [
+  'play',
+  'stop',
+  'record',
+  'overdub',
+  'loop',
+  'undo',
+  'hold',
+];
+
+export const MidiSettings: React.FC<MidiSettingsProps> = ({
+  open,
+  onClose,
+  supported,
+  permissionState,
+  ports,
+  resolvedPerfPortId,
+  resolvedCtrlPortId,
+  profile,
+  onProfileChange,
+  learnAction,
+  onStartLearn,
+  onClearBinding,
+  monitorLog,
+  onClearMonitor,
+  onPanic,
+}) => {
+  if (!open) return null;
+
+  const applyPreset = (presetId: PadMapPresetId) => {
+    const preset = BUILTIN_CONTROLLER_PROFILES.find((p) => p.padMapPreset === presetId);
+    if (!preset) return;
+    onProfileChange((prev) => ({
+      ...prev,
+      id: preset.id,
+      name: preset.name,
+      padMapPreset: preset.padMapPreset,
+      keyChannel: preset.keyChannel,
+      padChannel: preset.padChannel,
+      bankBMode: preset.bankBMode,
+      fxCcStart: preset.fxCcStart,
+    }));
+  };
+
+  const handleSelectPerfPort = (portId: string) => {
+    const found = ports.find((p) => p.id === portId);
+    onProfileChange((prev) => ({
+      ...prev,
+      performancePortId: portId,
+      performancePortName: found?.name ?? '',
+    }));
+  };
+
+  const handleSelectCtrlPort = (portId: string) => {
+    const found = ports.find((p) => p.id === portId);
+    onProfileChange((prev) => ({
+      ...prev,
+      controlPortId: portId,
+      controlPortName: found?.name ?? '',
+    }));
+  };
+
+  return (
+    <div
+      role="dialog"
+      aria-modal="true"
+      aria-label="MIDI Controller Settings"
+      data-testid="midi-settings-modal"
+      className="fixed inset-0 z-50 bg-black/75 flex items-center justify-center p-4"
+      onClick={onClose}
+    >
+      <div
+        className="w-full max-w-3xl max-h-[88vh] overflow-y-auto rounded-lg border border-[#2a3348] bg-[#10141f] text-[#e5ebf5] shadow-2xl flex flex-col"
+        onClick={(e) => e.stopPropagation()}
+      >
+        {/* Header */}
+        <div className="flex items-center justify-between gap-3 px-4 py-3 border-b border-[#222836] bg-[#131826]">
+          <div className="flex items-center gap-2.5">
+            <Radio className="w-4 h-4 text-amber-400" />
+            <div>
+              <h2 className="font-display text-sm font-semibold text-white">
+                MIDI Controller & Port Routing
+              </h2>
+              <p className="text-[11px] text-[#8d98ae]">
+                Separate Performance Port (Ch {profile.keyChannel} Keys / Ch {profile.padChannel} Pads) from Software Control Port.
+              </p>
+            </div>
+          </div>
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              onClick={onPanic}
+              className="px-2.5 py-1.5 rounded bg-rose-950/60 hover:bg-rose-900/70 border border-rose-500/50 text-rose-200 text-xs font-semibold flex items-center gap-1 cursor-pointer"
+            >
+              <OctagonX className="w-3.5 h-3.5" />
+              <span>MIDI Panic</span>
+            </button>
+            <button
+              type="button"
+              onClick={onClose}
+              aria-label="Close MIDI settings"
+              className="p-1.5 rounded bg-[#1c212e] hover:bg-[#262e42] text-[#b8c3d8] cursor-pointer"
+            >
+              <X className="w-4 h-4" />
+            </button>
+          </div>
+        </div>
+
+        <div className="p-4 flex flex-col gap-4 text-xs">
+          {/* Web MIDI Status Banner */}
+          {!supported || permissionState === 'denied' ? (
+            <div className="px-3 py-2 rounded border border-amber-500/40 bg-amber-950/30 text-amber-200">
+              {!supported
+                ? 'Web MIDI is not available in this browser. All Scenes, Flow transitions, Hold, and Timeline capture controls remain fully usable on screen.'
+                : 'Web MIDI permission was denied. Check browser site permissions or continue using the on-screen Scenes and Flow controls.'}
+            </div>
+          ) : (
+            <div className="flex flex-wrap items-center justify-between gap-2 px-3 py-2 rounded border border-[#232b3d] bg-[#0b0e16]">
+              <span className="font-mono text-[11px] text-[#9aa5ba]">
+                Detected MIDI Inputs:{' '}
+                <strong className="text-emerald-300">{ports.length}</strong>
+              </span>
+              <span className="font-mono text-[11px] text-[#7f8ba3]">
+                DAW / Plugin / DIN ports are ignored during auto-pick unless manually selected.
+              </span>
+            </div>
+          )}
+
+          {/* Profile & Port Selectors */}
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+            <div className="p-3 rounded-md border border-[#22293a] bg-[#0c1019] flex flex-col gap-2.5">
+              <h3 className="font-mono text-[11px] uppercase tracking-wider text-amber-300 font-semibold">
+                1. Controller Profile & Ports
+              </h3>
+
+              <label className="flex flex-col gap-1">
+                <span className="text-[11px] text-[#9aa5ba]">Preset Profile</span>
+                <select
+                  aria-label="Controller Profile Preset"
+                  data-testid="midi-profile-select"
+                  value={profile.padMapPreset}
+                  onChange={(e) => applyPreset(e.target.value as PadMapPresetId)}
+                  className="bg-[#121723] border border-[#2a3348] rounded px-2 py-1.5 text-xs text-white focus:outline-none focus:border-amber-400 cursor-pointer"
+                >
+                  {BUILTIN_CONTROLLER_PROFILES.map((p) => (
+                    <option key={p.padMapPreset} value={p.padMapPreset}>
+                      {p.name}
+                    </option>
+                  ))}
+                </select>
+              </label>
+
+              <label className="flex flex-col gap-1">
+                <span className="text-[11px] text-[#9aa5ba]">
+                  Performance Port <span className="text-[#6e7b93]">(Keys, Pads, Mod, Bend, FX)</span>
+                </span>
+                <select
+                  aria-label="Performance MIDI Port"
+                  data-testid="midi-perf-port-select"
+                  value={profile.performancePortId}
+                  onChange={(e) => handleSelectPerfPort(e.target.value)}
+                  className="bg-[#121723] border border-[#2a3348] rounded px-2 py-1.5 text-xs text-white focus:outline-none focus:border-amber-400 cursor-pointer"
+                >
+                  <option value="">
+                    Auto-pick MIDI Port
+                    {resolvedPerfPortId
+                      ? ` (${ports.find((p) => p.id === resolvedPerfPortId)?.name ?? 'Connected'})`
+                      : ' (None connected)'}
+                  </option>
+                  <option value="__none__">Disabled (No Performance Port)</option>
+                  {ports.map((p) => (
+                    <option key={p.id} value={p.id}>
+                      {p.name} {p.manufacturer ? `· ${p.manufacturer}` : ''}
+                    </option>
+                  ))}
+                </select>
+              </label>
+
+              <label className="flex flex-col gap-1">
+                <span className="text-[11px] text-[#9aa5ba]">
+                  Software Control Port <span className="text-[#6e7b93]">(Learned Transport Actions)</span>
+                </span>
+                <select
+                  aria-label="Software Control MIDI Port"
+                  data-testid="midi-ctrl-port-select"
+                  value={profile.controlPortId}
+                  onChange={(e) => handleSelectCtrlPort(e.target.value)}
+                  className="bg-[#121723] border border-[#2a3348] rounded px-2 py-1.5 text-xs text-white focus:outline-none focus:border-sky-400 cursor-pointer"
+                >
+                  <option value="">
+                    Auto-pick Software Control Port
+                    {resolvedCtrlPortId
+                      ? ` (${ports.find((p) => p.id === resolvedCtrlPortId)?.name ?? 'Connected'})`
+                      : ' (None)'}
+                  </option>
+                  <option value="__none__">Disabled (No Control Port)</option>
+                  {ports.map((p) => (
+                    <option key={p.id} value={p.id}>
+                      {p.name} {p.manufacturer ? `· ${p.manufacturer}` : ''}
+                    </option>
+                  ))}
+                </select>
+              </label>
+            </div>
+
+            {/* Channel Isolation & Bank B Role */}
+            <div className="p-3 rounded-md border border-[#22293a] bg-[#0c1019] flex flex-col gap-2.5">
+              <h3 className="font-mono text-[11px] uppercase tracking-wider text-sky-300 font-semibold">
+                2. Channel Isolation & Bank B Role
+              </h3>
+
+              <div className="grid grid-cols-2 gap-2">
+                <label className="flex flex-col gap-1">
+                  <span className="text-[11px] text-[#9aa5ba]">Keyboard Channel</span>
+                  <select
+                    aria-label="Keyboard MIDI Channel"
+                    value={profile.keyChannel}
+                    onChange={(e) =>
+                      onProfileChange((prev) => ({ ...prev, keyChannel: Number(e.target.value) }))
+                    }
+                    className="bg-[#121723] border border-[#2a3348] rounded px-2 py-1.5 font-mono text-xs text-white cursor-pointer"
+                  >
+                    {Array.from({ length: 16 }, (_, i) => i + 1).map((ch) => (
+                      <option key={ch} value={ch}>
+                        Ch {ch}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+
+                <label className="flex flex-col gap-1">
+                  <span className="text-[11px] text-[#9aa5ba]">Pads Channel</span>
+                  <select
+                    aria-label="Pads MIDI Channel"
+                    value={profile.padChannel}
+                    onChange={(e) =>
+                      onProfileChange((prev) => ({ ...prev, padChannel: Number(e.target.value) }))
+                    }
+                    className="bg-[#121723] border border-[#2a3348] rounded px-2 py-1.5 font-mono text-xs text-white cursor-pointer"
+                  >
+                    {Array.from({ length: 16 }, (_, i) => i + 1).map((ch) => (
+                      <option key={ch} value={ch}>
+                        Ch {ch}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+              </div>
+
+              <div className="flex flex-col gap-1">
+                <span className="text-[11px] text-[#9aa5ba]">Bank B (Notes 44–51) Role</span>
+                <div className="grid grid-cols-2 gap-1.5 bg-[#121723] border border-[#2a3348] rounded p-1">
+                  {(['kit', 'perform'] as BankBMode[]).map((mode) => (
+                    <button
+                      key={mode}
+                      type="button"
+                      data-testid={`midi-bankb-${mode}`}
+                      aria-pressed={profile.bankBMode === mode}
+                      onClick={() => onProfileChange((prev) => ({ ...prev, bankBMode: mode }))}
+                      className={`py-1.5 rounded text-xs font-semibold cursor-pointer transition-colors ${
+                        profile.bankBMode === mode
+                          ? mode === 'perform'
+                            ? 'bg-teal-500 text-slate-950'
+                            : 'bg-amber-500 text-slate-950'
+                          : 'text-[#9aa5ba] hover:text-white'
+                      }`}
+                    >
+                      {mode === 'kit' ? 'Kit (Pads 9–16)' : 'Perform (Scenes + Hold)'}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              <div className="grid grid-cols-2 gap-2">
+                <label className="flex flex-col gap-1">
+                  <span className="text-[11px] text-[#9aa5ba]">FX Knobs Start CC</span>
+                  <input
+                    type="number"
+                    min={0}
+                    max={120}
+                    value={profile.fxCcStart}
+                    onChange={(e) =>
+                      onProfileChange((prev) => ({
+                        ...prev,
+                        fxCcStart: Math.max(0, Math.min(120, Number(e.target.value) || 20)),
+                      }))
+                    }
+                    className="bg-[#121723] border border-[#2a3348] rounded px-2 py-1 font-mono text-xs text-white"
+                  />
+                </label>
+
+                <label className="flex flex-col gap-1">
+                  <span className="text-[11px] text-[#9aa5ba]">Knob Pickup</span>
+                  <select
+                    aria-label="Knob Pickup Mode"
+                    value={profile.pickupMode}
+                    onChange={(e) =>
+                      onProfileChange((prev) => ({
+                        ...prev,
+                        pickupMode: e.target.value as KnobPickupMode,
+                      }))
+                    }
+                    className="bg-[#121723] border border-[#2a3348] rounded px-2 py-1 text-xs text-white cursor-pointer"
+                  >
+                    <option value="immediate">Immediate</option>
+                    <option value="pickup">Pickup (Wait for match)</option>
+                  </select>
+                </label>
+              </div>
+            </div>
+          </div>
+
+          {/* Bank A & Bank B Reference Summary */}
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-3 text-[11px]">
+            <div className="px-3 py-2 rounded border border-[#1f2636] bg-[#0b0e15]">
+              <div className="font-mono text-[10px] uppercase text-[#7f8ba3] mb-1">
+                Bank A (Notes 36–43 · Ch {profile.padChannel})
+              </div>
+              <div className="flex flex-wrap gap-1">
+                {BANK_A_LABELS.map((lbl, idx) => (
+                  <span
+                    key={lbl}
+                    className="px-1.5 py-0.5 rounded bg-[#151b29] border border-[#252e42] font-mono text-[10px] text-[#cbd5e1]"
+                  >
+                    P{idx + 1} {lbl}
+                  </span>
+                ))}
+              </div>
+            </div>
+            <div className="px-3 py-2 rounded border border-[#1f2636] bg-[#0b0e15]">
+              <div className="font-mono text-[10px] uppercase text-[#7f8ba3] mb-1">
+                Bank B ({profile.bankBMode === 'perform' ? 'Perform · Scenes 1–7 + Hold' : 'Kit · Pads 9–16'})
+              </div>
+              <div className="flex flex-wrap gap-1">
+                {BANK_B_PERFORM_LABELS.map((lbl, idx) => (
+                  <span
+                    key={lbl}
+                    className={`px-1.5 py-0.5 rounded border font-mono text-[10px] ${
+                      profile.bankBMode === 'perform'
+                        ? idx === 7
+                          ? 'bg-amber-950/40 border-amber-500/40 text-amber-200'
+                          : 'bg-teal-950/40 border-teal-500/40 text-teal-200'
+                        : 'bg-[#151b29] border-[#252e42] text-[#cbd5e1]'
+                    }`}
+                  >
+                    B{idx + 1} {profile.bankBMode === 'perform' ? lbl : `Pad ${idx + 9}`}
+                  </span>
+                ))}
+              </div>
+            </div>
+          </div>
+
+          {/* Software Control Transport Learn */}
+          <div className="p-3 rounded-md border border-[#22293a] bg-[#0c1019] flex flex-col gap-2">
+            <div className="flex items-center justify-between">
+              <h3 className="font-mono text-[11px] uppercase tracking-wider text-teal-300 font-semibold">
+                3. Software Control Transport Learn
+              </h3>
+              {learnAction && (
+                <button
+                  type="button"
+                  onClick={() => onStartLearn(null)}
+                  className="px-2 py-0.5 rounded bg-amber-500/20 border border-amber-400/60 text-amber-200 font-mono text-[10px] cursor-pointer"
+                >
+                  Waiting for press ({TRANSPORT_ACTION_LABELS[learnAction]}) · Cancel
+                </button>
+              )}
+            </div>
+            <p className="text-[11px] text-[#8d98ae]">
+              Hardware transport buttons vary by mode and firmware. Click Learn, then press the controller button once — release events are ignored so one press triggers one action.
+            </p>
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-1.5">
+              {TRANSPORT_ACTIONS.map((action) => {
+                const binding = profile.transportBindings[action];
+                const isLearning = learnAction === action;
+                return (
+                  <div
+                    key={action}
+                    className={`flex items-center justify-between gap-2 px-2.5 py-1.5 rounded border ${
+                      isLearning
+                        ? 'border-amber-400 bg-amber-950/30'
+                        : 'border-[#202738] bg-[#111623]'
+                    }`}
+                  >
+                    <div className="min-w-0">
+                      <div className="font-semibold text-[#e5ebf5] text-[11px]">
+                        {TRANSPORT_ACTION_LABELS[action]}
+                      </div>
+                      <div className="font-mono text-[10px] text-[#8692aa] flex items-center gap-1">
+                        {binding ? (
+                          <>
+                            <CheckCircle2 className="w-3 h-3 text-emerald-400 shrink-0" />
+                            <span>
+                              Ch {binding.channel} · {binding.kind.toUpperCase()} {binding.number}
+                              {binding.verified ? ' · Verified' : ''}
+                            </span>
+                          </>
+                        ) : (
+                          <span>Unmapped</span>
+                        )}
+                      </div>
+                    </div>
+                    <div className="flex items-center gap-1 shrink-0">
+                      <button
+                        type="button"
+                        onClick={() => onStartLearn(isLearning ? null : action)}
+                        className={`px-2 py-1 rounded text-[10px] font-semibold flex items-center gap-1 cursor-pointer ${
+                          isLearning
+                            ? 'bg-amber-500 text-slate-950'
+                            : 'bg-[#1b2233] hover:bg-[#263047] text-[#d4dceb] border border-[#2d374f]'
+                        }`}
+                      >
+                        <CircleDot className="w-3 h-3" />
+                        <span>{isLearning ? 'Listening...' : 'Learn'}</span>
+                      </button>
+                      {binding && (
+                        <button
+                          type="button"
+                          aria-label={`Clear ${TRANSPORT_ACTION_LABELS[action]} binding`}
+                          onClick={() => onClearBinding(action)}
+                          className="p-1 rounded bg-[#1a2030] hover:bg-rose-950/70 text-[#8d98ae] hover:text-rose-200 cursor-pointer"
+                        >
+                          <Trash2 className="w-3 h-3" />
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          </div>
+
+          {/* Live MIDI Event Monitor */}
+          <div className="p-3 rounded-md border border-[#22293a] bg-[#0c1019] flex flex-col gap-2">
+            <div className="flex items-center justify-between">
+              <h3 className="font-mono text-[11px] uppercase tracking-wider text-[#9aa5ba] font-semibold flex items-center gap-1.5">
+                <Activity className="w-3.5 h-3.5 text-emerald-400" />
+                Live MIDI Monitor
+              </h3>
+              <button
+                type="button"
+                onClick={onClearMonitor}
+                className="text-[10px] font-mono text-[#7f8ba3] hover:text-white cursor-pointer"
+              >
+                Clear
+              </button>
+            </div>
+            <div className="max-h-28 overflow-y-auto rounded bg-[#080a10] border border-[#1a202e] p-2 font-mono text-[10px]">
+              {monitorLog.length === 0 ? (
+                <div className="text-[#5e6a82]">
+                  No incoming MIDI events yet. Play keys, tap pads, or move knobs to verify port & channel routing.
+                </div>
+              ) : (
+                <div className="flex flex-col gap-0.5">
+                  {monitorLog.map((entry) => (
+                    <div key={entry.id} className="flex items-center justify-between gap-2">
+                      <span className="text-[#8894aa] truncate max-w-[140px]">{entry.portName}</span>
+                      <span className="text-sky-300 shrink-0">Ch {entry.channel}</span>
+                      <span className="text-[#e5ebf5] flex-1 truncate">{entry.summary}</span>
+                      <span className="text-teal-300 shrink-0">{entry.action}</span>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+};

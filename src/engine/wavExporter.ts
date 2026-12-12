@@ -24,6 +24,8 @@ import {
   type SequencePattern,
   type SongBlock,
 } from './sequencerLogic';
+import { resolveSpansToScheduledSteps } from './flow/resolveEvents';
+import type { FlowScene, TimedSectionSpan } from './flow/model';
 
 export interface ScheduledStepTime {
   bar: number;
@@ -801,6 +803,63 @@ export async function renderSongToWavBlob(
     events,
     totalDurationSec,
     filename: buildWavFilename('song-arrangement', options.bpm, Math.max(1, totalBars)),
+    patch: options.patch,
+    mirrorMode: options.mirrorMode,
+    drumVolume: options.drumVolume,
+    synthVolume: options.synthVolume,
+    masterVolume: options.masterVolume,
+    drumMuted: options.drumMuted,
+    synthMuted: options.synthMuted,
+    findPadById: options.findPadById,
+    getLivePadBuffer: options.getLivePadBuffer,
+    bpm: options.bpm,
+    performFx: options.performFx,
+  });
+}
+
+export interface RenderFlowSpansWavOptions {
+  label: string;
+  kind: 'plan' | 'take';
+  spans: TimedSectionSpan[];
+  scenes: FlowScene[];
+  sequences: SequencePattern[];
+  bpm: number;
+  swing: number;
+  patch: SynthPatch;
+  mirrorMode: MirrorMode;
+  drumVolume: number;
+  synthVolume: number;
+  masterVolume: number;
+  drumMuted: boolean;
+  synthMuted: boolean;
+  findPadById: (padId: string) => PadConfig;
+  getLivePadBuffer: (padId: string) => AudioBuffer | null;
+  performFx?: PerformFxValues;
+}
+
+/**
+ * Renders a compiled Flow Plan or a captured Performance Take through the shared
+ * Flow event resolver so offline WAV output matches live playback bar-for-bar.
+ */
+export async function renderFlowSpansToWavBlob(
+  options: RenderFlowSpansWavOptions
+): Promise<RenderedWavResult> {
+  const resolved = resolveSpansToScheduledSteps(
+    options.spans,
+    options.scenes,
+    options.sequences,
+    options.bpm,
+    options.swing
+  );
+  if (resolved.events.length === 0) {
+    throw new Error('Nothing to render: add sections to the Flow plan or capture a take first.');
+  }
+  const barsLabel = Math.max(1, Math.round(resolved.totalBars));
+  const stem = `${options.label || 'flow'}-${options.kind}`;
+  return renderEventsToWavBlob({
+    events: resolved.events,
+    totalDurationSec: resolved.totalDurationSec,
+    filename: buildWavFilename(stem, options.bpm, barsLabel),
     patch: options.patch,
     mirrorMode: options.mirrorMode,
     drumVolume: options.drumVolume,

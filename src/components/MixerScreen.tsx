@@ -1,6 +1,8 @@
 import React from 'react';
-import { Volume2, VolumeX } from 'lucide-react';
+import { Activity, Trash2, Volume2, VolumeX } from 'lucide-react';
 import type { PadBankId, PadConfig } from '../engine/sequencerLogic';
+import type { TimelineTrack } from '../engine/timeline';
+import type { AutomationLane, AutomationMode } from '../engine/automation';
 
 interface MixerScreenProps {
   activeBank: PadBankId;
@@ -20,6 +22,13 @@ interface MixerScreenProps {
   onToggleDrumMute: () => void;
   onToggleSynthMute: () => void;
   onUpdatePad: (padId: string, patch: Partial<PadConfig>) => void;
+  /** PR 09: Multitrack channel strips + automation */
+  timelineTracks?: TimelineTrack[];
+  onUpdateTimelineTrack?: (trackId: string, patch: Partial<TimelineTrack>) => void;
+  automationMode?: AutomationMode;
+  onAutomationModeChange?: (mode: AutomationMode) => void;
+  automationLanes?: AutomationLane[];
+  onClearAutomationLane?: (target: string) => void;
 }
 
 export const MixerScreen: React.FC<MixerScreenProps> = ({
@@ -40,20 +49,61 @@ export const MixerScreen: React.FC<MixerScreenProps> = ({
   onToggleDrumMute,
   onToggleSynthMute,
   onUpdatePad,
+  timelineTracks = [],
+  onUpdateTimelineTrack,
+  automationMode = 'read',
+  onAutomationModeChange,
+  automationLanes = [],
+  onClearAutomationLane,
 }) => {
+  const anySolo = timelineTracks.some((t) => t.solo);
+
   return (
-    <div className="flex flex-col gap-3.5 h-full">
+    <div className="flex flex-col gap-3 h-full">
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div>
           <h2 className="font-display text-sm font-semibold text-[#f1f5f9]">
             Channel &amp; Bus Mixer · Bank {activeBank}
           </h2>
           <p className="text-xs text-[#8894aa] mt-0.5">
-            Balance drum program bus, keygroup synth engine, and audio output driver.
+            Track strips, aux sends, bus levels, and tick-stamped automation.
           </p>
         </div>
 
-        <div className="flex items-center gap-1.5">
+        <div className="flex flex-wrap items-center gap-1.5">
+          {onAutomationModeChange && (
+            <div
+              role="group"
+              aria-label="Automation Mode"
+              data-testid="mixer-automation-mode"
+              className="flex items-center bg-[#0b0e15] border border-[#222836] rounded p-0.5 text-[11px]"
+            >
+              <span className="px-1.5 font-mono text-[10px] text-[#7f8ba3] flex items-center gap-1">
+                <Activity className="w-3 h-3" /> Auto:
+              </span>
+              {(['off', 'read', 'touch'] as AutomationMode[]).map((m) => (
+                <button
+                  key={m}
+                  type="button"
+                  data-testid={`auto-mode-${m}`}
+                  aria-pressed={automationMode === m}
+                  onClick={() => onAutomationModeChange(m)}
+                  className={`px-2 py-0.5 rounded font-semibold uppercase text-[10px] cursor-pointer ${
+                    automationMode === m
+                      ? m === 'touch'
+                        ? 'bg-rose-600 text-white'
+                        : m === 'read'
+                          ? 'bg-emerald-600 text-white'
+                          : 'bg-[#2a3245] text-[#e2e8f0]'
+                      : 'text-[#8e9ab0] hover:text-white'
+                  }`}
+                >
+                  {m}
+                </button>
+              ))}
+            </div>
+          )}
+
           <div className="flex items-center bg-[#0b0e15] border border-[#222836] rounded p-0.5 text-[11px]">
             <button
               type="button"
@@ -86,10 +136,179 @@ export const MixerScreen: React.FC<MixerScreenProps> = ({
         </div>
       </div>
 
-      {/* Main Output Buses */}
+      {/* PR 09: Per-Track Mixer Strips (Gain, Pan, Aux Sends, Mute, Solo, Meter) */}
+      {timelineTracks.length > 0 && onUpdateTimelineTrack && (
+        <div
+          data-testid="mixer-track-strips"
+          className="grid grid-cols-2 sm:grid-cols-4 gap-2"
+        >
+          {timelineTracks.map((trk) => {
+            const effectiveAudible = !trk.muted && (!anySolo || trk.solo);
+            const meterPct = effectiveAudible ? Math.min(100, Math.round(trk.gain * 72)) : 4;
+            const panStr =
+              Math.abs(trk.pan) < 0.04
+                ? 'C'
+                : trk.pan < 0
+                  ? `L${Math.round(Math.abs(trk.pan) * 100)}`
+                  : `R${Math.round(trk.pan * 100)}`;
+
+            return (
+              <div
+                key={trk.id}
+                data-testid={`mixer-strip-${trk.id}`}
+                className="bg-[#0d1018] border border-[#222a3c] rounded-md p-2.5 flex flex-col gap-2"
+              >
+                <div className="flex items-center justify-between gap-1">
+                  <span className="text-xs font-semibold text-[#e6edf8] truncate">{trk.name}</span>
+                  <div className="flex items-center gap-1 shrink-0">
+                    <button
+                      type="button"
+                      aria-label={`Mute ${trk.name}`}
+                      aria-pressed={trk.muted}
+                      onClick={() => onUpdateTimelineTrack(trk.id, { muted: !trk.muted })}
+                      className={`px-1.5 py-0.5 rounded text-[10px] font-bold cursor-pointer ${
+                        trk.muted ? 'bg-rose-600 text-white' : 'bg-[#1a2030] text-[#8f9bb2] hover:text-white'
+                      }`}
+                    >
+                      M
+                    </button>
+                    <button
+                      type="button"
+                      aria-label={`Solo ${trk.name}`}
+                      aria-pressed={trk.solo}
+                      onClick={() => onUpdateTimelineTrack(trk.id, { solo: !trk.solo })}
+                      className={`px-1.5 py-0.5 rounded text-[10px] font-bold cursor-pointer ${
+                        trk.solo ? 'bg-amber-400 text-slate-950' : 'bg-[#1a2030] text-[#8f9bb2] hover:text-white'
+                      }`}
+                    >
+                      S
+                    </button>
+                  </div>
+                </div>
+
+                {/* Output Level Meter Bar */}
+                <div className="h-1.5 rounded-full bg-[#151b29] overflow-hidden">
+                  <div
+                    className={`h-full transition-all ${
+                      effectiveAudible ? 'bg-gradient-to-r from-emerald-500 via-amber-400 to-rose-400' : 'bg-[#2a3348]'
+                    }`}
+                    style={{ width: `${meterPct}%` }}
+                  />
+                </div>
+
+                {/* Gain */}
+                <div className="flex flex-col gap-0.5">
+                  <div className="flex items-center justify-between font-mono text-[10px] text-[#8c97ae]">
+                    <span>Gain</span>
+                    <span className="text-amber-300 tabular-nums">{Math.round(trk.gain * 100)}%</span>
+                  </div>
+                  <input
+                    type="range"
+                    aria-label={`${trk.name} Gain`}
+                    min={0}
+                    max={1.4}
+                    step={0.02}
+                    value={trk.gain}
+                    onChange={(e) => onUpdateTimelineTrack(trk.id, { gain: Number(e.target.value) })}
+                    className="studio-slider w-full"
+                  />
+                </div>
+
+                {/* Pan */}
+                <div className="flex flex-col gap-0.5">
+                  <div className="flex items-center justify-between font-mono text-[10px] text-[#8c97ae]">
+                    <span>Pan</span>
+                    <span className="text-sky-300 tabular-nums">{panStr}</span>
+                  </div>
+                  <input
+                    type="range"
+                    aria-label={`${trk.name} Pan`}
+                    min={-1}
+                    max={1}
+                    step={0.05}
+                    value={trk.pan}
+                    onChange={(e) => onUpdateTimelineTrack(trk.id, { pan: Number(e.target.value) })}
+                    className="studio-slider w-full"
+                  />
+                </div>
+
+                {/* Aux Sends */}
+                <div className="grid grid-cols-2 gap-2 pt-1 border-t border-[#181f30]">
+                  <div>
+                    <div className="flex justify-between font-mono text-[9px] text-[#7c88a1]">
+                      <span>Rev</span>
+                      <span>{Math.round(trk.reverbSend * 100)}%</span>
+                    </div>
+                    <input
+                      type="range"
+                      aria-label={`${trk.name} Reverb Send`}
+                      min={0}
+                      max={1}
+                      step={0.05}
+                      value={trk.reverbSend}
+                      onChange={(e) => onUpdateTimelineTrack(trk.id, { reverbSend: Number(e.target.value) })}
+                      className="studio-slider w-full"
+                    />
+                  </div>
+                  <div>
+                    <div className="flex justify-between font-mono text-[9px] text-[#7c88a1]">
+                      <span>Dly</span>
+                      <span>{Math.round(trk.delaySend * 100)}%</span>
+                    </div>
+                    <input
+                      type="range"
+                      aria-label={`${trk.name} Delay Send`}
+                      min={0}
+                      max={1}
+                      step={0.05}
+                      value={trk.delaySend}
+                      onChange={(e) => onUpdateTimelineTrack(trk.id, { delaySend: Number(e.target.value) })}
+                      className="studio-slider w-full"
+                    />
+                  </div>
+                </div>
+              </div>
+            );
+          })}
+        </div>
+      )}
+
+      {/* Recorded Automation Lanes Summary */}
+      {automationLanes.length > 0 && (
+        <div
+          data-testid="mixer-automation-lanes"
+          className="rounded-md border border-[#222a3d] bg-[#0b0e17] px-2.5 py-2 flex flex-wrap items-center gap-2"
+        >
+          <span className="font-mono text-[10px] uppercase tracking-wider text-[#7f8ba3]">
+            Recorded Automation:
+          </span>
+          {automationLanes.map((lane) => (
+            <span
+              key={lane.id}
+              className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded bg-[#141a2a] border border-emerald-500/30 font-mono text-[10px] text-emerald-200"
+            >
+              <span>
+                {lane.label} ({lane.points.length} pts)
+              </span>
+              {onClearAutomationLane && (
+                <button
+                  type="button"
+                  aria-label={`Clear ${lane.label} automation`}
+                  onClick={() => onClearAutomationLane(lane.target)}
+                  className="text-rose-300 hover:text-rose-200 cursor-pointer"
+                >
+                  <Trash2 className="w-2.5 h-2.5" />
+                </button>
+              )}
+            </span>
+          ))}
+        </div>
+      )}
+
+      {/* Main Output Buses (Preserved from V1/Release 1) */}
       <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
-        <div className="bg-[#0d1018] border border-[#202636] rounded-md p-3">
-          <div className="flex items-center justify-between mb-2">
+        <div className="bg-[#0d1018] border border-[#202636] rounded-md p-2.5">
+          <div className="flex items-center justify-between mb-1.5">
             <label htmlFor="mix-drums" className="text-xs font-semibold text-[#e2e8f0]">
               Sampler Bus
             </label>
@@ -121,8 +340,8 @@ export const MixerScreen: React.FC<MixerScreenProps> = ({
           />
         </div>
 
-        <div className="bg-[#0d1018] border border-[#202636] rounded-md p-3">
-          <div className="flex items-center justify-between mb-2">
+        <div className="bg-[#0d1018] border border-[#202636] rounded-md p-2.5">
+          <div className="flex items-center justify-between mb-1.5">
             <label htmlFor="mix-synth" className="text-xs font-semibold text-[#e2e8f0]">
               AI Synth Bus
             </label>
@@ -154,8 +373,8 @@ export const MixerScreen: React.FC<MixerScreenProps> = ({
           />
         </div>
 
-        <div className="bg-[#0d1018] border border-[#202636] rounded-md p-3">
-          <div className="flex items-center justify-between mb-2">
+        <div className="bg-[#0d1018] border border-[#202636] rounded-md p-2.5">
+          <div className="flex items-center justify-between mb-1.5">
             <label htmlFor="mix-master" className="text-xs font-semibold text-[#e2e8f0]">
               Master Out
             </label>
@@ -177,7 +396,7 @@ export const MixerScreen: React.FC<MixerScreenProps> = ({
       </div>
 
       {/* Bank Pads Strip Table */}
-      <div className="flex-1 overflow-y-auto max-h-[240px] rounded-md border border-[#1f2533] bg-[#0a0d14] divide-y divide-[#171c28]">
+      <div className="flex-1 overflow-y-auto max-h-[160px] rounded-md border border-[#1f2533] bg-[#0a0d14] divide-y divide-[#171c28]">
         {pads.map((pad) => (
           <div key={pad.id} className="grid grid-cols-[64px_1fr_110px_54px] items-center gap-2 px-3 py-1.5 text-xs">
             <span className="font-mono text-[11px] text-[#8f9bb0]">{pad.id}</span>

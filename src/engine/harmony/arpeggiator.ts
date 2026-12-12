@@ -111,6 +111,11 @@ export const ARP_PATTERNS: ArpPatternDef[] = [
   p('hansPulse', 'Trailer Pulse 3+3+2', 'Cinematic', 'octavePump', 4, 2, 'XxxXxxXx', 0.78),
   p('ambientShimmer', 'Ambient Shimmer', 'Cinematic', 'spiral', 3, 3, 'X-x.x-', 0.96),
   p('celestaLullaby', 'Celesta Music Box', 'Cinematic', 'alberti', 3, 2, 'Xxx', 0.88),
+  // Chord-order rhythmic comping patterns (Phase 1)
+  p('cityPopChanks', 'City Pop Chanks', 'Rhythmic', 'chord', 4, 1, '..Xx..x...Xx..x.', 0.55),
+  p('charlestonComp', 'Charleston Comp', 'Rhythmic', 'chord', 4, 1, 'X.....x.........', 0.75),
+  p('dubSkank', 'Dub Skank', 'Urban', 'chord', 4, 1, '..X...x...X...x.', 0.4),
+  p('gatedHouseKeys', 'Gated House Keys', 'Dance', 'chord', 4, 1, 'X-x...x.X..x..x.', 0.65),
 ];
 
 export function getArpPattern(id: string): ArpPatternDef {

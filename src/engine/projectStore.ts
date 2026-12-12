@@ -26,12 +26,27 @@ import {
   type SongBlock,
 } from './sequencerLogic';
 import { sanitizePatch, type SynthPatch } from './patchDesigner';
+import {
+  FLOW_END_TARGET,
+  type FlowArrangement,
+  type FlowGraphNode,
+  type FlowScene,
+  type FlowTake,
+  type FlowTransition,
+  type TimedSectionSpan,
+  type TransitionReason,
+  type TransitionRule,
+} from './flow/model';
+import type { TimelineSession } from './timeline/model';
+import type { AutomationLane } from './automation';
+import type { HarmonyNoteClip } from './harmony/sceneBridge';
 
 // ---------------------------------------------------------------------------
 // Types
 // ---------------------------------------------------------------------------
 
-export const PROJECT_SCHEMA_VERSION = 1;
+export const PROJECT_SCHEMA_VERSION = 2;
+export const SUPPORTED_SCHEMA_VERSIONS = [1, 2] as const;
 
 export interface SerializedPcmAudio {
   sampleRate: number;
@@ -50,7 +65,7 @@ export interface ProjectMixer {
 }
 
 export interface MpcProjectV1 {
-  schemaVersion: 1;
+  schemaVersion: 1 | 2;
   name: string;
   savedAt: string; // ISO-8601
   padBanks: Record<PadBankId, PadConfig[]>;
@@ -62,7 +77,17 @@ export interface MpcProjectV1 {
   mixer: ProjectMixer;
   padAudioRefs: Record<string, string>; // padId -> audioId
   audioAssets: Record<string, SerializedPcmAudio>; // audioId -> audio (empty in IndexedDB documents)
+  /** V2: Branching Song Flow arrangement (scenes, graph nodes, transitions). */
+  flowArrangement?: FlowArrangement;
+  /** V2: Captured performance takes. */
+  takes?: FlowTake[];
+  /** V2 (Release 2): Multitrack arrangement timeline session. */
+  timelineSession?: TimelineSession;
+  /** V2 (Release 2): Tick-stamped mixer & FX automation lanes. */
+  automationLanes?: AutomationLane[];
 }
+
+export type MpcProject = MpcProjectV1;
 
 /** Decoded audio for one buffer, as used by the audio engine. */
 export interface DecodedAudio {
@@ -87,6 +112,20 @@ export interface ProjectSnapshot {
   mixer: ProjectMixer;
   padAudio?: Record<string, PadAudioSource>; // padId -> audio
   savedAt?: Date | string;
+  flowArrangement?: FlowArrangement | null;
+  takes?: FlowTake[];
+  timelineSession?: TimelineSession | null;
+  automationLanes?: AutomationLane[];
+}
+
+export function projectRequiresV2(
+  input: Pick<ProjectSnapshot, 'flowArrangement' | 'takes' | 'timelineSession' | 'automationLanes'>
+): boolean {
+  const hasFlow = !!input.flowArrangement && input.flowArrangement.nodes.length > 0;
+  const hasTakes = Array.isArray(input.takes) && input.takes.length > 0;
+  const hasTimeline = !!input.timelineSession && input.timelineSession.tracks.length > 0;
+  const hasAuto = Array.isArray(input.automationLanes) && input.automationLanes.some((l) => l.points.length > 0);
+  return hasFlow || hasTakes || hasTimeline || hasAuto;
 }
 
 export interface SerializeOptions {
@@ -249,8 +288,9 @@ export function serializeProject(input: ProjectSnapshot, options: SerializeOptio
   // JSON round-trip yields a plain, structured-clone-safe deep copy.
   const plain = <T>(v: T): T => JSON.parse(JSON.stringify(v)) as T;
 
-  return {
-    schemaVersion: 1,
+  const useV2 = projectRequiresV2(input);
+  const doc: MpcProjectV1 = {
+    schemaVersion: useV2 ? 2 : 1,
     name: input.name,
     savedAt: toIsoString(input.savedAt),
     padBanks: plain(padBanks),
@@ -269,6 +309,19 @@ export function serializeProject(input: ProjectSnapshot, options: SerializeOptio
     padAudioRefs,
     audioAssets,
   };
+  if (useV2 && input.flowArrangement && input.flowArrangement.nodes.length > 0) {
+    doc.flowArrangement = plain(input.flowArrangement);
+  }
+  if (useV2 && Array.isArray(input.takes) && input.takes.length > 0) {
+    doc.takes = plain(input.takes);
+  }
+  if (useV2 && input.timelineSession && input.timelineSession.tracks.length > 0) {
+    doc.timelineSession = plain(input.timelineSession);
+  }
+  if (useV2 && Array.isArray(input.automationLanes) && input.automationLanes.length > 0) {
+    doc.automationLanes = plain(input.automationLanes);
+  }
+  return doc;
 }
 
 // ---------------------------------------------------------------------------
@@ -522,6 +575,7 @@ function deserializeSequences(raw: unknown[], padIds: Set<string>, warnings: str
       stepsCount,
       tracks,
       ...sanitizePianoRoll(s, stepsCount, padIds, where, warnings),
+      ...(Array.isArray(s.harmonyClips) ? { harmonyClips: s.harmonyClips as HarmonyNoteClip[] } : {}),
     });
   });
   return out;
@@ -589,9 +643,186 @@ function isValidSerializedAudio(v: unknown): v is SerializedPcmAudio {
   );
 }
 
+const TRANSITION_RULES: readonly TransitionRule[] = ['default', 'countedReturn', 'alternate'];
+const TRANSITION_REASONS: readonly TransitionReason[] = [
+  'start',
+  'localRepeat',
+  'holdRepeat',
+  'countedReturn',
+  'alternateExit',
+  'defaultExit',
+  'manualLaunch',
+  'end',
+  'noExit',
+];
+
+function sanitizeFlowScene(raw: unknown, seqIds: Set<string>, where: string, warnings: string[]): FlowScene | null {
+  if (!isObject(raw) || typeof raw.id !== 'string' || !raw.id) {
+    warnings.push(`${where}: dropped scene without valid id.`);
+    return null;
+  }
+  const blocks = deserializeSongBlocks(raw.blocks, seqIds, warnings);
+  const scene: FlowScene = {
+    id: raw.id.slice(0, 80),
+    name: str(raw.name, raw.id, 60),
+    blocks,
+    color: oneOf(raw.color, PAD_COLORS, 'sky'),
+  };
+  if (typeof raw.explicitBars === 'number' && Number.isFinite(raw.explicitBars) && raw.explicitBars > 0) {
+    scene.explicitBars = int(raw.explicitBars, 1, 64, 4);
+  }
+  if (Array.isArray(raw.harmonyClips)) {
+    scene.harmonyClips = raw.harmonyClips as HarmonyNoteClip[];
+  }
+  return scene;
+}
+
+function deserializeFlowArrangement(
+  raw: unknown,
+  seqIds: Set<string>,
+  warnings: string[]
+): FlowArrangement | undefined {
+  if (raw === undefined || raw === null) return undefined;
+  if (!isObject(raw)) {
+    warnings.push('flowArrangement malformed; ignored.');
+    return undefined;
+  }
+  const rawScenes = Array.isArray(raw.scenes) ? raw.scenes : [];
+  const scenes: FlowScene[] = [];
+  const sceneIds = new Set<string>();
+  rawScenes.forEach((s, i) => {
+    const clean = sanitizeFlowScene(s, seqIds, `flowArrangement.scenes[${i}]`, warnings);
+    if (!clean || sceneIds.has(clean.id)) return;
+    sceneIds.add(clean.id);
+    scenes.push(clean);
+  });
+
+  const rawNodes = Array.isArray(raw.nodes) ? raw.nodes : [];
+  const nodes: FlowGraphNode[] = [];
+  const nodeIds = new Set<string>();
+  rawNodes.forEach((n, i) => {
+    if (!isObject(n) || typeof n.id !== 'string' || !n.id || typeof n.sceneId !== 'string' || !sceneIds.has(n.sceneId)) {
+      warnings.push(`flowArrangement.nodes[${i}]: dropped invalid node.`);
+      return;
+    }
+    if (nodeIds.has(n.id)) return;
+    nodeIds.add(n.id);
+    nodes.push({
+      id: n.id.slice(0, 80),
+      sceneId: n.sceneId,
+      ...(typeof n.label === 'string' && n.label ? { label: n.label.slice(0, 60) } : {}),
+      localRepeats: int(n.localRepeats, 1, 8, 1),
+      x: num(n.x, -4000, 12000, i * 240 + 40),
+      y: num(n.y, -4000, 12000, 40),
+    });
+  });
+
+  if (nodes.length === 0) return undefined;
+
+  const rawTrans = Array.isArray(raw.transitions) ? raw.transitions : [];
+  const transitions: FlowTransition[] = [];
+  const trIds = new Set<string>();
+  rawTrans.forEach((t, i) => {
+    if (!isObject(t) || typeof t.id !== 'string' || !t.id || typeof t.sourceNodeId !== 'string' || typeof t.targetNodeId !== 'string') {
+      warnings.push(`flowArrangement.transitions[${i}]: dropped malformed transition.`);
+      return;
+    }
+    if (!nodeIds.has(t.sourceNodeId)) return;
+    if (t.targetNodeId !== FLOW_END_TARGET && !nodeIds.has(t.targetNodeId)) return;
+    if (trIds.has(t.id)) return;
+    trIds.add(t.id);
+    const rule = oneOf(t.rule, TRANSITION_RULES, 'default');
+    transitions.push({
+      id: t.id.slice(0, 80),
+      sourceNodeId: t.sourceNodeId,
+      targetNodeId: t.targetNodeId,
+      rule,
+      ...(rule === 'countedReturn' ? { limit: int(t.limit, 0, 16, 1) } : {}),
+      priority: int(t.priority, 0, 99, i + 1),
+      ...(typeof t.label === 'string' && t.label ? { label: t.label.slice(0, 40) } : {}),
+    });
+  });
+
+  const startNodeId = typeof raw.startNodeId === 'string' && nodeIds.has(raw.startNodeId)
+    ? raw.startNodeId
+    : nodes[0].id;
+
+  const bankBSlots = Array.isArray(raw.bankBSlots)
+    ? raw.bankBSlots.slice(0, 7).map((id) => (typeof id === 'string' && sceneIds.has(id) ? id : null))
+    : undefined;
+
+  return {
+    enabled: bool(raw.enabled, true),
+    startNodeId,
+    scenes,
+    nodes,
+    transitions,
+    ...(typeof raw.useAlternateExits === 'boolean' ? { useAlternateExits: raw.useAlternateExits } : {}),
+    ...(bankBSlots ? { bankBSlots } : {}),
+  };
+}
+
+function deserializeFlowTakes(raw: unknown, seqIds: Set<string>, warnings: string[]): FlowTake[] | undefined {
+  if (raw === undefined || raw === null) return undefined;
+  if (!Array.isArray(raw)) {
+    warnings.push('takes malformed; ignored.');
+    return undefined;
+  }
+  const out: FlowTake[] = [];
+  const ids = new Set<string>();
+  raw.forEach((t, i) => {
+    if (!isObject(t) || typeof t.id !== 'string' || !t.id || !Array.isArray(t.spans)) {
+      warnings.push(`takes[${i}]: dropped invalid take.`);
+      return;
+    }
+    if (ids.has(t.id)) return;
+    ids.add(t.id);
+    const spans: TimedSectionSpan[] = [];
+    for (const s of t.spans) {
+      if (!isObject(s) || typeof s.sceneId !== 'string' || typeof s.startTick !== 'number' || typeof s.endTick !== 'number') {
+        continue;
+      }
+      if (!Number.isFinite(s.startTick) || !Number.isFinite(s.endTick) || s.endTick <= s.startTick) continue;
+      spans.push({
+        id: str(s.id, `span-${spans.length + 1}`, 80),
+        sceneId: s.sceneId.slice(0, 80),
+        nodeId: str(s.nodeId, s.sceneId, 80),
+        sceneName: str(s.sceneName, 'Section', 60),
+        color: oneOf(s.color, PAD_COLORS, 'sky'),
+        startTick: Math.max(0, Math.round(s.startTick)),
+        endTick: Math.max(1, Math.round(s.endTick)),
+        sourceOffsetTicks: Math.max(0, Math.round(typeof s.sourceOffsetTicks === 'number' ? s.sourceOffsetTicks : 0)),
+        reason: oneOf(s.reason, TRANSITION_REASONS, 'defaultExit'),
+      });
+    }
+    if (spans.length === 0) return;
+    const snapshots = Array.isArray(t.sceneSnapshots)
+      ? t.sceneSnapshots
+          .map((s, si) => sanitizeFlowScene(s, seqIds, `takes[${i}].sceneSnapshots[${si}]`, warnings))
+          .filter((s): s is FlowScene => s !== null)
+      : undefined;
+    out.push({
+      id: t.id.slice(0, 80),
+      name: str(t.name, `Take ${out.length + 1}`, 60),
+      createdAt: typeof t.createdAt === 'string' && !Number.isNaN(Date.parse(t.createdAt))
+        ? t.createdAt
+        : new Date(0).toISOString(),
+      bpm: num(t.bpm, 40, 240, 96),
+      swing: num(t.swing, 50, 75, 50),
+      startTick: Math.max(0, Math.round(num(t.startTick, 0, 1e9, spans[0].startTick))),
+      endTick: Math.max(1, Math.round(num(t.endTick, 1, 1e9, spans[spans.length - 1].endTick))),
+      sourceRevision: int(t.sourceRevision, 0, 1e9, 1),
+      spans,
+      ...(snapshots && snapshots.length > 0 ? { sceneSnapshots: snapshots } : {}),
+    });
+  });
+  return out.length > 0 ? out : undefined;
+}
+
 export function deserializeProject(raw: unknown, options: DeserializeOptions = {}): DeserializeResult {
   if (!isObject(raw)) return { ok: false, error: 'Project file is not a JSON object.' };
-  if (raw.schemaVersion !== PROJECT_SCHEMA_VERSION) {
+  const version = raw.schemaVersion;
+  if (version !== 1 && version !== 2) {
     return { ok: false, error: `Unsupported project schemaVersion: ${JSON.stringify(raw.schemaVersion)}.` };
   }
   if (!isObject(raw.padBanks)) return { ok: false, error: 'Project is missing padBanks.' };
@@ -678,11 +909,47 @@ export function deserializeProject(raw: unknown, options: DeserializeOptions = {
 
   if (!Array.isArray(raw.liveLayers) && raw.liveLayers !== undefined) warnings.push('liveLayers malformed; cleared.');
 
+  const flowArrangement = deserializeFlowArrangement(raw.flowArrangement, seqIds, warnings);
+  const takes = deserializeFlowTakes(raw.takes, seqIds, warnings);
+  const timelineSession =
+    isObject(raw.timelineSession) &&
+    Array.isArray(raw.timelineSession.tracks) &&
+    Array.isArray(raw.timelineSession.clips) &&
+    Array.isArray(raw.timelineSession.sectionMarkers)
+      ? (JSON.parse(JSON.stringify(raw.timelineSession)) as TimelineSession)
+      : undefined;
+  const automationLanes: AutomationLane[] | undefined =
+    Array.isArray(raw.automationLanes)
+      ? (raw.automationLanes as unknown[])
+          .filter((l): l is Raw => isObject(l) && typeof l.target === 'string' && Array.isArray(l.points))
+          .map((l, idx) => ({
+            id: str(l.id, `auto-${idx + 1}`, 80),
+            target: str(l.target, '', 80),
+            label: str(l.label, str(l.target, 'Lane', 80), 80),
+            kind: l.kind === 'step' ? ('step' as const) : ('continuous' as const),
+            min: num(l.min, -100, 100000, 0),
+            max: num(l.max, -100, 100000, 1),
+            enabled: bool(l.enabled, true),
+            points: (l.points as unknown[])
+              .filter((p): p is Raw => isObject(p) && typeof p.tick === 'number' && typeof p.value === 'number')
+              .map((p, pIdx) => ({
+                id: str(p.id, `pt-${idx}-${pIdx}`, 80),
+                tick: Math.max(0, Math.round(p.tick as number)),
+                value: num(p.value, -100, 100000, 0),
+              })),
+          }))
+          .filter((l) => l.target.length > 0 && l.points.length > 0)
+      : undefined;
+  const resolvedVersion: 1 | 2 =
+    version === 2 || flowArrangement || takes || timelineSession || (automationLanes && automationLanes.length > 0)
+      ? 2
+      : 1;
+
   return {
     ok: true,
     warnings,
     project: {
-      schemaVersion: 1,
+      schemaVersion: resolvedVersion,
       name: str(raw.name, 'Untitled Project', 80) || 'Untitled Project',
       savedAt,
       padBanks,
@@ -694,6 +961,10 @@ export function deserializeProject(raw: unknown, options: DeserializeOptions = {
       mixer,
       padAudioRefs,
       audioAssets,
+      ...(flowArrangement ? { flowArrangement } : {}),
+      ...(takes ? { takes } : {}),
+      ...(timelineSession ? { timelineSession } : {}),
+      ...(automationLanes && automationLanes.length > 0 ? { automationLanes } : {}),
     },
   };
 }
@@ -728,6 +999,7 @@ export const PROJECT_DB_VERSION = 1;
 const PROJECT_STORE = 'project';
 const AUDIO_STORE = 'audio';
 const LATEST_KEY = 'latest';
+const V1_BACKUP_KEY = 'v1_backup';
 
 export type StorageFailure = { ok: false; reason: string };
 
@@ -890,8 +1162,22 @@ export async function saveProjectToStorage(
                 pruned++;
               }
             }
-            tx.objectStore(PROJECT_STORE).put(doc, LATEST_KEY);
-            setResult({ written, reused, pruned });
+            const projStore = tx.objectStore(PROJECT_STORE);
+            if (doc.schemaVersion === 2) {
+              // Preserve a recoverable V1 copy when upgrading a V1 stored project to V2
+              const prevReq = projStore.get(LATEST_KEY);
+              prevReq.onsuccess = () => {
+                const prev = prevReq.result as { schemaVersion?: number } | undefined;
+                if (prev && prev.schemaVersion === 1) {
+                  projStore.put(prev, V1_BACKUP_KEY);
+                }
+                projStore.put(doc, LATEST_KEY);
+                setResult({ written, reused, pruned });
+              };
+            } else {
+              projStore.put(doc, LATEST_KEY);
+              setResult({ written, reused, pruned });
+            }
           } catch (err) {
             fail(`IndexedDB write failed: ${errorText(err)}`);
           }

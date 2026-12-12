@@ -98,6 +98,8 @@ export interface SequencePattern {
   pianoRollNotes?: PianoRollNote[];
   pianoRollTarget?: 'synth' | 'keygroup'; // unset = synth
   pianoRollPadId?: string; // pad played chromatically when the target is 'keygroup'
+  /** PR 07: Optional native Harmony Lab clips preserving exact beat timing & instruments. */
+  harmonyClips?: import('./harmony/sceneBridge').HarmonyNoteClip[];
 }
 
 let uniqueIdCounter = 0;

@@ -1,6 +1,7 @@
 import React from 'react';
+import type { AutomationMode, PickupDirection } from '../engine/automation';
 
-export type QLinkBank = 'pad' | 'synth' | 'fx' | 'perform';
+export type QLinkBank = 'pad' | 'synth' | 'fx' | 'perform' | 'mixer' | 'harmony';
 
 export interface QLinkParam {
   id: string;
@@ -10,6 +11,7 @@ export interface QLinkParam {
   max: number;
   step: number;
   display: string;
+  pickupDirection?: PickupDirection;
   onChange: (val: number) => void;
 }
 
@@ -17,31 +19,68 @@ interface QLinkPanelProps {
   bank: QLinkBank;
   onBankChange: (bank: QLinkBank) => void;
   params: QLinkParam[];
+  automationMode?: AutomationMode;
 }
 
-export const QLinkPanel: React.FC<QLinkPanelProps> = ({ bank, onBankChange, params }) => {
+const BANK_LABELS: { id: QLinkBank; label: string }[] = [
+  { id: 'pad', label: 'Pad' },
+  { id: 'synth', label: 'Synth' },
+  { id: 'fx', label: 'FX' },
+  { id: 'perform', label: 'Perf' },
+  { id: 'mixer', label: 'Mix' },
+  { id: 'harmony', label: 'Harm' },
+];
+
+export const QLinkPanel: React.FC<QLinkPanelProps> = ({
+  bank,
+  onBankChange,
+  params,
+  automationMode,
+}) => {
   return (
     <aside
       aria-label="Q-Link Encoders"
       className="bg-[#131722] border border-[#232938] rounded-lg p-3 flex flex-col justify-between gap-2.5 h-full"
     >
-      <div className="flex items-center justify-between gap-1.5">
-        <span className="font-display text-xs font-semibold text-[#e2e8f0] tracking-tight whitespace-nowrap">
-          Q-Links
-        </span>
-        <div className="flex items-center bg-[#0b0d14] border border-[#222836] rounded p-0.5">
-          {(['pad', 'synth', 'fx', 'perform'] as QLinkBank[]).map((b) => (
+      <div className="flex flex-col gap-1.5">
+        <div className="flex items-center justify-between gap-1.5">
+          <span className="font-display text-xs font-semibold text-[#e2e8f0] tracking-tight whitespace-nowrap">
+            Q-Links
+          </span>
+          {automationMode && (
+            <span
+              data-testid="qlink-auto-badge"
+              className={`px-1.5 py-0.5 rounded font-mono text-[9px] uppercase font-bold ${
+                automationMode === 'touch'
+                  ? 'bg-rose-600/30 text-rose-200 border border-rose-500/40'
+                  : automationMode === 'read'
+                    ? 'bg-emerald-600/20 text-emerald-300 border border-emerald-500/30'
+                    : 'bg-[#171c29] text-[#7f8ba3]'
+              }`}
+            >
+              Auto: {automationMode}
+            </span>
+          )}
+        </div>
+        <div
+          role="group"
+          aria-label="Q-Link Pages"
+          className="grid grid-cols-3 gap-0.5 bg-[#0b0d14] border border-[#222836] rounded p-0.5"
+        >
+          {BANK_LABELS.map((b) => (
             <button
-              key={b}
+              key={b.id}
               type="button"
-              onClick={() => onBankChange(b)}
-              className={`px-2 py-0.5 rounded text-[11px] font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
-                bank === b
+              data-testid={`qlink-page-${b.id}`}
+              aria-pressed={bank === b.id}
+              onClick={() => onBankChange(b.id)}
+              className={`px-1.5 py-0.5 rounded text-[10px] font-medium transition-colors whitespace-nowrap cursor-pointer ${
+                bank === b.id
                   ? 'bg-amber-500 text-slate-950 font-semibold'
                   : 'text-[#8c97ad] hover:text-white'
               }`}
             >
-              {b === 'pad' ? 'Pad' : b === 'synth' ? 'Synth' : b === 'fx' ? 'FX' : 'Perform'}
+              {b.label}
             </button>
           ))}
         </div>
@@ -54,7 +93,6 @@ export const QLinkPanel: React.FC<QLinkPanelProps> = ({ bank, onBankChange, para
           const sweepAngle = ratio * 270;
           const pointerAngle = startAngle + sweepAngle;
 
-          // SVG arc math (cx=24, cy=24, r=18)
           const rad = (deg: number) => ((deg - 90) * Math.PI) / 180;
           const x1 = 24 + 18 * Math.cos(rad(startAngle));
           const y1 = 24 + 18 * Math.sin(rad(startAngle));
@@ -67,10 +105,8 @@ export const QLinkPanel: React.FC<QLinkPanelProps> = ({ bank, onBankChange, para
               key={p.id}
               className="flex items-center gap-3 bg-[#0d1018] border border-[#1f2533] rounded-md px-2.5 py-2"
             >
-              {/* Rotary SVG Encoder */}
               <div className="relative w-11 h-11 shrink-0">
                 <svg viewBox="0 0 48 48" className="w-11 h-11">
-                  {/* Track arc */}
                   <circle
                     cx="24"
                     cy="24"
@@ -82,7 +118,6 @@ export const QLinkPanel: React.FC<QLinkPanelProps> = ({ bank, onBankChange, para
                     strokeDashoffset="-14"
                     transform="rotate(135 24 24)"
                   />
-                  {/* Active value arc */}
                   {sweepAngle > 1 && (
                     <path
                       d={`M ${x1.toFixed(2)} ${y1.toFixed(2)} A 18 18 0 ${largeArc} 1 ${x2.toFixed(2)} ${y2.toFixed(2)}`}
@@ -92,9 +127,7 @@ export const QLinkPanel: React.FC<QLinkPanelProps> = ({ bank, onBankChange, para
                       strokeLinecap="round"
                     />
                   )}
-                  {/* Inner metallic cap */}
                   <circle cx="24" cy="24" r="12" fill="#1e2433" stroke="#364057" strokeWidth="1" />
-                  {/* Indicator notch */}
                   <line
                     x1="24"
                     y1="24"
@@ -116,7 +149,15 @@ export const QLinkPanel: React.FC<QLinkPanelProps> = ({ bank, onBankChange, para
                   >
                     Q{idx + 1} · {p.label}
                   </label>
-                  <span className="font-mono text-[11px] text-amber-300 tabular-nums shrink-0">
+                  <span className="font-mono text-[11px] text-amber-300 tabular-nums shrink-0 flex items-center gap-1">
+                    {p.pickupDirection && p.pickupDirection !== 'matched' && (
+                      <span
+                        title={`Turn knob ${p.pickupDirection} to pick up stored value`}
+                        className="text-[9px] text-sky-300 font-bold"
+                      >
+                        {p.pickupDirection === 'up' ? '▲' : '▼'}
+                      </span>
+                    )}
                     {p.display}
                   </span>
                 </div>

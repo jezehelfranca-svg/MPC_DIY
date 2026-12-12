@@ -13,8 +13,10 @@ import {
   Save,
   FolderOpen,
   FilePlus,
+  Radio,
 } from 'lucide-react';
 import { getCountInBeats, isCountInAccentBeat, type CountInBars } from '../engine/mpcWorkflows';
+import type { PlaybackSource } from '../engine/flow';
 
 export type ProjectSaveStatus = 'saved' | 'saving' | 'unsaved' | 'local-off';
 
@@ -95,6 +97,8 @@ interface TransportBarProps {
   onLoadProjectFile?: (file: File) => void;
   onNewProject?: () => void;
   onOpenHelp?: () => void;
+  playbackSource?: PlaybackSource;
+  onOpenMidiSettings?: () => void;
 }
 
 export const TransportBar: React.FC<TransportBarProps> = ({
@@ -139,6 +143,8 @@ export const TransportBar: React.FC<TransportBarProps> = ({
   onLoadProjectFile,
   onNewProject,
   onOpenHelp,
+  playbackSource = 'pattern',
+  onOpenMidiSettings,
 }) => {
   const loadInputRef = useRef<HTMLInputElement>(null);
   const countInTotal = getCountInBeats(countInBars);
@@ -261,7 +267,23 @@ export const TransportBar: React.FC<TransportBarProps> = ({
         <div className="flex flex-wrap items-center gap-3 sm:gap-4">
           <div className="bg-[#090b10] border border-[#242a38] rounded-md px-3 py-1.5 flex items-center gap-4">
             <div>
-              <div className="text-[10px] text-[#7b869c] leading-none mb-0.5">Bar : Beat</div>
+              <div className="flex items-center gap-1.5 mb-0.5">
+                <span className="text-[10px] text-[#7b869c] leading-none">Bar : Beat</span>
+                <span
+                  data-testid="playback-source-badge"
+                  className={`px-1 py-0.5 rounded font-mono text-[9px] font-bold uppercase leading-none ${
+                    playbackSource === 'flow'
+                      ? 'bg-teal-500/20 text-teal-300 border border-teal-500/40'
+                      : playbackSource === 'take'
+                        ? 'bg-violet-500/20 text-violet-300 border border-violet-500/40'
+                        : playbackSource === 'song'
+                          ? 'bg-sky-500/20 text-sky-300 border border-sky-500/40'
+                          : 'bg-[#1a2030] text-[#9aa5ba] border border-[#2a3348]'
+                  }`}
+                >
+                  {playbackSource}
+                </span>
+              </div>
               <div
                 data-testid="transport-position"
                 className="font-mono text-sm font-semibold text-amber-400 tabular-nums leading-tight"
@@ -337,9 +359,16 @@ export const TransportBar: React.FC<TransportBarProps> = ({
             </div>
           </div>
 
-          <span className="text-xs text-[#8f9bb0] font-mono hidden xl:inline whitespace-nowrap">
-            {midiStatus}
-          </span>
+          <button
+            type="button"
+            data-testid="midi-settings-btn"
+            onClick={onOpenMidiSettings}
+            title="Configure MIDI Performance & Software Control ports"
+            className="px-2 py-1.5 rounded-md text-xs font-mono bg-[#181d2b] hover:bg-[#232b40] text-[#b4c0d6] hover:text-white border border-[#2a3348] flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer transition-colors"
+          >
+            <Radio className="w-3.5 h-3.5 text-amber-400 shrink-0" />
+            <span className="max-w-[130px] truncate">{midiStatus}</span>
+          </button>
 
           <button
             type="button"

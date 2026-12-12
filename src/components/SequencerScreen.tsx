@@ -16,6 +16,8 @@ import {
   Trash2,
   Volume2,
   VolumeX,
+  LayoutGrid,
+  History,
 } from 'lucide-react';
 import {
   computeSongTotalBars,
@@ -30,7 +32,18 @@ import {
 } from '../engine/sequencerLogic';
 import { LayerChip } from './LayerChip';
 import { PlaylistTimelineView } from './PlaylistTimelineView';
+import { SceneLauncher } from './SceneLauncher';
 import { SongFlowView } from './SongFlowView';
+import { TakeTimeline } from './TakeTimeline';
+import {
+  compileFlowPlan,
+  type FlowArrangement,
+  type FlowRuntimeState,
+  type FlowTake,
+  type PlaybackSource,
+} from '../engine/flow';
+import type { BankBMode } from '../engine/midi/profiles';
+import type { TimelineSession } from '../engine/timeline';
 
 interface SequencerScreenProps {
   sequences: SequencePattern[];
@@ -89,6 +102,48 @@ interface SequencerScreenProps {
   onUpdateSongBlock: (blockId: string, patch: Partial<Pick<SongBlock, 'seqId' | 'repeats'>>) => void;
   onMoveSongBlock: (blockId: string, dir: -1 | 1) => void;
   onRemoveSongBlock: (blockId: string) => void;
+  // ── Release 1: Scenes, Branching Flow, & Performance Takes ──
+  flowArrangement: FlowArrangement | null;
+  flowRuntime: FlowRuntimeState | null;
+  playbackSource: PlaybackSource;
+  captureRouteArmed: boolean;
+  bankBMode: BankBMode;
+  takes: FlowTake[];
+  selectedTakeId: string | null;
+  takePlayheadTick: number;
+  takeConvertNotice: { ok: boolean; message: string } | null;
+  onLoadNightLine: () => void;
+  onLoadFullSongDemo: () => void;
+  requestedSubView?: { view: 'grid' | 'playlist' | 'song' | 'scenes' | 'flow' | 'timeline'; nonce: number } | null;
+  onUpdateFlowArrangement: (next: FlowArrangement) => void;
+  onGroupSongBlocksIntoFlow: () => void;
+  onTogglePlayFlow: () => void;
+  onLaunchScene: (sceneId: string) => void;
+  onLaunchFlowNode: (nodeId: string) => void;
+  onToggleFlowHold: () => void;
+  onToggleCaptureRoute: () => void;
+  onToggleUseAlternateExits: () => void;
+  onBankBModeChange: (mode: BankBMode) => void;
+  onExportPlanWav: () => void;
+  onOpenMidiSettings: () => void;
+  onSelectTake: (takeId: string) => void;
+  onPlayTake: (takeId: string) => void;
+  onStopPlayback: () => void;
+  onRenameTake: (takeId: string, name: string) => void;
+  onDuplicateTake: (takeId: string) => void;
+  onDeleteTake: (takeId: string) => void;
+  onExportTakeWav: (takeId: string) => void;
+  onConvertTakeToSong: (takeId: string) => void;
+  // ── Release 2: Multitrack Arrangement Timeline & FL Studio Export ──
+  timelineSession: TimelineSession | null;
+  timelinePlayheadTick: number;
+  isOverdubRecording: boolean;
+  onUpdateTimelineSession: (next: TimelineSession) => void;
+  onBuildTimelineFromPlan: () => void;
+  onBuildTimelineFromActiveTake: () => void;
+  onSeekTimelineTick: (tick: number) => void;
+  onToggleOverdubRecord: () => void;
+  onOpenFlStudioExport: () => void;
 }
 
 const STEP_COLOR: Record<PadAccentColor, string> = {
@@ -152,9 +207,55 @@ export const SequencerScreen: React.FC<SequencerScreenProps> = ({
   onUpdateSongBlockLayer,
   stackStep,
   onReorderSongBlock,
+  flowArrangement,
+  flowRuntime,
+  playbackSource,
+  captureRouteArmed,
+  bankBMode,
+  takes,
+  selectedTakeId,
+  takePlayheadTick,
+  takeConvertNotice,
+  onLoadNightLine,
+  onLoadFullSongDemo,
+  requestedSubView,
+  onUpdateFlowArrangement,
+  onGroupSongBlocksIntoFlow,
+  onTogglePlayFlow,
+  onLaunchScene,
+  onLaunchFlowNode,
+  onToggleFlowHold,
+  onToggleCaptureRoute,
+  onToggleUseAlternateExits,
+  onBankBModeChange,
+  onExportPlanWav,
+  onOpenMidiSettings,
+  onSelectTake,
+  onPlayTake,
+  onStopPlayback,
+  onRenameTake,
+  onDuplicateTake,
+  onDeleteTake,
+  onExportTakeWav,
+  onConvertTakeToSong,
+  timelineSession,
+  timelinePlayheadTick,
+  isOverdubRecording,
+  onUpdateTimelineSession,
+  onBuildTimelineFromPlan,
+  onBuildTimelineFromActiveTake,
+  onSeekTimelineTick,
+  onToggleOverdubRecord,
+  onOpenFlStudioExport,
 }) => {
-  const [subView, setSubView] = useState<'grid' | 'playlist' | 'song' | 'flow'>('grid');
+  const [subView, setSubView] = useState<'grid' | 'playlist' | 'song' | 'scenes' | 'flow' | 'timeline'>('grid');
   const [viewedBar, setViewedBar] = useState<number>(0);
+
+  useEffect(() => {
+    if (requestedSubView) {
+      setSubView(requestedSubView.view);
+    }
+  }, [requestedSubView]);
   const [resamplePadChoice, setResamplePadChoice] = useState<string | null>(null);
   const resamplePadId =
     resamplePadChoice && bankPads.some((p) => p.id === resamplePadChoice)
@@ -219,14 +320,26 @@ export const SequencerScreen: React.FC<SequencerScreenProps> = ({
             <h2 className="font-display text-sm font-semibold text-[#f1f5f9]">
               {subView === 'playlist'
                 ? 'Playlist · Arrangement Timeline'
-                : subView === 'flow'
-                ? 'Song Flow · Node Chain'
-                : subView === 'song'
-                ? 'MPC Song Mode · Arranger'
-                : `MPC Grid Sequencer · ${seq.name}`}
+                : subView === 'scenes'
+                  ? 'Scenes · Live Performance Launcher'
+                  : subView === 'flow'
+                    ? 'Song Flow · Arrangement Graph'
+                    : subView === 'timeline'
+                      ? 'Timeline · Performance Takes'
+                      : subView === 'song'
+                        ? 'MPC Song Mode · Arranger'
+                        : `MPC Grid Sequencer · ${seq.name}`}
             </h2>
             <div className="flex flex-wrap items-center gap-2 text-xs text-[#8894aa] font-mono mt-0.5">
-              {subView !== 'grid' ? (
+              {subView === 'scenes' || subView === 'flow' || subView === 'timeline' ? (
+                <>
+                  <span>{flowArrangement?.scenes.length ?? 0} Scenes</span>
+                  <span aria-hidden="true">·</span>
+                  <span>{takes.length} {takes.length === 1 ? 'Take' : 'Takes'}</span>
+                  <span aria-hidden="true">·</span>
+                  <span>{bpm} BPM</span>
+                </>
+              ) : subView !== 'grid' ? (
                 <>
                   <span>{songBlocks.length} Blocks</span>
                   <span aria-hidden="true">·</span>
@@ -293,6 +406,21 @@ export const SequencerScreen: React.FC<SequencerScreenProps> = ({
             </button>
             <button
               type="button"
+              data-testid="seq-subview-scenes"
+              onClick={() => setSubView('scenes')}
+              aria-pressed={subView === 'scenes'}
+              className={`px-2 py-1 rounded font-semibold flex items-center gap-1 cursor-pointer transition-colors ${
+                subView === 'scenes'
+                  ? 'bg-emerald-500 text-slate-950'
+                  : 'text-[#9aa5ba] hover:text-white'
+              }`}
+            >
+              <LayoutGrid className="w-3 h-3" />
+              <span>Scenes</span>
+            </button>
+            <button
+              type="button"
+              data-testid="seq-subview-flow"
               onClick={() => setSubView('flow')}
               aria-pressed={subView === 'flow'}
               className={`px-2 py-1 rounded font-semibold flex items-center gap-1 cursor-pointer transition-colors ${
@@ -303,6 +431,23 @@ export const SequencerScreen: React.FC<SequencerScreenProps> = ({
             >
               <GitBranch className="w-3 h-3" />
               <span>Flow</span>
+            </button>
+            <button
+              type="button"
+              data-testid="seq-subview-timeline"
+              onClick={() => setSubView('timeline')}
+              aria-pressed={subView === 'timeline'}
+              className={`px-2 py-1 rounded font-semibold flex items-center gap-1 cursor-pointer transition-colors ${
+                subView === 'timeline'
+                  ? 'bg-rose-500 text-white'
+                  : 'text-[#9aa5ba] hover:text-white'
+              }`}
+            >
+              <History className="w-3 h-3" />
+              <span>Timeline</span>
+              {takes.length > 0 && (
+                <span className="font-mono text-[9px] px-1 rounded bg-black/30">{takes.length}</span>
+              )}
             </button>
           </div>
         </div>
@@ -394,7 +539,7 @@ export const SequencerScreen: React.FC<SequencerScreenProps> = ({
               <span>Clear</span>
             </button>
           </div>
-        ) : (
+        ) : subView === 'playlist' || subView === 'song' ? (
           <div className="flex flex-wrap items-center gap-1.5">
             <button
               type="button"
@@ -429,7 +574,7 @@ export const SequencerScreen: React.FC<SequencerScreenProps> = ({
               <span>{isExportingWav ? 'Rendering Song...' : 'Export Song WAV'}</span>
             </button>
           </div>
-        )}
+        ) : null}
       </div>
 
       {subView === 'playlist' ? (
@@ -453,6 +598,62 @@ export const SequencerScreen: React.FC<SequencerScreenProps> = ({
           onMoveBlock={onReorderSongBlock}
           onRemoveBlock={onRemoveSongBlock}
         />
+      ) : subView === 'scenes' ? (
+        <SceneLauncher
+          sequences={sequences}
+          flowArrangement={flowArrangement}
+          flowRuntime={flowRuntime}
+          playbackSource={playbackSource}
+          isPlaying={isPlaying}
+          bpm={bpm}
+          captureRouteArmed={captureRouteArmed}
+          bankBMode={bankBMode}
+          isExportingWav={isExportingWav}
+          onLoadNightLine={onLoadNightLine}
+          onLoadFullSongDemo={onLoadFullSongDemo}
+          onTogglePlayFlow={onTogglePlayFlow}
+          onLaunchScene={onLaunchScene}
+          onToggleHold={onToggleFlowHold}
+          onToggleCaptureRoute={onToggleCaptureRoute}
+          onToggleUseAlternateExits={onToggleUseAlternateExits}
+          onBankBModeChange={onBankBModeChange}
+          onEditSceneSequence={(seqId) => {
+            const idx = sequences.findIndex((s) => s.id === seqId);
+            if (idx >= 0) onSelectSequence(idx);
+            setSubView('grid');
+          }}
+          onExportPlanWav={onExportPlanWav}
+          onOpenMidiSettings={onOpenMidiSettings}
+        />
+      ) : subView === 'timeline' ? (
+        <TakeTimeline
+          takes={takes}
+          selectedTakeId={selectedTakeId}
+          onSelectTake={onSelectTake}
+          playbackSource={playbackSource}
+          isPlaying={isPlaying}
+          takePlayheadTick={takePlayheadTick}
+          isExportingWav={isExportingWav}
+          hasValidFlowPlan={!!(flowArrangement && compileFlowPlan(flowArrangement, sequences).ok)}
+          convertNotice={takeConvertNotice}
+          onPlayTake={onPlayTake}
+          onStopPlayback={onStopPlayback}
+          onRenameTake={onRenameTake}
+          onDuplicateTake={onDuplicateTake}
+          onDeleteTake={onDeleteTake}
+          onExportTakeWav={onExportTakeWav}
+          onExportPlanWav={onExportPlanWav}
+          onConvertTakeToSong={onConvertTakeToSong}
+          timelineSession={timelineSession}
+          timelinePlayheadTick={timelinePlayheadTick}
+          isOverdubRecording={isOverdubRecording}
+          onUpdateTimelineSession={onUpdateTimelineSession}
+          onBuildTimelineFromPlan={onBuildTimelineFromPlan}
+          onBuildTimelineFromActiveTake={onBuildTimelineFromActiveTake}
+          onSeekTimelineTick={onSeekTimelineTick}
+          onToggleOverdubRecord={onToggleOverdubRecord}
+          onOpenFlStudioExport={onOpenFlStudioExport}
+        />
       ) : subView === 'flow' ? (
         <SongFlowView
           sequences={sequences}
@@ -464,6 +665,7 @@ export const SequencerScreen: React.FC<SequencerScreenProps> = ({
           activeSongBlockIndex={activeSongBlockIndex}
           activeSongRepeat={activeSongRepeat}
           stackStep={stackStep}
+          bpm={bpm}
           onOpenSequence={(idx) => {
             if (!songModePlaying) onSelectSequence(idx);
             setSubView('grid');
@@ -476,6 +678,21 @@ export const SequencerScreen: React.FC<SequencerScreenProps> = ({
           onUpdateSongBlockLayer={onUpdateSongBlockLayer}
           onToggleLiveLayer={onToggleLiveLayer}
           onUpdateLiveLayer={onUpdateLiveLayer}
+          flowArrangement={flowArrangement}
+          flowRuntime={flowRuntime}
+          playbackSource={playbackSource}
+          captureRouteArmed={captureRouteArmed}
+          isExportingWav={isExportingWav}
+          onUpdateFlowArrangement={onUpdateFlowArrangement}
+          onLoadNightLine={onLoadNightLine}
+          onLoadFullSongDemo={onLoadFullSongDemo}
+          onGroupSongBlocksIntoFlow={onGroupSongBlocksIntoFlow}
+          onTogglePlayFlow={onTogglePlayFlow}
+          onLaunchFlowNode={onLaunchFlowNode}
+          onToggleFlowHold={onToggleFlowHold}
+          onToggleCaptureRoute={onToggleCaptureRoute}
+          onToggleUseAlternateExits={onToggleUseAlternateExits}
+          onExportPlanWav={onExportPlanWav}
         />
       ) : subView === 'song' ? (
         /* MPC Song Mode Arranger View */

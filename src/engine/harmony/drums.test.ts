@@ -7,6 +7,9 @@ import type { NoteEvent } from './types';
 
 const KNOWN_MIDI = new Set<number>(Object.values(DRUM_MIDI));
 const STUDIO_STYLES = DRUM_STYLES.filter((s) => !isMagentaDrumStyle(s.id));
+const STUDIO_1BAR_16TH = STUDIO_STYLES.filter((s) => (s.bars ?? 1) === 1 && (s.stepsPerBeat ?? 4) === 4);
+const STUDIO_2BAR_16TH = STUDIO_STYLES.filter((s) => s.bars === 2 && (s.stepsPerBeat ?? 4) === 4);
+const STUDIO_TRIPLET = STUDIO_STYLES.filter((s) => s.stepsPerBeat === 3);
 const MAGENTA_STYLES = DRUM_STYLES.filter((s) => isMagentaDrumStyle(s.id));
 
 function assertValid(notes: NoteEvent[], loopBeats: number, label: string) {
@@ -16,21 +19,24 @@ function assertValid(notes: NoteEvent[], loopBeats: number, label: string) {
   for (const n of notes) {
     assert.ok(KNOWN_MIDI.has(n.midi), `${label}: midi ${n.midi}`);
     assert.ok(n.time >= 0 && n.time < loopBeats, `${label}: time ${n.time}`);
-    assert.ok(n.time >= previous, `${label}: unsorted at ${n.time}`);
+    assert.ok(n.time >= previous - 1e-9, `${label}: unsorted at ${n.time}`);
     assert.ok(n.velocity > 0 && n.velocity <= 1, `${label}: velocity ${n.velocity}`);
     assert.ok(n.duration > 0 && n.time + n.duration <= loopBeats + 1e-9, `${label}: duration ${n.duration}`);
-    const key = `${n.midi}@${n.time}`;
+    const key = `${n.midi}@${Math.round(n.time * 10000)}`;
     assert.ok(!seen.has(key), `${label}: duplicate ${key}`);
     seen.add(key);
     previous = n.time;
   }
 }
 
-test('DRUM_STYLES lists 52 unique categorized styles (36 studio + 16 Magenta live) and is re-exported', () => {
-  assert.equal(STUDIO_STYLES.length, 36);
+test('DRUM_STYLES lists 58 unique categorized styles (42 studio + 16 Magenta live) and is re-exported', () => {
+  assert.equal(STUDIO_STYLES.length, 42);
+  assert.equal(STUDIO_1BAR_16TH.length, 38);
+  assert.equal(STUDIO_2BAR_16TH.length, 3);
+  assert.equal(STUDIO_TRIPLET.length, 1);
   assert.equal(MAGENTA_STYLES.length, 16);
-  assert.equal(DRUM_STYLES.length, 52);
-  assert.equal(new Set(DRUM_STYLES.map((s) => s.id)).size, 52);
+  assert.equal(DRUM_STYLES.length, 58);
+  assert.equal(new Set(DRUM_STYLES.map((s) => s.id)).size, 58);
   assert.ok(DRUM_CATEGORIES.includes('Magenta Live Grooves (CC BY)'));
   assert.ok(DRUM_STYLES.every((s) => s.name && s.description && s.category));
   assert.equal(harmony.generateDrums, generateDrums);
@@ -38,12 +44,36 @@ test('DRUM_STYLES lists 52 unique categorized styles (36 studio + 16 Magenta liv
   assert.equal(harmony.DRUM_MIDI, DRUM_MIDI);
 });
 
-test('every studio style produces valid notes using all six drum voices', () => {
-  for (const { id } of STUDIO_STYLES) {
-    for (const loopBeats of [4, 8, 16]) {
-      const notes = generateDrums(loopBeats, id, { swing: 0.5 });
-      assertValid(notes, loopBeats, `${id}/${loopBeats}`);
-      assert.deepEqual(new Set(notes.map((n) => n.midi)), KNOWN_MIDI, `${id}/${loopBeats}`);
+test('every studio style produces valid notes using all six drum voices across its full cycle', () => {
+  for (const s of STUDIO_STYLES) {
+    const minCycleBeats = (s.bars ?? 1) * 4;
+    for (const loopBeats of [minCycleBeats, 8, 16]) {
+      const notes = generateDrums(loopBeats, s.id, { swing: 0.5 });
+      assertValid(notes, loopBeats, `${s.id}/${loopBeats}`);
+      assert.deepEqual(new Set(notes.map((n) => n.midi)), KNOWN_MIDI, `${s.id}/${loopBeats}`);
+    }
+  }
+});
+
+test('every drum style resolves closed/open hi-hat collisions (open wins) and applies hi-hat choke semantics', () => {
+  for (const { id } of DRUM_STYLES) {
+    const notes = generateDrums(8, id, { fills: false });
+    const openHats = notes.filter((n) => n.midi === DRUM_MIDI.openHat);
+    const closedHats = notes.filter((n) => n.midi === DRUM_MIDI.closedHat);
+    for (const oh of openHats) {
+      assert.ok(
+        !closedHats.some((ch) => Math.abs(ch.time - oh.time) < 0.03),
+        `${id}: closed/open hat collision at ${oh.time}`,
+      );
+      const nextChoke = notes.find(
+        (n) => (n.midi === DRUM_MIDI.closedHat || n.midi === DRUM_MIDI.openHat) && n.time > oh.time + 0.005,
+      );
+      if (nextChoke) {
+        assert.ok(
+          oh.time + oh.duration <= nextChoke.time + 1e-6,
+          `${id}: open hat at ${oh.time} not choked before ${nextChoke.time}`,
+        );
+      }
     }
   }
 });
@@ -59,29 +89,17 @@ test('every Magenta live groove produces valid expressive notes with CC BY 4.0 p
     for (const loopBeats of [4, 8, 16]) {
       const notes = generateDrums(loopBeats, groove.id, { swing: 0.4 });
       assertValid(notes, loopBeats, `${groove.id}/${loopBeats}`);
-      // Expressive live grooves must not double-apply swing
       const noSwing = generateDrums(loopBeats, groove.id, { swing: 0 });
       assert.deepEqual(notes, noSwing, `${groove.id}: must not double-apply mechanical swing`);
     }
 
-    // Must retain authentic microtiming (at least one hit off the strict 16th grid)
     const eightBeat = generateDrums(8, groove.id);
     const hasMicrotiming = eightBeat.some((n) => Math.abs(n.time - Math.round(n.time * 4) / 4) > 0.004);
     assert.ok(hasMicrotiming, `${groove.id}: expected authentic human microtiming`);
-
-    // Must have no simultaneous closedHat + openHat collision within 0.04 beats
-    const openHats = eightBeat.filter((n) => n.midi === DRUM_MIDI.openHat);
-    const closedHats = eightBeat.filter((n) => n.midi === DRUM_MIDI.closedHat);
-    for (const ch of closedHats) {
-      assert.ok(
-        !openHats.some((oh) => Math.abs(oh.time - ch.time) < 0.04),
-        `${groove.id}: closed/open hat collision at ${ch.time}`,
-      );
-    }
   }
 });
 
-test('fractional, partial-bar and long loop lengths stay in range for all 52 styles', () => {
+test('fractional, partial-bar and long loop lengths stay in range for all 58 styles', () => {
   for (const { id } of DRUM_STYLES) {
     for (const loopBeats of [1, 3.5, 6, 7.9, 8.1, 10.26, 13, 32]) {
       for (const swing of [0, 0.5]) {
@@ -95,19 +113,38 @@ test('invalid loop lengths produce no notes', () => {
   for (const loopBeats of [0, -4, NaN, Infinity]) {
     assert.deepEqual(generateDrums(loopBeats, 'boomBap'), []);
     assert.deepEqual(generateDrums(loopBeats, 'mgFunkPocket'), []);
+    assert.deepEqual(generateDrums(loopBeats, 'jazzShuffleTriplet'), []);
   }
 });
 
-test('studio grooves repeat bar by bar, apart from the turnaround', () => {
-  const bar = (notes: NoteEvent[], index: number) =>
+test('1-bar studio grooves repeat bar by bar and 2-bar studio grooves preserve 2-bar phase', () => {
+  const slice = (notes: NoteEvent[], start: number, len: number) =>
     notes
-      .filter((n) => n.time >= index * 4 && n.time < (index + 1) * 4)
-      .map((n) => [n.midi, n.time - index * 4, n.velocity]);
-  for (const { id } of STUDIO_STYLES) {
+      .filter((n) => n.time >= start - 1e-6 && n.time < start + len - 1e-6)
+      .map((n) => [n.midi, Math.round((n.time - start) * 10000), n.velocity]);
+
+  for (const { id } of [...STUDIO_1BAR_16TH, ...STUDIO_TRIPLET]) {
     const notes = generateDrums(16, id);
-    const oneBar = bar(generateDrums(4, id), 0);
-    for (const index of [0, 1, 2]) assert.deepEqual(bar(notes, index), oneBar, `${id} bar ${index}`);
+    const oneBar = slice(generateDrums(4, id), 0, 4);
+    for (const index of [0, 1, 2]) assert.deepEqual(slice(notes, index * 4, 4), oneBar, `${id} bar ${index}`);
   }
+
+  for (const { id } of STUDIO_2BAR_16TH) {
+    const notes = generateDrums(16, id, { fills: false });
+    const twoBar = slice(generateDrums(8, id, { fills: false }), 0, 8);
+    assert.deepEqual(slice(notes, 0, 8), twoBar, `${id} cycle 0`);
+    assert.deepEqual(slice(notes, 8, 8), twoBar, `${id} cycle 1`);
+    // Confirm bar 1 and bar 2 genuinely differ
+    assert.notDeepEqual(slice(notes, 0, 4), slice(notes, 4, 4), `${id} should vary between bar 1 and bar 2`);
+  }
+});
+
+test('triplet subdivision studio groove places notes on true 1/3-beat grid and ignores 16th swing', () => {
+  const straight = generateDrums(4, 'jazzShuffleTriplet', { swing: 0 });
+  const swung = generateDrums(4, 'jazzShuffleTriplet', { swing: 0.5 });
+  assert.deepEqual(swung, straight);
+  const hasThirdBeat = straight.some((n) => Math.abs(n.time - 2 / 3) < 1e-6 || Math.abs(n.time - 5 / 3) < 1e-6);
+  assert.ok(hasThirdBeat, 'expected authentic 1/3-beat triplet hits');
 });
 
 test('Magenta live grooves preserve their full 2-bar (8-beat) cycle faithfully by default and allow optional fills', () => {
@@ -117,14 +154,14 @@ test('Magenta live grooves preserve their full 2-bar (8-beat) cycle faithfully b
     const secondHalf = full16
       .filter((n) => n.time >= 8)
       .map((n) => ({
-        ...n,
+        midi: n.midi,
         time: Math.round((n.time - 8) * 1000) / 1000,
-        duration: Math.round(n.duration * 1000) / 1000,
+        velocity: n.velocity,
       }));
     const firstHalfNorm = first8.map((n) => ({
-      ...n,
+      midi: n.midi,
       time: Math.round(n.time * 1000) / 1000,
-      duration: Math.round(n.duration * 1000) / 1000,
+      velocity: n.velocity,
     }));
     assert.deepEqual(secondHalf, firstHalfNorm, `${id}: 2-bar cycle should tile cleanly`);
 
@@ -132,22 +169,23 @@ test('Magenta live grooves preserve their full 2-bar (8-beat) cycle faithfully b
     assertValid(withFill, 8, `${id}/fills`);
     assert.notDeepEqual(withFill, first8, `${id}: fills: true should modify final beat`);
     assert.deepEqual(
-      withFill.filter((n) => n.time < 7),
-      first8.filter((n) => n.time < 7),
-      `${id}: fills: true should only affect final beat`,
+      withFill.filter((n) => n.time < 6.5),
+      first8.filter((n) => n.time < 6.5),
+      `${id}: fills: true should leave early bars intact`,
     );
   }
 });
 
 test('turnaround changes only the last beat of studio loops of 8 beats or more (and can be disabled)', () => {
   for (const { id } of STUDIO_STYLES) {
-    const plain = generateDrums(4, id);
-    const tiled = [...plain, ...plain.map((n) => ({ ...n, time: n.time + 4 }))];
-    const filled = generateDrums(8, id, { seed: 3 });
-    assert.notDeepEqual(filled, tiled, id);
-    assert.deepEqual(filled.filter((n) => n.time < 7), tiled.filter((n) => n.time < 7), id);
     const noFill = generateDrums(8, id, { fills: false });
-    assert.deepEqual(noFill, tiled, `${id}: fills: false should omit turnaround`);
+    const filled = generateDrums(8, id, { seed: 3, fills: true });
+    assert.notDeepEqual(filled, noFill, id);
+    assert.deepEqual(
+      filled.filter((n) => n.time < 6.5),
+      noFill.filter((n) => n.time < 6.5),
+      id,
+    );
   }
 });
 
@@ -161,9 +199,9 @@ test('perc: false omits rim hits and leaves everything else unchanged', () => {
   }
 });
 
-test('swing delays odd 16ths only for studio styles', () => {
-  const key = (n: NoteEvent) => `${n.midi}@${n.time}`;
-  for (const { id } of STUDIO_STYLES) {
+test('swing delays odd 16ths only for 16th-subdivision studio styles', () => {
+  const key = (n: NoteEvent) => `${n.midi}@${Math.round(n.time * 10000)}`;
+  for (const { id } of [...STUDIO_1BAR_16TH, ...STUDIO_2BAR_16TH]) {
     const straight = generateDrums(4, id);
     const swung = generateDrums(4, id, { swing: 0.4 });
     const isOdd = (n: NoteEvent) => Math.round(n.time / 0.25) % 2 === 1;

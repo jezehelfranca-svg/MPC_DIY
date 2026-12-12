@@ -96,8 +96,15 @@ test('voicing range and voice leading', () => {
 });
 
 test('arp patterns', () => {
-  assert.ok(ARP_PATTERNS.length >= 42);
+  assert.ok(ARP_PATTERNS.length >= 70);
   assert.equal(new Set(ARP_PATTERNS.map((p) => p.id)).size, ARP_PATTERNS.length);
+  const supportedDivisions = new Set([2, 3, 4, 6, 8]);
+  for (const p of ARP_PATTERNS) {
+    assert.ok(supportedDivisions.has(p.division), `${p.id}: unsupported division ${p.division}`);
+    assert.ok(/[Xx]/.test(p.rhythm), `${p.id}: rhythm must contain at least one attack`);
+    assert.ok(!p.rhythm.startsWith('-'), `${p.id}: rhythm cannot start with tie`);
+    assert.ok(!/\.-/.test(p.rhythm), `${p.id}: tie cannot immediately follow rest`);
+  }
   assert.deepEqual(
     [...new Set(ARP_PATTERNS.map((p) => p.category))].sort(),
     ['Cinematic', 'Classic', 'Dance', 'Passages', 'Rhythmic', 'Strumming', 'Urban']

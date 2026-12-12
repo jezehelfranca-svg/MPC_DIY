@@ -156,7 +156,7 @@ test('malformed and corrupt JSON is rejected with an error', () => {
   assert.equal(deserializeProject('project').ok, false);
 
   const base = JSON.parse(projectToJsonString(serializeProject(makeSnapshot())));
-  const wrongVersion = deserializeProject({ ...base, schemaVersion: 2 });
+  const wrongVersion = deserializeProject({ ...base, schemaVersion: 99 });
   assert.equal(wrongVersion.ok, false);
   if (!wrongVersion.ok) assert.match(wrongVersion.error, /schemaVersion/);
   assert.equal(deserializeProject({ ...base, padBanks: undefined }).ok, false);
@@ -507,3 +507,82 @@ test('legacy custom-sample pads with audio present do not inherit the factory ke
   assert.equal(result.project.padBanks.B[9].hasCustomSample, true);
   assert.ok(!('rootNote' in result.project.padBanks.B[9]));
 });
+
+// ---------------------------------------------------------------------------
+// V2 Song Flow & Takes migration
+// ---------------------------------------------------------------------------
+
+import {
+  createNightLineFlowArrangement,
+  createNightLineProjectSnapshot,
+  compileFlowPlan,
+  finalizeTakeCapture,
+  startTakeCapture,
+  recordTakeSpanEntry,
+} from './flow';
+
+test('PR 03: V2 projects round-trip flowArrangement and takes cleanly; V1 projects migrate without warnings', () => {
+  const nlSnap = createNightLineProjectSnapshot({ includeFlow: true });
+  const arr = createNightLineFlowArrangement();
+  const compiled = compileFlowPlan(arr, nlSnap.sequences);
+  assert.ok(compiled.ok);
+  const cap = startTakeCapture(96, 54, 1);
+  recordTakeSpanEntry(cap, { scene: arr.scenes[0], nodeId: 'node-intro', startTick: 0, reason: 'start' });
+  const take = finalizeTakeCapture(cap, 1920, '1-Bar Intro Take')!;
+
+  const v2 = serializeProject({ ...nlSnap, takes: [take] }, { includeAudio: false });
+  assert.equal(v2.schemaVersion, 2);
+
+  const restored = roundTrip(v2);
+  assert.deepEqual(restored.warnings, []);
+  assert.equal(restored.project.schemaVersion, 2);
+  assert.equal(restored.project.flowArrangement?.nodes.length, 7);
+  assert.equal(restored.project.takes?.length, 1);
+  assert.equal(restored.project.takes?.[0].endTick, 1920);
+
+  // V1 project loads seamlessly with zero warnings
+  const v1 = serializeProject(makeSnapshot(), { includeAudio: false });
+  assert.equal(v1.schemaVersion, 1);
+  const restoredV1 = roundTrip(v1);
+  assert.deepEqual(restoredV1.warnings, []);
+  assert.equal(restoredV1.project.schemaVersion, 1);
+});
+
+import { createTimelineFromSpans } from './timeline';
+import { recordAutomationPoint } from './automation';
+
+test('Release 2: V2 projects round-trip timelineSession and automationLanes without warnings', () => {
+  const nlSnap = createNightLineProjectSnapshot({ includeFlow: true });
+  const arr = createNightLineFlowArrangement();
+  const compiled = compileFlowPlan(arr, nlSnap.sequences);
+  assert.ok(compiled.ok);
+  if (!compiled.ok) return;
+  const session = createTimelineFromSpans({
+    name: 'Night Line Edited',
+    sourceType: 'plan',
+    bpm: 96,
+    swing: 54,
+    spans: compiled.spans,
+    scenes: arr.scenes,
+    sequences: nlSnap.sequences,
+  });
+  const lanes = recordAutomationPoint([], {
+    target: 'fx:filterSweep',
+    label: 'Filter Sweep',
+    tick: 1920,
+    value: 0.72,
+  });
+  const v2 = serializeProject(
+    { ...nlSnap, timelineSession: session, automationLanes: lanes },
+    { includeAudio: false }
+  );
+  assert.equal(v2.schemaVersion, 2);
+  const restored = roundTrip(v2);
+  assert.deepEqual(restored.warnings, []);
+  assert.equal(restored.project.timelineSession?.tracks.length, 4);
+  assert.equal(restored.project.timelineSession?.totalTicks, 122880);
+  assert.equal(restored.project.automationLanes?.[0].target, 'fx:filterSweep');
+  assert.equal(restored.project.automationLanes?.[0].points[0].value, 0.72);
+});
+
+

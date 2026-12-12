@@ -1,22 +1,27 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { ArrowLeft, ArrowRight, Download, Dices, Piano, Play, Plus, Square, Trash2, X } from 'lucide-react';
+import { ArrowLeft, ArrowRight, Download, Dices, Info, Layers, Lock, Piano, Play, Plus, Sparkles, Square, Trash2, Unlock, X } from 'lucide-react';
 import { mpcAudio } from '../engine/audioEngine';
 import {
   ARP_PATTERNS,
+  BASS_CATEGORIES,
   BASS_STYLES,
   CHORD_RHYTHMS,
   CHORD_RHYTHM_CATEGORIES,
   COLOR_TOKENS,
+  DATASET_CREDITS,
   DRUM_CATEGORIES,
   DRUM_MIDI,
   DRUM_STYLES,
   EXTENSIONS,
+  GENRE_PRESETS,
+  HARMONY_PATTERN_MANIFEST,
   PITCH_NAMES_FLAT,
   PITCH_NAMES_SHARP,
   SCALES,
   SCALE_LIST,
   STYLES,
   VOICING_STYLES,
+  applyGenrePreset,
   colorChords,
   diatonicChords,
   generateArp,
@@ -25,8 +30,11 @@ import {
   generateDrums,
   generateProgression,
   getArpPattern,
+  getBassStyle,
   getChordRhythm,
   getDrumStyle,
+  getGenrePreset,
+  getPresetOverriddenParts,
   getStyle,
   isMagentaDrumStyle,
   keyPrefersFlats,
@@ -38,10 +46,13 @@ import {
   type Chord,
   type ChordExtension,
   type ChordRhythmId,
+  type DrumInstrumentId,
   type DrumStyleId,
+  type GenrePreset,
   type InstrumentId,
   type NoteEvent,
   type PartId,
+  type PartLocks,
   type VoicingStyle,
 } from '../engine/harmony';
 import {
@@ -52,11 +63,23 @@ import {
 } from '../engine/harmony/instruments';
 import { LoopScheduler, previewChord, type SchedulerPart } from '../engine/harmony/scheduler';
 import { DEFAULT_PROGRAMS, downloadMidi, writeMidiFile } from '../engine/harmony/midiFile';
+import type { HarmonySendMode, SendHarmonyToSceneRequest } from '../engine/harmony/sceneBridge';
+import type { FullSongTemplateOptions } from '../engine/harmony/fullSongTemplate';
 
 interface HarmonyLabScreenProps {
   onNotify: (text: string, tone?: 'info' | 'success' | 'error') => void;
   ensureAudioReady: () => boolean | void;
   onSendToPianoRoll?: (events: NoteEvent[], label: string) => void;
+  /** PR 07: Existing Flow scenes available for Replace / Duplicate targets. */
+  flowScenes?: { id: string; name: string }[];
+  /** PR 07: Commit selected Harmony Lab parts into a scene with native tick-precision notes. */
+  onSendToScene?: (request: SendHarmonyToSceneRequest) => void;
+  /** Generate a complete 9-section song template in the user's current key, genre, and BPM. */
+  onGenerateFullSongTemplate?: (options: FullSongTemplateOptions) => void;
+  /** Load the hand-tuned 9-section full song demo ("Midnight Skyline"). */
+  onLoadFullSongDemo?: () => void;
+  /** PR 07: True when the main project clock is playing (stops isolated preview). */
+  projectTransportPlaying?: boolean;
 }
 
 interface ProgItem {
@@ -135,6 +158,11 @@ export const HarmonyLabScreen: React.FC<HarmonyLabScreenProps> = ({
   onNotify,
   ensureAudioReady,
   onSendToPianoRoll,
+  flowScenes = [],
+  onSendToScene,
+  onGenerateFullSongTemplate,
+  onLoadFullSongDemo,
+  projectTransportPlaying = false,
 }) => {
   const initial = useMemo(initialProgression, []);
   const nextIdRef = useRef(initial.nextId);
@@ -166,6 +194,14 @@ export const HarmonyLabScreen: React.FC<HarmonyLabScreenProps> = ({
   const [drumStyle, setDrumStyle] = useState<DrumStyleId>('boomBap');
   const [drumPerc, setDrumPerc] = useState(true);
   const [drumFills, setDrumFills] = useState(true);
+  const [activeGenrePresetId, setActiveGenrePresetId] = useState<string | null>(null);
+  const [partLocks, setPartLocks] = useState<PartLocks>({
+    chords: false,
+    arp: false,
+    bass: false,
+    drums: false,
+  });
+  const [showCredits, setShowCredits] = useState(false);
   const selectDrumStyle = useCallback((nextStyle: DrumStyleId) => {
     setDrumStyle(nextStyle);
     setDrumFills(!isMagentaDrumStyle(nextStyle));
@@ -180,6 +216,21 @@ export const HarmonyLabScreen: React.FC<HarmonyLabScreenProps> = ({
   const [soundSearch, setSoundSearch] = useState('');
   const [playing, setPlaying] = useState(false);
   const [activeSlot, setActiveSlot] = useState(-1);
+  // PR 07: Send to Scene controls
+  const [sendMode, setSendMode] = useState<HarmonySendMode>('new');
+  const [sendTargetSceneId, setSendTargetSceneId] = useState<string>('');
+  const [sendSceneName, setSendSceneName] = useState<string>('');
+  const [sendPartsMask, setSendPartsMask] = useState<Record<PartId, boolean>>({
+    chords: true,
+    arp: true,
+    bass: true,
+    drums: true,
+  });
+
+  const resolvedTargetSceneId =
+    sendTargetSceneId && flowScenes.some((s) => s.id === sendTargetSceneId)
+      ? sendTargetSceneId
+      : (flowScenes[0]?.id ?? '');
 
   const filteredMelodicInstruments = useMemo(() => {
     const q = soundSearch.trim().toLowerCase();
@@ -257,7 +308,28 @@ export const HarmonyLabScreen: React.FC<HarmonyLabScreenProps> = ({
     [chords, voicingStyle, centerMidi, voiceLeading]
   );
   const activeChordRhythm = useMemo(() => getChordRhythm(chordRhythmId), [chordRhythmId]);
+  const activeBassStyle = useMemo(() => getBassStyle(bassStyle), [bassStyle]);
   const activeDrumStyle = useMemo(() => getDrumStyle(drumStyle), [drumStyle]);
+  const activeGenrePreset = useMemo(
+    () => (activeGenrePresetId ? getGenrePreset(activeGenrePresetId) : undefined),
+    [activeGenrePresetId],
+  );
+  const overriddenPresetParts = useMemo(() => {
+    if (!activeGenrePreset) return [] as PartId[];
+    return getPresetOverriddenParts(
+      {
+        voicingStyle,
+        chordRhythmId,
+        arpPatternId,
+        bassStyle,
+        drumStyle,
+        drumFills,
+        drumKit: parts.drums.instrument as DrumInstrumentId,
+        swing,
+      },
+      activeGenrePreset,
+    );
+  }, [activeGenrePreset, voicingStyle, chordRhythmId, arpPatternId, bassStyle, drumStyle, drumFills, parts.drums.instrument, swing]);
   const chordNotes: NoteEvent[] = useMemo(
     () => generateChordEvents(voiced, beats, chordRhythmId, { swing }),
     [voiced, beats, chordRhythmId, swing]
@@ -277,8 +349,8 @@ export const HarmonyLabScreen: React.FC<HarmonyLabScreenProps> = ({
     [voiced, beats, arpPatternId, arpRate, arpGate, arpOctaves, arpDensity, arpRotate, swing, humanize, seed]
   );
   const bassNotes: NoteEvent[] = useMemo(
-    () => generateBass(chords, beats, bassStyle, { seed }),
-    [chords, beats, bassStyle, seed]
+    () => generateBass(chords, beats, bassStyle, { seed, swing }),
+    [chords, beats, bassStyle, seed, swing]
   );
   const drumNotes: NoteEvent[] = useMemo(
     () => generateDrums(loopBeats, drumStyle, { swing, perc: drumPerc, fills: drumFills, seed }),
@@ -330,6 +402,15 @@ export const HarmonyLabScreen: React.FC<HarmonyLabScreenProps> = ({
   useEffect(() => {
     return () => scheduler.stop();
   }, [scheduler]);
+
+  // Keep LoopScheduler strictly for isolated preview while main transport is stopped.
+  useEffect(() => {
+    if (projectTransportPlaying && scheduler.isPlaying()) {
+      scheduler.stop();
+      setPlaying(false);
+      setActiveSlot(-1);
+    }
+  }, [projectTransportPlaying, scheduler]);
 
   // ---- Playback -----------------------------------------------------------
   const startPlayback = useCallback(async () => {
@@ -534,8 +615,149 @@ export const HarmonyLabScreen: React.FC<HarmonyLabScreenProps> = ({
     onSendToPianoRoll(events, `${keyName} ${SCALES[scaleId]?.name ?? scaleId} ${useArp ? 'arp' : 'chords'}`);
   };
 
+  /** PR 07: Send selected Harmony Lab parts directly into a Scene preserving exact timing & metadata. */
+  const handleSendToScene = () => {
+    if (!onSendToScene) return;
+    if (loopBeats <= 0) {
+      onNotify('Add at least one chord to the progression first', 'info');
+      return;
+    }
+    const selectedParts = PART_IDS.filter((id) => sendPartsMask[id] && parts[id].on && notesByPart[id].length > 0);
+    if (selectedParts.length === 0) {
+      onNotify('Enable and check at least one part with notes to send to a Scene', 'error');
+      return;
+    }
+    if ((sendMode === 'replace' || sendMode === 'duplicate') && !resolvedTargetSceneId) {
+      onNotify('Create a scene first or switch mode to New', 'info');
+      return;
+    }
+    stopPlayback();
+    onSendToScene({
+      mode: sendMode,
+      sceneName: sendSceneName.trim() || `${keyName} ${style.name}`,
+      targetSceneId: sendMode === 'new' ? undefined : resolvedTargetSceneId,
+      selectedParts,
+      parts: {
+        chords: {
+          part: 'chords',
+          enabled: parts.chords.on,
+          instrument: parts.chords.instrument,
+          volume: parts.chords.volume,
+          notes: chordNotes,
+        },
+        arp: {
+          part: 'arp',
+          enabled: parts.arp.on,
+          instrument: parts.arp.instrument,
+          volume: parts.arp.volume,
+          notes: arpNotes,
+        },
+        bass: {
+          part: 'bass',
+          enabled: parts.bass.on,
+          instrument: parts.bass.instrument,
+          volume: parts.bass.volume,
+          notes: bassNotes,
+        },
+        drums: {
+          part: 'drums',
+          enabled: parts.drums.on,
+          instrument: parts.drums.instrument,
+          volume: parts.drums.volume,
+          notes: drumNotes,
+        },
+      },
+      loopBeats,
+      metadata: {
+        keyName,
+        keyRootPc,
+        scaleId,
+        styleId,
+        bpm,
+        seed,
+        swing,
+        humanize,
+        voicingStyle,
+        chordRhythmId,
+        bassStyle,
+        drumStyle,
+        progression: progression.map((p) => ({ token: p.token, beats: p.beats })),
+      },
+    });
+  };
+
+  /** One-click 9-section Full Song Template using the current Key, Scale, Style/Genre, and BPM. */
+  const handleBuildFullSongTemplate = () => {
+    if (!onGenerateFullSongTemplate) return;
+    stopPlayback();
+    onGenerateFullSongTemplate({
+      keyRootPc,
+      scaleId,
+      styleId,
+      genrePresetId: activeGenrePresetId,
+      bpm,
+      extension,
+      seed,
+      swing,
+      verseTokens: progression.length >= 4 ? progression.slice(0, 4).map((p) => p.token) : undefined,
+      instruments: {
+        chords: parts.chords.instrument,
+        arp: parts.arp.instrument,
+        bass: parts.bass.instrument,
+        drums: parts.drums.instrument,
+      },
+    });
+  };
+
+  const handleTriggerFullSongDemo = () => {
+    if (!onLoadFullSongDemo) return;
+    stopPlayback();
+    onLoadFullSongDemo();
+  };
+
   const setPart = (id: PartId, patch: Partial<PartState>) =>
     setParts((prev) => ({ ...prev, [id]: { ...prev[id], ...patch } }));
+
+  const togglePartLock = (id: PartId) =>
+    setPartLocks((prev) => ({ ...prev, [id]: !prev[id] }));
+
+  /** Applies a coordinated genre preset without changing user tempo or chord progression. */
+  const handleSelectGenrePreset = (preset: GenrePreset) => {
+    const next = applyGenrePreset(
+      {
+        voicingStyle,
+        chordRhythmId,
+        arpPatternId,
+        bassStyle,
+        drumStyle,
+        drumFills,
+        drumKit: parts.drums.instrument as DrumInstrumentId,
+        swing,
+      },
+      preset,
+      partLocks,
+    );
+    setActiveGenrePresetId(preset.id);
+    setVoicingStyle(next.voicingStyle);
+    setChordRhythmId(next.chordRhythmId);
+    setArpPatternId(next.arpPatternId);
+    setArpGate(null);
+    setArpOctaves(null);
+    setBassStyle(next.bassStyle);
+    setDrumStyle(next.drumStyle);
+    setDrumFills(next.drumFills);
+    setSwing(next.swing);
+    if (!partLocks.drums) {
+      setPart('drums', { instrument: next.drumKit });
+    }
+    const lockedList = PART_IDS.filter((id) => partLocks[id]).map((id) => PART_LABEL[id]);
+    onNotify(
+      lockedList.length > 0
+        ? `Applied ${preset.name} (kept ${lockedList.join(', ')} locked; tempo & chords preserved)`
+        : `Applied ${preset.name} arrangement (tempo & chords preserved)`,
+      'success',
+    );
+  };
 
   const arpPattern = getArpPattern(arpPatternId);
   const filteredArpPatterns = useMemo(() => {
@@ -718,6 +940,146 @@ export const HarmonyLabScreen: React.FC<HarmonyLabScreenProps> = ({
             <Download size={13} /> Export MIDI
           </button>
         </div>
+        {onSendToScene && (
+          <div
+            data-testid="harmony-send-to-scene-bar"
+            className="flex flex-wrap items-center gap-2 pt-2 border-t border-[#1e2433]"
+          >
+            <span className="text-[11px] font-semibold uppercase tracking-wider text-emerald-300 flex items-center gap-1">
+              <Layers size={12} /> Send to Scene
+            </span>
+            <div className="inline-flex" role="group" aria-label="Send to Scene mode">
+              {(
+                [
+                  { id: 'new', label: 'New' },
+                  { id: 'replace', label: 'Replace' },
+                  { id: 'duplicate', label: 'Duplicate' },
+                ] as { id: HarmonySendMode; label: string }[]
+              ).map((m) => (
+                <button
+                  key={m.id}
+                  type="button"
+                  data-testid={`harmony-send-mode-${m.id}`}
+                  aria-pressed={sendMode === m.id}
+                  disabled={m.id !== 'new' && flowScenes.length === 0}
+                  onClick={() => setSendMode(m.id)}
+                  className={`${btnCls} rounded-none first:rounded-l last:rounded-r -ml-px first:ml-0 disabled:opacity-40 ${
+                    sendMode === m.id ? 'border-emerald-500 bg-emerald-500/20 text-emerald-200' : ''
+                  }`}
+                >
+                  {m.label}
+                </button>
+              ))}
+            </div>
+            {sendMode !== 'new' && flowScenes.length > 0 && (
+              <select
+                aria-label="Target scene"
+                data-testid="harmony-send-target-scene"
+                value={resolvedTargetSceneId}
+                onChange={(e) => setSendTargetSceneId(e.target.value)}
+                className={selectCls}
+              >
+                {flowScenes.map((sc) => (
+                  <option key={sc.id} value={sc.id}>
+                    {sc.name}
+                  </option>
+                ))}
+              </select>
+            )}
+            {sendMode !== 'replace' && (
+              <input
+                type="text"
+                aria-label="New scene name"
+                data-testid="harmony-send-scene-name"
+                value={sendSceneName}
+                onChange={(e) => setSendSceneName(e.target.value)}
+                placeholder={`${keyName} ${style.name}`}
+                className={`${selectCls} w-36`}
+              />
+            )}
+            <div className="inline-flex items-center gap-1" role="group" aria-label="Parts to send">
+              {PART_IDS.map((pid) => {
+                const active = sendPartsMask[pid] && parts[pid].on;
+                return (
+                  <button
+                    key={pid}
+                    type="button"
+                    data-testid={`harmony-send-part-${pid}`}
+                    aria-pressed={active}
+                    onClick={() =>
+                      setSendPartsMask((prev) => ({ ...prev, [pid]: !prev[pid] }))
+                    }
+                    className={`px-1.5 py-0.5 rounded border text-[10px] font-semibold cursor-pointer transition-colors ${
+                      active
+                        ? 'border-emerald-500/60 bg-emerald-500/15 text-emerald-200'
+                        : 'border-[#222836] bg-[#141824] text-[#7c88a1]'
+                    }`}
+                  >
+                    {PART_LABEL[pid]}
+                  </button>
+                );
+              })}
+            </div>
+            <button
+              type="button"
+              data-testid="harmony-send-to-scene-btn"
+              onClick={handleSendToScene}
+              className="ml-auto inline-flex items-center gap-1 px-3 py-1 rounded bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-semibold cursor-pointer transition-colors"
+            >
+              <Layers size={13} />
+              <span>
+                {sendMode === 'replace'
+                  ? 'Replace Parts in Scene'
+                  : sendMode === 'duplicate'
+                    ? 'Duplicate & Send'
+                    : 'Send to Scene'}
+              </span>
+            </button>
+          </div>
+        )}
+        {(onGenerateFullSongTemplate || onLoadFullSongDemo) && (
+          <div
+            data-testid="harmony-full-song-bar"
+            className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-[#1e2433]"
+          >
+            <div className="flex flex-wrap items-center gap-2 min-w-0">
+              <span className="text-[11px] font-semibold uppercase tracking-wider text-amber-300 flex items-center gap-1 shrink-0">
+                <Sparkles size={12} /> Full Song
+              </span>
+              <span className="text-[11px] text-[#8e9ab0] truncate">
+                Intro → Verse 1 → Pre-Chorus → Chorus → Verse 2 → Bridge → Pre-Chorus → Chorus → Outro · 56 Bars
+              </span>
+            </div>
+            <div className="flex flex-wrap items-center gap-2 shrink-0">
+              {onGenerateFullSongTemplate && (
+                <button
+                  type="button"
+                  data-testid="harmony-full-song-template-btn"
+                  onClick={handleBuildFullSongTemplate}
+                  title={`Generate 9-section 56-bar song in ${keyName} ${SCALES[scaleId]?.name ?? scaleId} (${activeGenrePreset?.name ?? style.name}) @ ${bpm} BPM`}
+                  className="inline-flex items-center gap-1.5 px-3 py-1 rounded bg-amber-500 hover:bg-amber-400 text-slate-950 text-xs font-bold cursor-pointer transition-colors"
+                >
+                  <Sparkles size={13} />
+                  <span>
+                    Full Song Template ({keyName} {activeGenrePreset?.name ?? style.name} · {bpm} BPM)
+                  </span>
+                </button>
+              )}
+              {onLoadFullSongDemo && (
+                <button
+                  type="button"
+                  data-testid="harmony-load-full-demo-btn"
+                  onClick={handleTriggerFullSongDemo}
+                  title="Load Midnight Skyline — a complete 9-section, 56-bar showcase song in F Minor @ 102 BPM"
+                  className="inline-flex items-center gap-1.5 px-3 py-1 rounded bg-violet-600/25 hover:bg-violet-600/40 border border-violet-400/50 text-violet-100 text-xs font-semibold cursor-pointer transition-colors"
+                >
+                  <Play size={12} />
+                  <span>Load Full Demo</span>
+                </button>
+              )}
+            </div>
+          </div>
+        )}
         <p className="text-[11px] text-[#8e9ab0]">
           {style.description} <span className="text-[#5d687e]">· {SCALES[scaleId]?.mood}</span>
         </p>
@@ -861,6 +1223,117 @@ export const HarmonyLabScreen: React.FC<HarmonyLabScreenProps> = ({
             );
           })}
         </div>
+      </div>
+
+      {/* 4b. Coordinated Genre Presets & Attribution */}
+      <div className={panelCls} data-testid="genre-presets-panel">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex flex-wrap items-center gap-2">
+            <span className={headCls}>Genre Presets ({GENRE_PRESETS.length})</span>
+            <span className="text-[11px] text-[#7b879e]">
+              Coordinates parts without changing your tempo or progression
+            </span>
+          </div>
+          <div className="flex flex-wrap items-center gap-1.5">
+            <div className="inline-flex items-center gap-1" role="group" aria-label="Lock individual parts when changing presets">
+              <span className="text-[10px] text-[#6d7a94] mr-0.5">Lock:</span>
+              {PART_IDS.map((id) => {
+                const locked = partLocks[id];
+                return (
+                  <button
+                    key={id}
+                    type="button"
+                    aria-pressed={locked}
+                    aria-label={`Lock ${PART_LABEL[id]} part`}
+                    onClick={() => togglePartLock(id)}
+                    className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded border text-[10px] transition-colors ${
+                      locked
+                        ? 'border-amber-500/70 bg-amber-500/15 text-amber-200'
+                        : 'border-[#222836] bg-[#141824] text-[#8e9ab0] hover:text-white'
+                    }`}
+                  >
+                    {locked ? <Lock size={10} /> : <Unlock size={10} />}
+                    {PART_LABEL[id]}
+                  </button>
+                );
+              })}
+            </div>
+            <button
+              type="button"
+              data-testid="pattern-credits-toggle"
+              aria-expanded={showCredits}
+              onClick={() => setShowCredits((v) => !v)}
+              className={`${btnCls} !py-0.5 !text-[11px] ${pressedCls(showCredits)}`}
+            >
+              <Info size={12} /> Credits ({HARMONY_PATTERN_MANIFEST.length} CC BY)
+            </button>
+          </div>
+        </div>
+        <div className="flex flex-wrap gap-1.5">
+          {GENRE_PRESETS.map((preset) => {
+            const active = activeGenrePresetId === preset.id;
+            return (
+              <button
+                key={preset.id}
+                type="button"
+                data-testid="genre-preset-btn"
+                aria-pressed={active}
+                title={`${preset.description} (Suggested: ${preset.suggestedBpm} BPM)`}
+                onClick={() => handleSelectGenrePreset(preset)}
+                className={`px-2 py-1 rounded border text-xs transition-colors cursor-pointer ${
+                  active
+                    ? 'border-rose-500 bg-rose-500/15 text-rose-200'
+                    : 'border-[#222836] bg-[#141824] text-[#cbd5e1] hover:border-rose-500/50 hover:text-white'
+                }`}
+              >
+                {preset.name}
+              </button>
+            );
+          })}
+        </div>
+        {activeGenrePreset && (
+          <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] text-[#8e9ab0]">
+            <span>{activeGenrePreset.description}</span>
+            {overriddenPresetParts.length > 0 && (
+              <span className="text-amber-300" data-testid="preset-overrides">
+                Overridden: {overriddenPresetParts.map((p) => PART_LABEL[p]).join(', ')}
+              </span>
+            )}
+            {bpm !== activeGenrePreset.suggestedBpm && (
+              <button
+                type="button"
+                data-testid="apply-suggested-bpm"
+                onClick={() => setBpm(activeGenrePreset.suggestedBpm)}
+                className="text-rose-300 hover:text-rose-200 underline underline-offset-2 cursor-pointer"
+              >
+                Set tempo to {activeGenrePreset.suggestedBpm} BPM
+              </button>
+            )}
+          </div>
+        )}
+        {showCredits && (
+          <div
+            data-testid="pattern-credits-drawer"
+            className="mt-1 rounded border border-[#222836] bg-[#0b0d12] p-2.5 flex flex-col gap-2 text-[11px]"
+          >
+            <div className="text-[10px] uppercase tracking-wider text-[#7b879e] font-semibold">
+              Attributed External Pattern Packs ({HARMONY_PATTERN_MANIFEST.length} CC BY 4.0 Patterns)
+            </div>
+            {DATASET_CREDITS.map((credit) => (
+              <div key={credit.id} className="flex flex-col gap-0.5 border-l-2 border-rose-500/40 pl-2">
+                <div className="flex flex-wrap items-center gap-2 text-[#e8ecf4] font-medium">
+                  <span>{credit.dataset}</span>
+                  <span className="text-[10px] text-emerald-300 font-mono">{credit.license}</span>
+                  <span className="text-[10px] text-[#7b879e]">
+                    {credit.patternCount} {credit.part} patterns
+                  </span>
+                </div>
+                <p className="text-[#8e9ab0]">{credit.attribution}</p>
+                <p className="text-[10px] text-[#6d7a94]">Changes: {credit.changes}</p>
+              </div>
+            ))}
+          </div>
+        )}
       </div>
 
       {/* 5. Panels */}
@@ -1083,22 +1556,54 @@ export const HarmonyLabScreen: React.FC<HarmonyLabScreenProps> = ({
         </div>
 
         <div className={panelCls}>
-          <span className={headCls}>Bass</span>
-          <label className={labelCls}>
-            Style
-            <select
-              className={selectCls}
-              value={bassStyle}
-              onChange={(e) => setBassStyle(e.target.value as BassStyle)}
-              aria-label="Bass style"
+          <div className="flex items-center justify-between gap-2">
+            <span className={headCls}>Bass</span>
+            <span className="font-mono text-[10px] text-[#7b879e] tabular-nums">
+              {BASS_STYLES.length} styles
+            </span>
+          </div>
+          <div className="flex items-center gap-1 min-w-0">
+            <label className={`${labelCls} flex-1 min-w-0`}>
+              <span>Style</span>
+              <select
+                className={`${selectCls} flex-1 w-full`}
+                value={bassStyle}
+                onChange={(e) => setBassStyle(e.target.value as BassStyle)}
+                aria-label="Bass style"
+              >
+                {BASS_CATEGORIES.map((category) => (
+                  <optgroup key={category} label={category}>
+                    {BASS_STYLES.filter((b) => b.category === category).map((b) => (
+                      <option key={b.id} value={b.id} title={b.description}>
+                        {b.name}
+                      </option>
+                    ))}
+                  </optgroup>
+                ))}
+              </select>
+            </label>
+            <button
+              type="button"
+              onClick={() => {
+                const others = BASS_STYLES.filter((b) => b.id !== bassStyle);
+                const pick = others[Math.floor(Math.random() * others.length)];
+                if (pick) setBassStyle(pick.id);
+              }}
+              aria-label="Random bass style"
+              title="Random bass style"
+              className={`${btnCls} !px-1.5 !py-1 shrink-0`}
             >
-              {BASS_STYLES.map((b) => (
-                <option key={b.id} value={b.id}>
-                  {b.name}
-                </option>
-              ))}
-            </select>
-          </label>
+              <Dices className="w-3 h-3" />
+            </button>
+          </div>
+          <p className="text-[11px] text-[#8e9ab0]">{activeBassStyle.description}</p>
+          <p className="text-[10px] text-[#5d687e]">
+            {activeBassStyle.loopBeats === 8
+              ? '2-bar chord-aware template preserving phase across chord changes.'
+              : activeBassStyle.declarative
+                ? 'Chord-aware template resolving root, 3rd, 5th, 7th, octave & approaches.'
+                : 'Classic chord-root bass generator.'}
+          </p>
         </div>
 
         <div className={panelCls}>
@@ -1166,6 +1671,10 @@ export const HarmonyLabScreen: React.FC<HarmonyLabScreenProps> = ({
             <p className="text-[10px] text-[#6d7a94]" data-testid="drum-groove-credit">
               {activeDrumStyle.source.attribution} · {activeDrumStyle.source.license} · Native human timing
             </p>
+          ) : activeDrumStyle.stepsPerBeat === 3 ? (
+            <p className="text-[10px] text-[#6d7a94]">12/8 triplet subdivision · Hi-hat choke active.</p>
+          ) : activeDrumStyle.bars === 2 ? (
+            <p className="text-[10px] text-[#6d7a94]">2-bar groove · Follows Swing slider · Hi-hat choke active.</p>
           ) : (
             <p className="text-[10px] text-[#5d687e]">Drums follow the Swing slider in the Arpeggiator.</p>
           )}
@@ -1329,6 +1838,42 @@ export const HarmonyLabScreen: React.FC<HarmonyLabScreenProps> = ({
                       }}
                       aria-label="Random Chords rhythm"
                       title="Random Chords rhythm"
+                      className={`${btnCls} !px-1.5 !py-1 shrink-0`}
+                    >
+                      <Dices className="w-3 h-3" />
+                    </button>
+                  </div>
+                )}
+                {id === 'bass' && (
+                  <div className="flex items-center gap-1 min-w-0">
+                    <label className={`${labelCls} flex-1 min-w-0`}>
+                      <span>Groove</span>
+                      <select
+                        className={`${selectCls} flex-1 w-full`}
+                        value={bassStyle}
+                        onChange={(e) => setBassStyle(e.target.value as BassStyle)}
+                        aria-label="Bass groove pattern"
+                      >
+                        {BASS_CATEGORIES.map((category) => (
+                          <optgroup key={category} label={category}>
+                            {BASS_STYLES.filter((b) => b.category === category).map((b) => (
+                              <option key={b.id} value={b.id} title={b.description}>
+                                {b.name}
+                              </option>
+                            ))}
+                          </optgroup>
+                        ))}
+                      </select>
+                    </label>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const others = BASS_STYLES.filter((b) => b.id !== bassStyle);
+                        const pick = others[Math.floor(Math.random() * others.length)];
+                        if (pick) setBassStyle(pick.id);
+                      }}
+                      aria-label="Random Bass groove"
+                      title="Random Bass groove"
                       className={`${btnCls} !px-1.5 !py-1 shrink-0`}
                     >
                       <Dices className="w-3 h-3" />

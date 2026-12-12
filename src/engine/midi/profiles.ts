@@ -1,0 +1,227 @@
+/**
+ * MIDI controller profiles, pad note maps, and local persistence (PR 02 / Section 4).
+ *
+ * Separates Performance Port (keys, pads, mod, sustain, bend, FX knobs) from
+ * Software Control Port (learned transport actions), and keeps conventional
+ * 16-pad consecutive mapping as a selectable legacy profile.
+ */
+
+export type PadMapPresetId = 'mpk-custom' | 'mpk-stock-a' | 'legacy-16';
+export type BankBMode = 'kit' | 'perform';
+export type KnobPickupMode = 'immediate' | 'pickup';
+
+export type TransportActionId =
+  | 'play'
+  | 'stop'
+  | 'record'
+  | 'overdub'
+  | 'loop'
+  | 'undo'
+  | 'hold';
+
+export const TRANSPORT_ACTION_LABELS: Record<TransportActionId, string> = {
+  play: 'Play / Pause',
+  stop: 'Stop',
+  record: 'Record',
+  overdub: 'Overdub',
+  loop: 'Loop / Mode',
+  undo: 'Undo',
+  hold: 'Hold Scene',
+};
+
+export interface MidiTransportBinding {
+  /** 'note' (0x90) or 'cc' (0xb0) */
+  kind: 'note' | 'cc';
+  /** 1-based MIDI channel (1..16) */
+  channel: number;
+  /** Note number or CC number (0..127) */
+  number: number;
+  /** Optional port name hint (empty = match Software Control Port or any learned port). */
+  portName?: string;
+  /** Whether the user has verified this binding with a real controller press. */
+  verified: boolean;
+}
+
+export interface ControllerProfile {
+  id: string;
+  name: string;
+  /** Performance input port selection ('' = auto-pick first non-control port, '__none__' = disabled). */
+  performancePortId: string;
+  performancePortName: string;
+  /** Software Control input port selection ('' = none selected). */
+  controlPortId: string;
+  controlPortName: string;
+  /** 1-based MIDI channel for keyboard (default 1). */
+  keyChannel: number;
+  /** 1-based MIDI channel for drum/scene pads (default 10). */
+  padChannel: number;
+  /** Preset mapping notes 36..43 (and 44..51 in Kit mode) to pad indices 0..15. */
+  padMapPreset: PadMapPresetId;
+  /** Bank B (notes 44..51) role: 'kit' plays pads 9..16, 'perform' launches scenes 1..7 + Hold. */
+  bankBMode: BankBMode;
+  /** Starting CC for K1..K8 Performance FX knobs (default 20 -> CC20..27). */
+  fxCcStart: number;
+  /** Absolute knob pickup behavior. */
+  pickupMode: KnobPickupMode;
+  /** Learned transport bindings (Software Control Port). */
+  transportBindings: Partial<Record<TransportActionId, MidiTransportBinding>>;
+}
+
+/**
+ * Bank A (notes 36..43) pad index maps (0-based into active bank 0..15).
+ * - mpk-custom: Kick(A01=0), Snare(A03=2), Closed Hat(A05=4), Open Hat(A06=5),
+ *               Clap(A04=3), Rim(A07=6), Low Tom(A09=8), Crash(A12=11)
+ * - mpk-stock-a: A02(1), A03(2), A05(4), A06(5), A04(3), A07(6), A09(8), A12(11)
+ * - legacy-16: consecutive 0..15 for notes 36..51
+ */
+export const BANK_A_CUSTOM_MAP: readonly number[] = [0, 2, 4, 5, 3, 6, 8, 11];
+export const BANK_A_STOCK_MAP: readonly number[] = [1, 2, 4, 5, 3, 6, 8, 11];
+export const BANK_B_KIT_MAP: readonly number[] = [8, 9, 10, 11, 12, 13, 14, 15];
+
+export const BANK_A_LABELS: readonly string[] = [
+  'Kick',
+  'Snare',
+  'Closed Hat',
+  'Open Hat',
+  'Clap',
+  'Rim',
+  'Low Tom',
+  'Crash',
+];
+
+export const BANK_B_PERFORM_LABELS: readonly string[] = [
+  'Intro',
+  'Verse',
+  'Lift',
+  'Chorus',
+  'Bridge',
+  'Final Chorus',
+  'Outro',
+  'Hold On/Off',
+];
+
+export function resolvePadIndexForNote(preset: PadMapPresetId, midiNote: number): number | null {
+  if (midiNote < 36 || midiNote > 51) return null;
+  const offset = midiNote - 36;
+  if (preset === 'legacy-16') return offset;
+  if (offset < 8) {
+    return preset === 'mpk-stock-a' ? BANK_A_STOCK_MAP[offset] : BANK_A_CUSTOM_MAP[offset];
+  }
+  return BANK_B_KIT_MAP[offset - 8];
+}
+
+export function createDefaultControllerProfile(preset: PadMapPresetId = 'legacy-16'): ControllerProfile {
+  return {
+    id: preset === 'legacy-16' ? 'profile-legacy-16' : `profile-${preset}`,
+    name:
+      preset === 'mpk-custom'
+        ? 'MPK mini IV · Custom Perform'
+        : preset === 'mpk-stock-a'
+          ? 'MPK mini IV · Stock A Kit'
+          : 'Standard 16-Pad (Legacy)',
+    performancePortId: '',
+    performancePortName: '',
+    controlPortId: '',
+    controlPortName: '',
+    keyChannel: 1,
+    padChannel: 10,
+    padMapPreset: preset,
+    bankBMode: preset === 'legacy-16' ? 'kit' : 'perform',
+    fxCcStart: 20,
+    pickupMode: 'immediate',
+    transportBindings: {},
+  };
+}
+
+export const BUILTIN_CONTROLLER_PROFILES: readonly ControllerProfile[] = [
+  createDefaultControllerProfile('legacy-16'),
+  createDefaultControllerProfile('mpk-custom'),
+  createDefaultControllerProfile('mpk-stock-a'),
+];
+
+/**
+ * Port selection policy (Section 4):
+ * - Avoid auto-selecting DAW, Plugin, or DIN ports unless explicitly assigned by the user.
+ * - Prefer MIDI Port for performance and Software Control Port for control.
+ */
+export function isExcludedAutoPort(portName: string): boolean {
+  return /\b(daw|plugin|din)\b/i.test(portName);
+}
+
+export function isLikelyControlPort(portName: string): boolean {
+  return /software\s*control|control\s*port|mackie|hui/i.test(portName);
+}
+
+export function autoPickPorts(
+  ports: { id: string; name: string }[],
+  profile: ControllerProfile
+): { performancePortId: string | null; controlPortId: string | null } {
+  const byId = new Map(ports.map((p) => [p.id, p]));
+  const byName = new Map(ports.map((p) => [p.name, p]));
+
+  // Performance port resolution
+  let perfId: string | null = null;
+  if (profile.performancePortId === '__none__') {
+    perfId = null;
+  } else if (profile.performancePortId && byId.has(profile.performancePortId)) {
+    perfId = profile.performancePortId;
+  } else if (profile.performancePortName && byName.has(profile.performancePortName)) {
+    perfId = byName.get(profile.performancePortName)!.id;
+  } else {
+    const candidate = ports.find((p) => !isExcludedAutoPort(p.name) && !isLikelyControlPort(p.name));
+    perfId = candidate?.id ?? null;
+  }
+
+  // Control port resolution (only explicit selection or explicit Software Control port)
+  let ctrlId: string | null = null;
+  if (profile.controlPortId === '__none__') {
+    ctrlId = null;
+  } else if (profile.controlPortId && byId.has(profile.controlPortId)) {
+    ctrlId = profile.controlPortId;
+  } else if (profile.controlPortName && byName.has(profile.controlPortName)) {
+    ctrlId = byName.get(profile.controlPortName)!.id;
+  } else {
+    const candidate = ports.find((p) => isLikelyControlPort(p.name) && p.id !== perfId);
+    ctrlId = candidate?.id ?? null;
+  }
+
+  return { performancePortId: perfId, controlPortId: ctrlId };
+}
+
+const STORAGE_KEY = 'mpc_diy_midi_profile_v1';
+
+export function loadSavedControllerProfile(): ControllerProfile {
+  try {
+    if (typeof localStorage === 'undefined') return createDefaultControllerProfile('legacy-16');
+    const raw = localStorage.getItem(STORAGE_KEY);
+    if (!raw) return createDefaultControllerProfile('legacy-16');
+    const parsed = JSON.parse(raw) as Partial<ControllerProfile>;
+    const base = createDefaultControllerProfile(
+      parsed.padMapPreset === 'mpk-custom' || parsed.padMapPreset === 'mpk-stock-a'
+        ? parsed.padMapPreset
+        : 'legacy-16'
+    );
+    return {
+      ...base,
+      ...parsed,
+      keyChannel: Math.max(1, Math.min(16, Math.round(parsed.keyChannel ?? base.keyChannel))),
+      padChannel: Math.max(1, Math.min(16, Math.round(parsed.padChannel ?? base.padChannel))),
+      bankBMode: parsed.bankBMode === 'perform' ? 'perform' : 'kit',
+      pickupMode: parsed.pickupMode === 'pickup' ? 'pickup' : 'immediate',
+      transportBindings: parsed.transportBindings && typeof parsed.transportBindings === 'object'
+        ? parsed.transportBindings
+        : {},
+    };
+  } catch {
+    return createDefaultControllerProfile('legacy-16');
+  }
+}
+
+export function saveControllerProfile(profile: ControllerProfile): void {
+  try {
+    if (typeof localStorage === 'undefined') return;
+    localStorage.setItem(STORAGE_KEY, JSON.stringify(profile));
+  } catch {
+    // ignore storage failures in private browsing / opaque iframes
+  }
+}

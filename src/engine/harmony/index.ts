@@ -10,3 +10,6 @@ export * from './magentaGrooves';
 export * from './waivopsRhythms';
 export * from './chordRhythms';
 export * from './drums';
+export * from './patternManifest';
+export * from './midiImporter';
+export * from './genrePresets';
