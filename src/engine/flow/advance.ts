@@ -32,6 +32,11 @@ import {
   type PendingSceneLaunch,
   type TransitionReason,
 } from './model';
+import {
+  computeNextLaunchTargetTick,
+  ticksPerBarForSignature,
+  type SceneLaunchQuantize,
+} from '../timeline/musicalTiming';
 
 export interface ResolvedBlockStep {
   blockIndex: number;
@@ -157,11 +162,18 @@ export function computeNextEligibleBarTick(scheduledThroughTick: number): number
  * - Tapping the already-queued target cancels the request.
  * - Tapping a different target replaces it.
  * - Manual launch clears Hold.
+ * - Honors `arrangement.launchQuantize` (default `'1bar'`) and `arrangement.timeSignature` (default `4/4`).
  */
 export function requestSceneLaunch(
   state: FlowRuntimeState,
   arrangement: FlowArrangement,
-  target: { nodeId?: string; sceneId?: string }
+  target: {
+    nodeId?: string;
+    sceneId?: string;
+    quantize?: SceneLaunchQuantize;
+    sceneEndTick?: number;
+  },
+  sequences?: SequencePattern[]
 ): FlowRuntimeState {
   if (state.ended) return state;
 
@@ -178,13 +190,35 @@ export function requestSceneLaunch(
     return { ...state, pendingLaunch: null };
   }
 
-  const targetTick = computeNextEligibleBarTick(state.scheduledThroughTick);
-  const targetBar = Math.floor(targetTick / TICKS_PER_BAR) + 1;
+  const quantize: SceneLaunchQuantize = target.quantize ?? arrangement.launchQuantize ?? '1bar';
+  const barTicks = arrangement.timeSignature
+    ? ticksPerBarForSignature(arrangement.timeSignature)
+    : TICKS_PER_BAR;
+
+  let resolvedSceneEndTick = target.sceneEndTick;
+  if (quantize === 'sceneEnd' && resolvedSceneEndTick === undefined && sequences) {
+    const activeScene = findScene(arrangement, state.currentSceneId);
+    if (activeScene) {
+      const sceneSteps = getSceneDurationSteps(activeScene, sequences);
+      const remainingSteps = Math.max(1, sceneSteps - state.localStep);
+      const candidateEnd = state.globalTick + remainingSteps * TICKS_PER_SIXTEENTH;
+      resolvedSceneEndTick = Math.max(state.scheduledThroughTick, candidateEnd);
+    }
+  }
+
+  const { targetTick, targetBar } = computeNextLaunchTargetTick({
+    scheduledThroughTick: state.scheduledThroughTick,
+    quantize,
+    barTicks,
+    sceneEndTick: resolvedSceneEndTick,
+  });
+
   const pendingLaunch: PendingSceneLaunch = {
     nodeId: node.id,
     sceneId: node.sceneId,
     targetTick,
     targetBar,
+    quantize,
   };
 
   return {

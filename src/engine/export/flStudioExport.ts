@@ -20,7 +20,20 @@ import {
   type MidiPitchBendSpec,
   type MidiTrackSpec,
 } from '../harmony/midiFile';
-import { expandClipNotesToGlobal, type TimelineSession, type TimelineTrack } from '../timeline';
+import {
+  buildMeterBarGrid,
+  expandClipNotesToGlobal,
+  expandTempoMapForMidiExport,
+  formatMeterPosition,
+  formatTimeSignature,
+  normalizeTempoMap,
+  normalizeTimeSignatures,
+  tickSpanToSecondsWithTempoMap,
+  ticksToSecondsWithTempoMap,
+  type TempoChangeEvent,
+  type TimelineSession,
+  type TimelineTrack,
+} from '../timeline';
 import { evaluateAutomationAtTick, type AutomationLane } from '../automation';
 import type { PerformFxValues } from '../performFx';
 import type { PadConfig } from '../sequencerLogic';
@@ -40,6 +53,8 @@ export interface FullSongMidiExportResult {
   musicalTrackCount: number;
   totalTrackCount: number; // musical + conductor
   markerCount: number;
+  tempoChangeCount: number;
+  timeSignatureCount: number;
   totalTicks: number;
   totalBars: number;
   totalNotes: number;
@@ -56,15 +71,21 @@ export interface AlignedStemTiming {
 
 /**
  * Compute shared sample-exact frame geometry so every stem and reference mix
- * starts at sample 0 and ends at the exact same sample frame.
+ * starts at sample 0 and ends at the exact same sample frame (honoring Tempo Map when present).
  */
 export function computeAlignedStemTiming(
   totalTicks: number,
   bpm: number,
   sampleRate = FL_EXPORT_SAMPLE_RATE,
-  tailSec = FL_EXPORT_DEFAULT_TAIL_SEC
+  tailSec = FL_EXPORT_DEFAULT_TAIL_SEC,
+  tempoMap?: TempoChangeEvent[]
 ): AlignedStemTiming {
-  const musicalDurationSec = Math.max(0.25, ticksToSeconds(totalTicks, bpm));
+  const musicalDurationSec = Math.max(
+    0.25,
+    tempoMap && tempoMap.length > 0
+      ? ticksToSecondsWithTempoMap(totalTicks, bpm, tempoMap)
+      : ticksToSeconds(totalTicks, bpm)
+  );
   const safeTail = Math.max(0, tailSec);
   const totalDurationSec = musicalDurationSec + safeTail;
   const totalFrames = Math.ceil(totalDurationSec * sampleRate);
@@ -138,10 +159,27 @@ export function buildFullSongMidiExport(params: {
     text: m.name,
   }));
 
+  const tempoChanges =
+    session.tempoMap && session.tempoMap.length > 0
+      ? expandTempoMapForMidiExport(session.bpm, session.tempoMap, session.totalTicks)
+      : undefined;
+  const normalizedTs = normalizeTimeSignatures(session.timeSignatures);
+  const primaryTs: [number, number] = [normalizedTs[0].numerator, normalizedTs[0].denominator];
+  const timeSignatureChanges =
+    session.timeSignatures && session.timeSignatures.length > 0
+      ? normalizedTs.map((ts) => ({
+          tick: ts.tick,
+          numerator: ts.numerator,
+          denominator: ts.denominator,
+        }))
+      : undefined;
+
   const spec: MidiFileSpec = {
     bpm: session.bpm,
     ppq,
-    timeSignature: [4, 4],
+    timeSignature: primaryTs,
+    tempoChanges,
+    timeSignatureChanges,
     markers,
     endTick: session.totalTicks,
     tracks,
@@ -150,6 +188,7 @@ export function buildFullSongMidiExport(params: {
   const bytes = writeMidiFile(spec);
   const slug = (projectName || 'mpc-session').toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '') || 'mpc-session';
   const filename = `${slug}-${sourceLabel.toLowerCase()}-${Math.round(session.bpm)}bpm-multitrack.mid`;
+  const barGrid = buildMeterBarGrid(session.totalTicks, session.timeSignatures);
 
   return {
     spec,
@@ -159,8 +198,13 @@ export function buildFullSongMidiExport(params: {
     musicalTrackCount: tracks.length,
     totalTrackCount: tracks.length + 1, // + Conductor track
     markerCount: markers.length,
+    tempoChangeCount: tempoChanges ? tempoChanges.length : 1,
+    timeSignatureCount: timeSignatureChanges ? timeSignatureChanges.length : 1,
     totalTicks: session.totalTicks,
-    totalBars: Number((session.totalTicks / TICKS_PER_BAR).toFixed(2)),
+    totalBars:
+      session.timeSignatures && session.timeSignatures.length > 0
+        ? barGrid.length
+        : Number((session.totalTicks / TICKS_PER_BAR).toFixed(2)),
     totalNotes,
   };
 }
@@ -183,18 +227,33 @@ export function buildFlStudioManifest(params: {
     session.totalTicks,
     session.bpm,
     params.sampleRate ?? FL_EXPORT_SAMPLE_RATE,
-    params.tailSec ?? FL_EXPORT_DEFAULT_TAIL_SEC
+    params.tailSec ?? FL_EXPORT_DEFAULT_TAIL_SEC,
+    session.tempoMap
   );
-  const totalBars = Number((session.totalTicks / TICKS_PER_BAR).toFixed(2));
+  const tempoEvents = normalizeTempoMap(session.bpm, session.tempoMap);
+  const tsEvents = normalizeTimeSignatures(session.timeSignatures);
+  const barGrid = buildMeterBarGrid(session.totalTicks, session.timeSignatures);
+  const totalBars =
+    session.timeSignatures && session.timeSignatures.length > 0
+      ? barGrid.length
+      : Number((session.totalTicks / TICKS_PER_BAR).toFixed(2));
   const lanes = (params.automationLanes ?? []).filter((l) => l.enabled && l.points.length > 0);
+  const tempoSummary =
+    tempoEvents.length > 1
+      ? `${tempoEvents[0].bpm} BPM (${tempoEvents.length} tempo points: ${tempoEvents.map((e) => `${e.bpm} BPM${e.curve === 'ramp' ? ' ↗' : ''} @ ${formatMeterPosition(e.tick, tsEvents).label}`).join(', ')})`
+      : `${session.bpm} BPM`;
+  const tsSummary =
+    tsEvents.length > 1
+      ? tsEvents.map((e) => `${formatTimeSignature(e)} @ Bar ${formatMeterPosition(e.tick, tsEvents).bar}`).join(' → ')
+      : formatTimeSignature(tsEvents[0]);
 
   const lines: string[] = [
     `MPC KEY STUDIO — FL STUDIO SESSION MANIFEST`,
     `============================================================`,
     `Project:          ${projectName}`,
     `Export Source:    ${sourceLabel} (${session.name})`,
-    `Tempo:            ${session.bpm} BPM`,
-    `Time Signature:   4/4`,
+    `Tempo:            ${tempoSummary}`,
+    `Time Signature:   ${tsSummary}`,
     `MIDI Resolution:  ${TICKS_PER_QUARTER} PPQ`,
     `Bar Range:        Bar 1 -> Bar ${Number((totalBars + 1).toFixed(2))} (${totalBars} bars / ${session.totalTicks} ticks)`,
     `Sample Rate:      ${timing.sampleRate} Hz (16-bit Stereo PCM WAV)`,
@@ -205,8 +264,8 @@ export function buildFlStudioManifest(params: {
   ];
 
   for (const m of session.sectionMarkers) {
-    const barNum = Number((m.tick / TICKS_PER_BAR + 1).toFixed(2));
-    lines.push(`  Bar ${String(barNum).padEnd(6)} | Tick ${String(m.tick).padEnd(7)} | ${m.name}`);
+    const pos = formatMeterPosition(m.tick, tsEvents);
+    lines.push(`  Bar ${String(pos.bar).padEnd(6)} | Tick ${String(m.tick).padEnd(7)} | ${m.name}`);
   }
 
   lines.push(``);
@@ -280,7 +339,13 @@ export async function renderAlignedWavStems(params: {
   }
 
   const { session, projectName, sourceLabel, masterVolume, automationLanes = [] } = params;
-  const timing = computeAlignedStemTiming(session.totalTicks, session.bpm);
+  const timing = computeAlignedStemTiming(
+    session.totalTicks,
+    session.bpm,
+    FL_EXPORT_SAMPLE_RATE,
+    FL_EXPORT_DEFAULT_TAIL_SEC,
+    session.tempoMap
+  );
   const slug = (projectName || 'mpc-session').toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '') || 'mpc-session';
   const anySolo = session.tracks.some((t) => t.solo);
   const audibleTracks = session.tracks.filter((t) => !t.muted && (!anySolo || t.solo));
@@ -336,6 +401,7 @@ export async function renderAlignedWavStems(params: {
         sendGain.connect(delayNode);
       }
 
+      if (track.kind === 'audio' || track.instrument === 'audio') continue;
       const trackClips = session.clips.filter((c) => c.trackId === track.id && !c.muted);
       const isDrum = track.kind === 'drums' || track.kind === 'pads' || track.midiChannel === 9;
       const drumInst: DrumInstrumentId =
@@ -353,8 +419,11 @@ export async function renderAlignedWavStems(params: {
 
       for (const clip of trackClips) {
         for (const n of expandClipNotesToGlobal(clip)) {
-          const startSec = ticksToSeconds(n.startTick, session.bpm);
-          const durSec = Math.max(0.04, ticksToSeconds(n.durationTicks, session.bpm));
+          const startSec = ticksToSecondsWithTempoMap(n.startTick, session.bpm, session.tempoMap);
+          const durSec = Math.max(
+            0.04,
+            tickSpanToSecondsWithTempoMap(n.startTick, n.startTick + n.durationTicks, session.bpm, session.tempoMap)
+          );
           if (startSec >= timing.totalDurationSec - 0.02) continue;
           const instToUse: InstrumentId = isDrum ? drumInst : melodicInst;
           playNote(ctx, trackGain, instToUse, n.midi, startSec, durSec, n.velocity);

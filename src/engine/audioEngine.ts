@@ -1,6 +1,6 @@
 import { playNote, type Voice } from './harmony/instruments';
 import type { InstrumentId } from './harmony/types';
-import { noteNameToFreq, semitonesToPlaybackRate } from './musicTheory';
+import { midiNumberToNoteName, noteNameToFreq, semitonesToPlaybackRate } from './musicTheory';
 import { DEFAULT_PATCH, sanitizePatch, type SynthPatch } from './patchDesigner';
 import { computeKeygroupGateEnvelope } from './pianoRoll';
 import { getKeygroupSemitoneOffset } from './pitchDetect';
@@ -185,6 +185,21 @@ export class MpcAudioEngine {
   /** Sequencer keygroup notes, kept apart from the live (held key) `keygroupVoices`. */
   private scheduledKeygroupVoices = new Map<ActivePadVoice, { key: string; startAt: number; endAt: number }>();
   private harmonyVoices = new Set<Voice>();
+  private timelineTrackBuses = new Map<
+    string,
+    { gain: GainNode; panner: StereoPannerNode | null; target: 'drum' | 'synth' }
+  >();
+  private activeTimelineAudioSources = new Set<{ source: AudioBufferSourceNode; gain: GainNode }>();
+  private timelineAudioBuffers = new Map<string, AudioBuffer>();
+  private pendingTimelinePcm = new Map<string, { sampleRate: number; channels: Float32Array[] }>();
+  private timelineRecorder: MediaRecorder | null = null;
+  private timelineRecordChunks: Blob[] = [];
+  private timelineRecordStream: MediaStream | null = null;
+  private timelineInputSourceNode: MediaStreamAudioSourceNode | null = null;
+  private timelineInputAnalyser: AnalyserNode | null = null;
+  private timelineInputMeterBuf: Float32Array<ArrayBuffer> | null = null;
+  private timelineMonitorGain: GainNode | null = null;
+  private timelineRecordStartAudioTime = 0;
   private activePadVoices = new Set<ActivePadVoice>();
   private padBuffers = new Map<string, AudioBuffer>();
   /** Decoded PCM waiting for an AudioContext (browsers without the AudioBuffer constructor). */
@@ -608,14 +623,72 @@ export class MpcAudioEngine {
   }
 
   private hydratePendingPadPcm(): void {
-    if (this.pendingPadPcm.size === 0) return;
-    for (const [padId, decoded] of Array.from(this.pendingPadPcm)) {
+    if (this.pendingPadPcm.size > 0) {
+      for (const [padId, decoded] of Array.from(this.pendingPadPcm)) {
+        const buffer = this.buildAudioBuffer(decoded);
+        if (!buffer) continue;
+        this.pendingPadPcm.delete(padId);
+        this.padBuffers.set(padId, buffer);
+        this.clearHtmlPadUris(padId);
+      }
+    }
+    this.hydratePendingTimelinePcm();
+  }
+
+  private hydratePendingTimelinePcm(): void {
+    if (this.pendingTimelinePcm.size === 0) return;
+    for (const [audioId, decoded] of Array.from(this.pendingTimelinePcm)) {
       const buffer = this.buildAudioBuffer(decoded);
       if (!buffer) continue;
-      this.pendingPadPcm.delete(padId);
-      this.padBuffers.set(padId, buffer);
-      this.clearHtmlPadUris(padId);
+      this.pendingTimelinePcm.delete(audioId);
+      this.timelineAudioBuffers.set(audioId, buffer);
     }
+  }
+
+  public setTimelineAudioBuffer(audioId: string, buffer: AudioBuffer): void {
+    this.pendingTimelinePcm.delete(audioId);
+    this.timelineAudioBuffers.set(audioId, buffer);
+  }
+
+  public setTimelineAudioFromPcm(
+    audioId: string,
+    decoded: { sampleRate: number; channels: Float32Array[] }
+  ): AudioBuffer | null {
+    const buffer = this.buildAudioBuffer(decoded);
+    if (buffer) {
+      this.pendingTimelinePcm.delete(audioId);
+      this.timelineAudioBuffers.set(audioId, buffer);
+      return buffer;
+    }
+    this.timelineAudioBuffers.delete(audioId);
+    if (decoded.channels.length > 0 && decoded.sampleRate > 0) {
+      this.pendingTimelinePcm.set(audioId, decoded);
+    }
+    return null;
+  }
+
+  public getTimelineAudioBuffer(audioId: string): AudioBuffer | null {
+    if (this.ctx && this.pendingTimelinePcm.has(audioId)) {
+      this.hydratePendingTimelinePcm();
+    }
+    return this.timelineAudioBuffers.get(audioId) ?? null;
+  }
+
+  public exportTimelineAudioData(audioId: string): PadPcmData | null {
+    const buffer = this.timelineAudioBuffers.get(audioId);
+    if (buffer && buffer.length > 0) {
+      const channels: Float32Array[] = [];
+      for (let ch = 0; ch < buffer.numberOfChannels; ch++) channels.push(buffer.getChannelData(ch));
+      return { sampleRate: buffer.sampleRate, channels };
+    }
+    const pending = this.pendingTimelinePcm.get(audioId);
+    if (pending && pending.channels.length > 0 && pending.sampleRate > 0) return pending;
+    return null;
+  }
+
+  public clearTimelineAudioBuffers(): void {
+    this.timelineAudioBuffers.clear();
+    this.pendingTimelinePcm.clear();
   }
 
   /**
@@ -826,9 +899,12 @@ export class MpcAudioEngine {
       when?: number;
       /** Fixed note length: replaces the one-shot decay and stops the voice when it elapses. */
       gateSec?: number;
+      /** Optional destination AudioNode override (used by per-track timeline buses). */
+      destinationOverride?: AudioNode;
     }
   ): ActivePadVoice | null {
-    if (pad.muted || !this.ctx || !this.drumBus) return null;
+    const destBus = overrides?.destinationOverride ?? this.drumBus;
+    if (pad.muted || !this.ctx || !destBus) return null;
     const rawBuffer = this.ensurePadBuffer(pad);
     if (!rawBuffer) return null;
 
@@ -887,11 +963,11 @@ export class MpcAudioEngine {
       source.connect(filter);
       filter.connect(gain);
       gain.connect(panner);
-      panner.connect(this.drumBus);
+      panner.connect(destBus);
     } else {
       source.connect(filter);
       filter.connect(gain);
-      gain.connect(this.drumBus);
+      gain.connect(destBus);
     }
 
     const voiceRecord: ActivePadVoice = {
@@ -1139,8 +1215,14 @@ export class MpcAudioEngine {
   }
 
   /** Creates and starts one synth voice at audio time `now` with the current patch. */
-  private buildSynthVoice(noteName: string, velocity: number, now: number): ActiveSynthVoice | null {
-    if (!this.ctx || !this.synthBus) return null;
+  private buildSynthVoice(
+    noteName: string,
+    velocity: number,
+    now: number,
+    destinationOverride?: AudioNode
+  ): ActiveSynthVoice | null {
+    const destBus = destinationOverride ?? this.synthBus;
+    if (!this.ctx || !destBus) return null;
     const baseFreq = noteNameToFreq(noteName);
     const bentFreq = baseFreq * semitonesToPlaybackRate(this.pitchBendSemitones);
     const oscType = this.patch.oscillator.type;
@@ -1176,7 +1258,7 @@ export class MpcAudioEngine {
     ampGain.gain.exponentialRampToValueAtTime(sustainGain, now + attack + decay);
 
     filter.connect(ampGain);
-    ampGain.connect(this.synthBus);
+    ampGain.connect(destBus);
 
     const oscillators = detunes.map((cents) => {
       const osc = this.ctx!.createOscillator();
@@ -1190,6 +1272,241 @@ export class MpcAudioEngine {
     });
 
     return { oscillators, filter, ampGain, baseFreq, detunes };
+  }
+
+  /** Get or create a dedicated GainNode + StereoPannerNode channel strip for a multitrack timeline track. */
+  private getOrCreateTimelineTrackBus(
+    trackId: string,
+    isDrum: boolean,
+    gainValue: number,
+    panValue: number
+  ): AudioNode | null {
+    const ctx = this.ctx;
+    const targetBus = isDrum ? this.drumBus : this.synthBus;
+    if (!ctx || !targetBus) return null;
+
+    const desiredTarget: 'drum' | 'synth' = isDrum ? 'drum' : 'synth';
+    let entry = this.timelineTrackBuses.get(trackId);
+    const now = ctx.currentTime;
+
+    if (!entry) {
+      const gain = ctx.createGain();
+      gain.gain.setValueAtTime(Math.max(0, Math.min(1.4, gainValue)), now);
+      let panner: StereoPannerNode | null = null;
+      if (typeof ctx.createStereoPanner === 'function') {
+        panner = ctx.createStereoPanner();
+        panner.pan.setValueAtTime(Math.max(-1, Math.min(1, panValue)), now);
+        gain.connect(panner);
+        panner.connect(targetBus);
+      } else {
+        gain.connect(targetBus);
+      }
+      entry = { gain, panner, target: desiredTarget };
+      this.timelineTrackBuses.set(trackId, entry);
+      return entry.gain;
+    }
+
+    if (entry.target !== desiredTarget) {
+      const tail = entry.panner ?? entry.gain;
+      try {
+        tail.disconnect();
+      } catch (_) {}
+      tail.connect(targetBus);
+      entry.target = desiredTarget;
+    }
+
+    entry.gain.gain.setTargetAtTime(Math.max(0, Math.min(1.4, gainValue)), now, 0.015);
+    if (entry.panner) {
+      entry.panner.pan.setTargetAtTime(Math.max(-1, Math.min(1, panValue)), now, 0.015);
+    }
+    return entry.gain;
+  }
+
+  /**
+   * Real-time update for per-track volume, pan, mute, and solo across all multitrack timeline channels.
+   * Immediately updates sustaining notes without restarting playback.
+   */
+  public syncTimelineTrackMix(
+    tracks: Iterable<{ trackId: string; gain: number; pan: number; audible: boolean; isDrum: boolean }>
+  ): void {
+    if (!this.ctx) return;
+    const now = this.ctx.currentTime;
+    for (const t of tracks) {
+      const entry = this.timelineTrackBuses.get(t.trackId);
+      const effectiveGain = t.audible ? Math.max(0, Math.min(1.4, t.gain)) : 0;
+      const clampedPan = Math.max(-1, Math.min(1, t.pan));
+      if (entry) {
+        entry.gain.gain.setTargetAtTime(effectiveGain, now, 0.015);
+        if (entry.panner) {
+          entry.panner.pan.setTargetAtTime(clampedPan, now, 0.015);
+        }
+      } else {
+        this.getOrCreateTimelineTrackBus(t.trackId, t.isDrum, effectiveGain, clampedPan);
+      }
+    }
+  }
+
+  /**
+   * Schedule one note from the Multitrack Timeline through its track's dedicated Gain + Pan bus,
+   * preserving Harmony Lab instruments, MPC Synth, and MPC Drum Kits.
+   */
+  public scheduleTimelineNote(params: {
+    trackId: string;
+    instrument: InstrumentId | 'synth' | 'kit';
+    isDrum: boolean;
+    midi: number;
+    when: number;
+    durationSec: number;
+    velocity: number;
+    trackGain: number;
+    trackPan: number;
+    pad?: PadConfig | null;
+    voiceId?: string;
+  }): void {
+    const ctx = this.ctx;
+    if (!ctx || ctx.state !== 'running') return;
+
+    const trackDest = this.getOrCreateTimelineTrackBus(
+      params.trackId,
+      params.isDrum,
+      params.trackGain,
+      params.trackPan
+    );
+    if (!trackDest) return;
+
+    const startAt = Math.max(ctx.currentTime, params.when);
+    const gateSec = Math.max(0.03, params.durationSec);
+    const vel = Math.max(0.02, Math.min(1.2, params.velocity));
+
+    if (params.instrument === 'kit') {
+      if (params.pad && !params.pad.muted) {
+        this.triggerPadImmediate(params.pad, vel, {
+          when: startAt,
+          destinationOverride: trackDest,
+        });
+        return;
+      }
+      // Fallback to built-in MPC 808 Harmony drum synthesis when no pad is mapped
+      for (const voice of this.harmonyVoices) {
+        if (voice.endTime <= ctx.currentTime) this.harmonyVoices.delete(voice);
+      }
+      this.harmonyVoices.add(playNote(ctx, trackDest, 'kitMpc808', params.midi, startAt, gateSec, vel));
+      return;
+    }
+
+    if (params.instrument === 'synth') {
+      const noteName = midiNumberToNoteName(params.midi);
+      this.scheduleSynthNote(
+        noteName,
+        vel * 0.72,
+        startAt,
+        gateSec,
+        params.voiceId ?? `tl:${params.trackId}`,
+        trackDest
+      );
+      return;
+    }
+
+    // Harmony Lab melodic instrument or drum kit routed directly into the track's Gain + Pan bus
+    for (const voice of this.harmonyVoices) {
+      if (voice.endTime <= ctx.currentTime) this.harmonyVoices.delete(voice);
+    }
+    this.harmonyVoices.add(playNote(ctx, trackDest, params.instrument, params.midi, startAt, gateSec, vel));
+  }
+
+  /**
+   * Read planar Float32Array PCM channels for a stored timeline audio asset (for
+   * transient detection, WSOLA stretch, and Render & Freeze).
+   */
+  public getTimelineAudioPcm(assetId: string): { sampleRate: number; channels: Float32Array[] } | null {
+    const buffer = this.timelineAudioBuffers.get(assetId);
+    if (buffer) {
+      const channels: Float32Array[] = [];
+      for (let c = 0; c < buffer.numberOfChannels; c++) {
+        channels.push(buffer.getChannelData(c).slice());
+      }
+      return { sampleRate: buffer.sampleRate, channels };
+    }
+    const pending = this.pendingTimelinePcm.get(assetId);
+    if (pending) {
+      return {
+        sampleRate: pending.sampleRate,
+        channels: pending.channels.map((ch) => ch.slice()),
+      };
+    }
+    return null;
+  }
+
+  /**
+   * Schedule an Audio Track comp or loop-warped slice on the Web Audio clock, routed through
+   * the track's Gain + StereoPanner bus with non-destructive fade-in/out & playbackRate support.
+   */
+  public scheduleTimelineAudioSlice(params: {
+    trackId: string;
+    audioAssetId: string;
+    when: number;
+    audioOffsetSec: number;
+    playDurationSec: number;
+    clipGain: number;
+    trackGain: number;
+    trackPan: number;
+    playbackRate?: number;
+    fadeInSec?: number;
+    fadeOutSec?: number;
+  }): void {
+    const ctx = this.ctx;
+    if (!ctx || ctx.state !== 'running') return;
+    const buffer = this.getTimelineAudioBuffer(params.audioAssetId);
+    if (!buffer || buffer.duration <= 0.01) return;
+
+    const rate = Math.max(0.25, Math.min(4.0, params.playbackRate ?? 1.0));
+    const offset = Math.max(0, params.audioOffsetSec);
+    if (offset >= buffer.duration - 0.01) return;
+    const maxRealDurFromBuffer = (buffer.duration - offset) / rate;
+    const dur = Math.min(Math.max(0.02, params.playDurationSec), maxRealDurFromBuffer);
+    if (dur < 0.015) return;
+
+    const trackDest = this.getOrCreateTimelineTrackBus(
+      params.trackId,
+      false,
+      params.trackGain,
+      params.trackPan
+    );
+    if (!trackDest) return;
+
+    const startAt = Math.max(ctx.currentTime, params.when);
+    const src = ctx.createBufferSource();
+    src.buffer = buffer;
+    src.playbackRate.setValueAtTime(rate, startAt);
+
+    const env = ctx.createGain();
+    const targetGain = Math.max(0, Math.min(1.5, params.clipGain));
+    const fadeIn = Math.min(Math.max(0.004, params.fadeInSec ?? 0.006), dur * 0.45);
+    const fadeOut = Math.min(Math.max(0.004, params.fadeOutSec ?? 0.006), dur * 0.45);
+    env.gain.setValueAtTime(0.0001, startAt);
+    env.gain.linearRampToValueAtTime(targetGain, startAt + fadeIn);
+    env.gain.setValueAtTime(targetGain, startAt + Math.max(fadeIn, dur - fadeOut));
+    env.gain.linearRampToValueAtTime(0.0001, startAt + dur);
+
+    src.connect(env);
+    env.connect(trackDest);
+
+    const handle = { source: src, gain: env };
+    this.activeTimelineAudioSources.add(handle);
+    src.onended = () => {
+      this.activeTimelineAudioSources.delete(handle);
+      try {
+        src.disconnect();
+        env.disconnect();
+      } catch (_) {}
+    };
+
+    try {
+      src.start(startAt, offset);
+      src.stop(startAt + dur + 0.015);
+    } catch (_) {
+      this.activeTimelineAudioSources.delete(handle);
+    }
   }
 
   /** Play the original Harmony Lab instrument on the same bus used by its preview. */
@@ -1215,7 +1532,8 @@ export class MpcAudioEngine {
     velocity: number,
     when: number,
     durationSec: number,
-    voiceId?: string
+    voiceId?: string,
+    destinationOverride?: AudioNode
   ): void {
     if (this.htmlAudioFallback || !this.ctx || this.ctx.state !== 'running') {
       this.triggerSynthNoteOn(noteName, velocity, voiceId);
@@ -1239,7 +1557,7 @@ export class MpcAudioEngine {
         .forEach((v) => this.endScheduledVoice(v, startAt, 0.02));
     }
 
-    const voice = this.buildSynthVoice(noteName, velocity, startAt);
+    const voice = this.buildSynthVoice(noteName, velocity, startAt, destinationOverride);
     if (!voice) return;
     const scheduled: ScheduledSynthVoice = { ...voice, voiceId, startAt, endAt: Infinity };
     this.scheduledSynthVoices.add(scheduled);
@@ -1283,6 +1601,14 @@ export class MpcAudioEngine {
     const now = this.ctx.currentTime;
     for (const voice of this.harmonyVoices) voice.stop(now);
     this.harmonyVoices.clear();
+    for (const active of Array.from(this.activeTimelineAudioSources)) {
+      try {
+        active.gain.gain.cancelScheduledValues(0);
+        active.gain.gain.setTargetAtTime(0, now, 0.01);
+        active.source.stop(now + 0.025);
+      } catch (_) {}
+    }
+    this.activeTimelineAudioSources.clear();
     for (const v of Array.from(this.scheduledSynthVoices)) {
       if (v.startAt > now) {
         v.endAt = now;
@@ -1600,6 +1926,240 @@ export class MpcAudioEngine {
     const decoded = await this.ctx.decodeAudioData(arrayBuffer);
     this.padBuffers.set(padId, decoded);
     return decoded;
+  }
+
+  // -------------------------
+  // PR #12 — AUDIO TRACK MICROPHONE INPUT, MONITORING (OFF BY DEFAULT) & RECORDING
+  // -------------------------
+
+  public async enumerateAudioInputs(): Promise<{
+    devices: { deviceId: string; label: string }[];
+    permission: 'prompt' | 'granted' | 'denied' | 'unsupported';
+  }> {
+    if (typeof navigator === 'undefined' || !navigator.mediaDevices?.enumerateDevices) {
+      return { devices: [], permission: 'unsupported' };
+    }
+    try {
+      const list = await navigator.mediaDevices.enumerateDevices();
+      const inputs = list
+        .filter((d) => d.kind === 'audioinput')
+        .map((d, idx) => ({
+          deviceId: d.deviceId,
+          label: d.label?.trim() || `Audio Input ${idx + 1}`,
+        }));
+      const hasLabels = list.some((d) => d.kind === 'audioinput' && d.label.trim().length > 0);
+      return {
+        devices: inputs,
+        permission: hasLabels ? 'granted' : 'prompt',
+      };
+    } catch {
+      return { devices: [], permission: 'denied' };
+    }
+  }
+
+  public async requestMicrophoneAccess(deviceId?: string): Promise<
+    | { ok: true; devices: { deviceId: string; label: string }[]; permission: 'granted' }
+    | { ok: false; permission: 'denied' | 'unsupported'; reason: string }
+  > {
+    if (typeof navigator === 'undefined' || !navigator.mediaDevices?.getUserMedia) {
+      return {
+        ok: false,
+        permission: 'unsupported',
+        reason: 'Microphone access is unavailable in this browser; sequencing and audio import remain fully active.',
+      };
+    }
+    try {
+      const constraints: MediaStreamConstraints = {
+        audio: deviceId ? { deviceId: { ideal: deviceId } } : true,
+      };
+      const stream = await navigator.mediaDevices.getUserMedia(constraints);
+      stream.getTracks().forEach((t) => t.stop());
+      const enumerated = await this.enumerateAudioInputs();
+      return { ok: true, devices: enumerated.devices, permission: 'granted' };
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      const isDenied =
+        /denied|notallowed|permission|notfound|requested device not found/i.test(msg);
+      return {
+        ok: false,
+        permission: isDenied ? 'denied' : 'unsupported',
+        reason: isDenied
+          ? 'Microphone permission denied or no mic detected — sequencing, MIDI, and existing audio playback remain fully functional.'
+          : `Microphone unavailable (${msg}) — sequencing remains fully functional.`,
+      };
+    }
+  }
+
+  public isTimelineAudioRecording(): boolean {
+    return this.timelineRecorder !== null;
+  }
+
+  /**
+   * Starts recording microphone input for an Audio Track.
+   * Monitoring defaults strictly to OFF (`monitor = false`) to prevent feedback loops.
+   */
+  public async startTimelineAudioRecording(options: {
+    deviceId?: string;
+    monitor?: boolean;
+  } = {}): Promise<{ ok: true; startAudioTime: number } | { ok: false; permission: 'denied' | 'unsupported'; reason: string }> {
+    this.init();
+    if (!this.ctx) {
+      return { ok: false, permission: 'unsupported', reason: 'Audio engine could not be initialized.' };
+    }
+    if (typeof navigator === 'undefined' || !navigator.mediaDevices?.getUserMedia || typeof MediaRecorder === 'undefined') {
+      return {
+        ok: false,
+        permission: 'unsupported',
+        reason: 'Live microphone recording is unsupported in this browser; sequencing remains functional.',
+      };
+    }
+    if (this.timelineRecorder) {
+      this.cancelTimelineAudioRecording();
+    }
+
+    let stream: MediaStream;
+    try {
+      const audioConstraints: MediaTrackConstraints = {
+        echoCancellation: false,
+        noiseSuppression: false,
+        autoGainControl: false,
+        ...(options.deviceId ? { deviceId: { ideal: options.deviceId } } : {}),
+      };
+      stream = await navigator.mediaDevices.getUserMedia({ audio: audioConstraints });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      return {
+        ok: false,
+        permission: 'denied',
+        reason: `Microphone access denied or unavailable (${msg}). Sequencing and MIDI remain functional.`,
+      };
+    }
+
+    this.timelineRecordStream = stream;
+    try {
+      const src = this.ctx.createMediaStreamSource(stream);
+      const analyser = this.ctx.createAnalyser();
+      analyser.fftSize = 256;
+      const monGain = this.ctx.createGain();
+      // Monitoring OFF by default unless explicitly opted in
+      monGain.gain.setValueAtTime(options.monitor === true ? 0.85 : 0, this.ctx.currentTime);
+      src.connect(analyser);
+      src.connect(monGain);
+      if (this.masterGain) {
+        monGain.connect(this.masterGain);
+      }
+      this.timelineInputSourceNode = src;
+      this.timelineInputAnalyser = analyser;
+      this.timelineInputMeterBuf = new Float32Array(new ArrayBuffer(analyser.fftSize * 4));
+      this.timelineMonitorGain = monGain;
+    } catch {
+      // Non-fatal if browser restricts MediaStreamSource routing
+    }
+
+    this.timelineRecordChunks = [];
+    const recorder = new MediaRecorder(stream);
+    recorder.ondataavailable = (ev) => {
+      if (ev.data.size > 0) this.timelineRecordChunks.push(ev.data);
+    };
+    this.timelineRecorder = recorder;
+    this.timelineRecordStartAudioTime = this.ctx.currentTime;
+    recorder.start(100);
+    return { ok: true, startAudioTime: this.timelineRecordStartAudioTime };
+  }
+
+  public setTimelineAudioMonitor(enabled: boolean): void {
+    if (!this.ctx || !this.timelineMonitorGain) return;
+    this.timelineMonitorGain.gain.setTargetAtTime(enabled ? 0.85 : 0, this.ctx.currentTime, 0.015);
+  }
+
+  public getAudioInputMeterLevel(): number {
+    if (!this.timelineInputAnalyser || !this.timelineInputMeterBuf) return 0;
+    this.timelineInputAnalyser.getFloatTimeDomainData(this.timelineInputMeterBuf);
+    let sum = 0;
+    for (let i = 0; i < this.timelineInputMeterBuf.length; i++) {
+      const v = this.timelineInputMeterBuf[i];
+      sum += v * v;
+    }
+    return Math.min(1, Math.sqrt(sum / this.timelineInputMeterBuf.length) * 3.5);
+  }
+
+  private cleanupTimelineRecorderNodes(): void {
+    try {
+      this.timelineInputSourceNode?.disconnect();
+      this.timelineInputAnalyser?.disconnect();
+      this.timelineMonitorGain?.disconnect();
+    } catch (_) {}
+    this.timelineInputSourceNode = null;
+    this.timelineInputAnalyser = null;
+    this.timelineInputMeterBuf = null;
+    this.timelineMonitorGain = null;
+    if (this.timelineRecordStream) {
+      this.timelineRecordStream.getTracks().forEach((t) => t.stop());
+      this.timelineRecordStream = null;
+    }
+  }
+
+  public cancelTimelineAudioRecording(): void {
+    const rec = this.timelineRecorder;
+    this.timelineRecorder = null;
+    this.timelineRecordChunks = [];
+    if (rec && rec.state !== 'inactive') {
+      try {
+        rec.stop();
+      } catch (_) {}
+    }
+    this.cleanupTimelineRecorderNodes();
+  }
+
+  public async stopTimelineAudioRecording(): Promise<{
+    audioBuffer: AudioBuffer;
+    recordedSec: number;
+    startAudioTime: number;
+  } | null> {
+    const rec = this.timelineRecorder;
+    if (!rec || !this.ctx) {
+      this.cleanupTimelineRecorderNodes();
+      return null;
+    }
+    this.timelineRecorder = null;
+    const startAudioTime = this.timelineRecordStartAudioTime;
+
+    const blob = await new Promise<Blob>((resolve) => {
+      rec.onstop = () => {
+        const mime = rec.mimeType || 'audio/webm';
+        resolve(new Blob(this.timelineRecordChunks, { type: mime }));
+      };
+      if (rec.state === 'inactive') {
+        resolve(new Blob(this.timelineRecordChunks, { type: rec.mimeType || 'audio/webm' }));
+      } else {
+        rec.stop();
+      }
+    });
+
+    this.timelineRecordChunks = [];
+    this.cleanupTimelineRecorderNodes();
+    if (blob.size === 0) return null;
+
+    const arrayBuffer = await blob.arrayBuffer();
+    const audioBuffer = await this.ctx.decodeAudioData(arrayBuffer);
+    return {
+      audioBuffer,
+      recordedSec: audioBuffer.duration,
+      startAudioTime,
+    };
+  }
+
+  /**
+   * Estimate round-trip recording latency from Web Audio hardware latency hints (clamped 15..200ms).
+   */
+  public measureAudioLatencyHintMs(): number {
+    this.init();
+    if (!this.ctx) return 45;
+    const base = typeof this.ctx.baseLatency === 'number' && Number.isFinite(this.ctx.baseLatency) ? this.ctx.baseLatency : 0.012;
+    const out = typeof this.ctx.outputLatency === 'number' && Number.isFinite(this.ctx.outputLatency) ? this.ctx.outputLatency : 0.02;
+    // Include typical OS capture buffer overhead (~20ms) alongside Web Audio output latency
+    const estMs = Math.round((base + out + 0.02) * 1000);
+    return Math.max(15, Math.min(200, estMs));
   }
 
   // -------------------------

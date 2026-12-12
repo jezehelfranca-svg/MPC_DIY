@@ -27,10 +27,25 @@ export interface MidiTrackSpec {
   pitchBends?: MidiPitchBendSpec[];
 }
 
+export interface MidiTempoSpec {
+  tick: number;
+  bpm: number;
+}
+
+export interface MidiTimeSignatureSpec {
+  tick: number;
+  numerator: number;
+  denominator: number;
+}
+
 export interface MidiFileSpec {
   bpm: number;
   ppq?: number;
   timeSignature?: [number, number];
+  /** Optional conductor tempo map (MIDI Meta Event 0xFF 0x51). */
+  tempoChanges?: MidiTempoSpec[];
+  /** Optional conductor time signature map (MIDI Meta Event 0xFF 0x58). */
+  timeSignatureChanges?: MidiTimeSignatureSpec[];
   /** Optional conductor section markers (MIDI Meta Event 0xFF 0x06). */
   markers?: MidiMarkerSpec[];
   /** Optional shared exact End-of-Track tick applied to conductor & every musical track. */
@@ -79,17 +94,60 @@ export function writeMidiFile(spec: MidiFileSpec): Uint8Array {
     ? Math.max(0, Math.round(spec.endTick))
     : null;
 
-  // Conductor track: track name, tempo, time signature, optional section markers, shared End-of-Track
-  const conductor: number[] = [
-    0x00, ...textMeta(0x03, 'Conductor'),
-    0x00, 0xff, 0x51, 0x03, (tempo >> 16) & 255, (tempo >> 8) & 255, tempo & 255,
-    0x00, 0xff, 0x58, 0x04, num & 255, Math.round(Math.log2(den)) & 255, 24, 8,
-  ];
+  // Conductor track: track name, tempo map (0xFF 0x51), time signatures (0xFF 0x58), section markers (0xFF 0x06), shared End-of-Track
+  const condEvents: { tick: number; order: number; bytes: number[] }[] = [];
+
+  const tempoList =
+    spec.tempoChanges && spec.tempoChanges.length > 0
+      ? [...spec.tempoChanges].sort((a, b) => a.tick - b.tick)
+      : [{ tick: 0, bpm }];
+  if (!tempoList.some((e) => Math.max(0, Math.round(e.tick)) === 0)) {
+    tempoList.unshift({ tick: 0, bpm });
+  }
+  for (const te of tempoList) {
+    const tTick = Math.max(0, Math.round(te.tick));
+    const tBpm = Math.max(1, te.bpm);
+    const mpqn = Math.round(60_000_000 / tBpm);
+    condEvents.push({
+      tick: tTick,
+      order: 0,
+      bytes: [0xff, 0x51, 0x03, (mpqn >> 16) & 255, (mpqn >> 8) & 255, mpqn & 255],
+    });
+  }
+
+  const tsList =
+    spec.timeSignatureChanges && spec.timeSignatureChanges.length > 0
+      ? [...spec.timeSignatureChanges].sort((a, b) => a.tick - b.tick)
+      : [{ tick: 0, numerator: num, denominator: den }];
+  if (!tsList.some((e) => Math.max(0, Math.round(e.tick)) === 0)) {
+    tsList.unshift({ tick: 0, numerator: num, denominator: den });
+  }
+  for (const ts of tsList) {
+    const tsTick = Math.max(0, Math.round(ts.tick));
+    const tsNum = Math.max(1, Math.min(32, Math.round(ts.numerator)));
+    const tsDen = Math.max(1, Math.round(ts.denominator));
+    condEvents.push({
+      tick: tsTick,
+      order: 1,
+      bytes: [0xff, 0x58, 0x04, tsNum & 255, Math.round(Math.log2(tsDen)) & 255, 24, 8],
+    });
+  }
+
+  for (const m of spec.markers ?? []) {
+    condEvents.push({
+      tick: Math.max(0, Math.round(m.tick)),
+      order: 2,
+      bytes: textMeta(0x06, m.text),
+    });
+  }
+
+  condEvents.sort((a, b) => a.tick - b.tick || a.order - b.order);
+
+  const conductor: number[] = [0x00, ...textMeta(0x03, 'Conductor')];
   let condLast = 0;
-  const sortedMarkers = [...(spec.markers ?? [])].sort((a, b) => a.tick - b.tick);
-  for (const m of sortedMarkers) {
-    const t = Math.max(condLast, Math.round(m.tick));
-    conductor.push(...encodeVlq(t - condLast), ...textMeta(0x06, m.text));
+  for (const ev of condEvents) {
+    const t = Math.max(condLast, ev.tick);
+    conductor.push(...encodeVlq(t - condLast), ...ev.bytes);
     condLast = t;
   }
   const condEndDelta = sharedEndTick !== null ? Math.max(0, sharedEndTick - condLast) : 0;

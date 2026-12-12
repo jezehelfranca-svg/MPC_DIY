@@ -40,8 +40,25 @@ import {
   type TransitionRule,
 } from './flow/model';
 import type { TimelineSession } from './timeline/model';
+import { collectReferencedTimelineAudioIds } from './timeline/audioTracks';
+import {
+  normalizeTempoMap,
+  normalizeTimeSignatures,
+  sanitizeTimeSignature,
+  type SceneLaunchQuantize,
+} from './timeline/musicalTiming';
 import type { AutomationLane } from './automation';
 import type { HarmonyNoteClip } from './harmony/sceneBridge';
+
+const LAUNCH_QUANTIZE_VALUES: readonly SceneLaunchQuantize[] = [
+  'immediate',
+  '1/4',
+  '1/2',
+  '1bar',
+  '2bars',
+  '4bars',
+  'sceneEnd',
+];
 
 // ---------------------------------------------------------------------------
 // Types
@@ -113,6 +130,8 @@ export interface ProjectSnapshot {
   patch: SynthPatch;
   mixer: ProjectMixer;
   padAudio?: Record<string, PadAudioSource>; // padId -> audio
+  /** V2 (Release 3): Decoded audio assets referenced by TimelineSession audio tracks & take lanes (keyed by audioAssetId). */
+  timelineAudio?: Record<string, DecodedAudio>;
   savedAt?: Date | string;
   flowArrangement?: FlowArrangement | null;
   takes?: FlowTake[];
@@ -280,6 +299,15 @@ export function serializeProject(input: ProjectSnapshot, options: SerializeOptio
   for (const bank of PAD_BANK_IDS) padBanks[bank] = (input.padBanks[bank] || []).map(toSerializablePad);
 
   const { padAudioRefs, sources } = collectPadAudio(input.padBanks, input.padAudio);
+  const timelineAudioIds = collectReferencedTimelineAudioIds(input.timelineSession);
+  if (input.timelineAudio) {
+    for (const audioId of timelineAudioIds) {
+      const decoded = input.timelineAudio[audioId];
+      if (decoded && decoded.channels.length > 0 && decoded.sampleRate > 0 && !sources.has(audioId)) {
+        sources.set(audioId, { audioId, sampleRate: decoded.sampleRate, channels: decoded.channels });
+      }
+    }
+  }
   const audioAssets: Record<string, SerializedPcmAudio> = {};
   if (includeAudio) {
     for (const [audioId, source] of sources) {
@@ -756,6 +784,19 @@ function deserializeFlowArrangement(
     ? raw.bankBSlots.slice(0, 7).map((id) => (typeof id === 'string' && sceneIds.has(id) ? id : null))
     : undefined;
 
+  const launchQuantize =
+    typeof raw.launchQuantize === 'string' &&
+    (LAUNCH_QUANTIZE_VALUES as readonly string[]).includes(raw.launchQuantize)
+      ? (raw.launchQuantize as SceneLaunchQuantize)
+      : undefined;
+
+  const timeSignature = isObject(raw.timeSignature)
+    ? sanitizeTimeSignature({
+        numerator: typeof raw.timeSignature.numerator === 'number' ? raw.timeSignature.numerator : 4,
+        denominator: raw.timeSignature.denominator as 2 | 4 | 8 | 16,
+      })
+    : undefined;
+
   return {
     enabled: bool(raw.enabled, true),
     startNodeId,
@@ -764,6 +805,8 @@ function deserializeFlowArrangement(
     transitions,
     ...(typeof raw.useAlternateExits === 'boolean' ? { useAlternateExits: raw.useAlternateExits } : {}),
     ...(bankBSlots ? { bankBSlots } : {}),
+    ...(launchQuantize ? { launchQuantize } : {}),
+    ...(timeSignature ? { timeSignature } : {}),
   };
 }
 
@@ -902,10 +945,6 @@ export function deserializeProject(raw: unknown, options: DeserializeOptions = {
       return rest;
     });
   }
-  // Drop assets no pad uses.
-  const used = new Set(Object.values(padAudioRefs));
-  for (const audioId of Object.keys(audioAssets)) if (!used.has(audioId)) delete audioAssets[audioId];
-
   let savedAt = typeof raw.savedAt === 'string' ? raw.savedAt : '';
   if (Number.isNaN(Date.parse(savedAt))) {
     warnings.push('savedAt missing or invalid.');
@@ -916,13 +955,86 @@ export function deserializeProject(raw: unknown, options: DeserializeOptions = {
 
   const flowArrangement = deserializeFlowArrangement(raw.flowArrangement, seqIds, warnings);
   const takes = deserializeFlowTakes(raw.takes, seqIds, warnings);
-  const timelineSession =
+  let timelineSession: TimelineSession | undefined = undefined;
+  if (
     isObject(raw.timelineSession) &&
     Array.isArray(raw.timelineSession.tracks) &&
     Array.isArray(raw.timelineSession.clips) &&
     Array.isArray(raw.timelineSession.sectionMarkers)
-      ? (JSON.parse(JSON.stringify(raw.timelineSession)) as TimelineSession)
-      : undefined;
+  ) {
+    const cloned = JSON.parse(JSON.stringify(raw.timelineSession)) as TimelineSession;
+    const total = Math.max(1920, Math.round(num(cloned.totalTicks, 1920, 1e8, 1920 * 4)));
+    cloned.totalTicks = total;
+    if (typeof cloned.loopEnabled === 'boolean') {
+      cloned.loopEnabled = cloned.loopEnabled;
+    }
+    if (typeof cloned.loopStartTick === 'number' && Number.isFinite(cloned.loopStartTick)) {
+      cloned.loopStartTick = Math.max(0, Math.min(total - 480, Math.round(cloned.loopStartTick)));
+    }
+    if (typeof cloned.loopEndTick === 'number' && Number.isFinite(cloned.loopEndTick)) {
+      const start = cloned.loopStartTick ?? 0;
+      cloned.loopEndTick = Math.max(start + 480, Math.min(total, Math.round(cloned.loopEndTick)));
+    }
+    if (typeof cloned.punchInEnabled === 'boolean') {
+      cloned.punchInEnabled = cloned.punchInEnabled;
+    }
+    if (typeof cloned.punchInTick === 'number' && Number.isFinite(cloned.punchInTick)) {
+      cloned.punchInTick = Math.max(0, Math.min(total - 480, Math.round(cloned.punchInTick)));
+    }
+    if (typeof cloned.punchOutTick === 'number' && Number.isFinite(cloned.punchOutTick)) {
+      const pStart = cloned.punchInTick ?? 0;
+      cloned.punchOutTick = Math.max(pStart + 480, Math.min(total, Math.round(cloned.punchOutTick)));
+    }
+    // Validate audio track take lanes & clamp latency offsets cleanly
+    for (const trk of cloned.tracks) {
+      if (typeof trk.latencyOffsetMs === 'number') {
+        trk.latencyOffsetMs = Math.max(0, Math.min(250, Math.round(trk.latencyOffsetMs)));
+      }
+      if (Array.isArray(trk.takeLanes)) {
+        trk.takeLanes = trk.takeLanes.filter((tk) => {
+          if (!tk || typeof tk.audioAssetId !== 'string' || !tk.audioAssetId) return false;
+          if (!available.has(tk.audioAssetId)) {
+            warnings.push(`audio track "${trk.name}": take "${tk.name}" audio asset "${tk.audioAssetId}" is missing.`);
+            return false;
+          }
+          if (tk.loopEdit && isObject(tk.loopEdit)) {
+            tk.loopEdit.sourceBpm = num(tk.loopEdit.sourceBpm, 40, 240, 120);
+            tk.loopEdit.barsCount = Math.max(1, Math.min(32, Math.round(num(tk.loopEdit.barsCount, 1, 32, 4))));
+            tk.loopEdit.loopRepeats = Math.max(1, Math.min(16, Math.round(num(tk.loopEdit.loopRepeats, 1, 16, 1))));
+            if (
+              tk.loopEdit.frozen &&
+              (!tk.loopEdit.frozenAudioAssetId || !available.has(tk.loopEdit.frozenAudioAssetId))
+            ) {
+              warnings.push(
+                `audio track "${trk.name}": take "${tk.name}" frozen audio asset missing; reverted to live source audio.`
+              );
+              tk.loopEdit.frozen = false;
+              delete tk.loopEdit.frozenAudioAssetId;
+            }
+          }
+          return true;
+        });
+      }
+    }
+    if (Array.isArray(cloned.tempoMap) && cloned.tempoMap.length > 0) {
+      cloned.tempoMap = normalizeTempoMap(cloned.bpm, cloned.tempoMap);
+    } else {
+      delete cloned.tempoMap;
+    }
+    if (Array.isArray(cloned.timeSignatures) && cloned.timeSignatures.length > 0) {
+      cloned.timeSignatures = normalizeTimeSignatures(cloned.timeSignatures);
+    } else {
+      delete cloned.timeSignatures;
+    }
+    timelineSession = cloned;
+  }
+
+  // Drop audioAssets that neither pads nor timeline audio tracks reference.
+  const used = new Set<string>([
+    ...Object.values(padAudioRefs),
+    ...collectReferencedTimelineAudioIds(timelineSession),
+  ]);
+  for (const audioId of Object.keys(audioAssets)) if (!used.has(audioId)) delete audioAssets[audioId];
   const automationLanes: AutomationLane[] | undefined =
     Array.isArray(raw.automationLanes)
       ? (raw.automationLanes as unknown[])
@@ -1138,6 +1250,14 @@ export async function saveProjectToStorage(
   try {
     doc = serializeProject(input, { includeAudio: false });
     sources = collectPadAudio(input.padBanks, input.padAudio).sources;
+    if (input.timelineAudio) {
+      for (const audioId of collectReferencedTimelineAudioIds(input.timelineSession)) {
+        const decoded = input.timelineAudio[audioId];
+        if (decoded && decoded.channels.length > 0 && decoded.sampleRate > 0 && !sources.has(audioId)) {
+          sources.set(audioId, { audioId, sampleRate: decoded.sampleRate, channels: decoded.channels });
+        }
+      }
+    }
   } catch (err) {
     return { ok: false, reason: `Could not serialize project: ${errorText(err)}` };
   }
@@ -1232,8 +1352,18 @@ export async function loadProjectFromStorage(options: StorageOptions = {}): Prom
           const audio: Record<string, DecodedAudio> = {};
           const corrupt: string[] = [];
           setResult({ doc, audio, corrupt });
-          if (!isObject(doc) || !isObject(doc.padAudioRefs)) return;
-          const ids = new Set(Object.values(doc.padAudioRefs).filter((id): id is string => typeof id === 'string'));
+          if (!isObject(doc)) return;
+          const ids = new Set<string>();
+          if (isObject(doc.padAudioRefs)) {
+            for (const id of Object.values(doc.padAudioRefs)) {
+              if (typeof id === 'string' && id) ids.add(id);
+            }
+          }
+          if (isObject(doc.timelineSession)) {
+            for (const id of collectReferencedTimelineAudioIds(doc.timelineSession as unknown as TimelineSession)) {
+              ids.add(id);
+            }
+          }
           const audioStore = tx.objectStore(AUDIO_STORE);
           for (const audioId of ids) {
             try {
@@ -1258,9 +1388,14 @@ export async function loadProjectFromStorage(options: StorageOptions = {}): Prom
     const parsed = deserializeProject(doc, { availableAudioIds: Object.keys(audio) });
     if (!parsed.ok) return { ok: false, reason: parsed.error };
     const warnings = [...corrupt.map((id) => `stored audio "${id}" is corrupt; ignored.`), ...parsed.warnings];
-    const used = new Set(Object.values(parsed.project.padAudioRefs));
+    const used = new Set<string>([
+      ...Object.values(parsed.project.padAudioRefs),
+      ...collectReferencedTimelineAudioIds(parsed.project.timelineSession),
+    ]);
     const usedAudio: Record<string, DecodedAudio> = {};
-    for (const id of used) usedAudio[id] = audio[id];
+    for (const id of used) {
+      if (audio[id]) usedAudio[id] = audio[id];
+    }
     return { ok: true, project: parsed.project, audio: usedAudio, warnings };
   } finally {
     db.close();

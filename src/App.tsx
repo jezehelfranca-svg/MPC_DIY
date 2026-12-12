@@ -131,16 +131,39 @@ import {
   type FullSongTemplateOptions,
 } from './engine/harmony/fullSongTemplate';
 import {
+  advanceTimelineWindow,
+  appendAudioTakeToTrack,
+  collectAudioPlaybackSlicesInWindow,
+  collectReferencedTimelineAudioIds,
+  collectTimelineEventsInWindow,
   commitMidiOverdubToSession,
+  compensateRecordingLatency,
+  computeWaveformPeaks,
+  createDefaultLoopEditConfig,
   createMidiOverdubBuffer,
   createTimelineFromSpans,
   createTimelineFromTake,
+  DEFAULT_RECORDING_LATENCY_MS,
+  detectTransients,
+  freezeTakeLoopAudio,
+  pauseTimelineCursor,
   recordMidiOverdubEvent,
+  renderLoopEditPcm,
+  resolveEffectiveTrackMixMap,
+  resolvePunchWindow,
+  resolveTimelineFxAutomationAtTick,
+  secondsToTicks,
+  startOrResumeTimelineCursor,
+  stopTimelineCursor,
+  synthesizeFourBarDrumLoop,
+  synthesizeVocalTestPhrase,
+  updateTakeLoopEdit,
   updateTimelineTrack,
   type MidiOverdubBuffer,
   type TimelineSession,
   type TimelineTrack,
 } from './engine/timeline';
+import type { AudioInputDeviceOption, AudioPermissionState } from './components/AudioTrackCompPanel';
 import {
   clearAutomationLane,
   createKnobPickupState,
@@ -170,7 +193,10 @@ import {
   renameTake,
   requestSceneLaunch,
   startTakeCapture,
+  TICKS_PER_BAR,
+  TICKS_PER_QUARTER,
   TICKS_PER_SIXTEENTH,
+  ticksToSeconds,
   toggleFlowHold,
   type FlowArrangement,
   type FlowRuntimeState,
@@ -264,8 +290,20 @@ function collectPadAudioSources(padBanks: Record<PadBankId, PadConfig[]>): Recor
   return out;
 }
 
+function collectTimelineAudioSources(
+  session: TimelineSession | null | undefined
+): Record<string, DecodedAudio> {
+  const out: Record<string, DecodedAudio> = {};
+  if (!session) return out;
+  for (const audioId of collectReferencedTimelineAudioIds(session)) {
+    const data = mpcAudio.exportTimelineAudioData(audioId);
+    if (data) out[audioId] = data;
+  }
+  return out;
+}
+
 /** Latest live project state (without audio, which is read from the engine on demand). */
-let latestProjectState: Omit<ProjectSnapshot, 'padAudio' | 'savedAt'> | null = null;
+let latestProjectState: Omit<ProjectSnapshot, 'padAudio' | 'timelineAudio' | 'savedAt'> | null = null;
 
 /** Latest serializable project, with embedded audio, or null before the first render committed. */
 export function getLatestProjectSnapshot(): MpcProjectV1 | null {
@@ -273,6 +311,7 @@ export function getLatestProjectSnapshot(): MpcProjectV1 | null {
   return serializeProject({
     ...latestProjectState,
     padAudio: collectPadAudioSources(latestProjectState.padBanks),
+    timelineAudio: collectTimelineAudioSources(latestProjectState.timelineSession),
     savedAt: new Date(),
   });
 }
@@ -556,6 +595,7 @@ export default function App() {
   // Release 2: Multitrack Arrangement Timeline, MIDI Overdub, Automation & FL Studio Export
   const [timelineSession, setTimelineSession] = useState<TimelineSession | null>(null);
   const [timelinePlayheadTick, setTimelinePlayheadTick] = useState(0);
+  const [isTimelinePaused, setIsTimelinePaused] = useState(false);
   const [isOverdubRecording, setIsOverdubRecording] = useState(false);
   const [automationMode, setAutomationMode] = useState<AutomationMode>('read');
   const [automationLanes, setAutomationLanes] = useState<AutomationLane[]>([]);
@@ -566,6 +606,9 @@ export default function App() {
   timelineSessionRef.current = timelineSession;
   const timelinePlayheadTickRef = useRef(timelinePlayheadTick);
   timelinePlayheadTickRef.current = timelinePlayheadTick;
+  const isTimelinePausedRef = useRef(isTimelinePaused);
+  isTimelinePausedRef.current = isTimelinePaused;
+  const timelineResyncRef = useRef(0);
   const isOverdubRecordingRef = useRef(isOverdubRecording);
   isOverdubRecordingRef.current = isOverdubRecording;
   const overdubBufferRef = useRef<MidiOverdubBuffer | null>(null);
@@ -1215,9 +1258,33 @@ export default function App() {
 
   const handleUpdateTimelineSession = useCallback(
     (next: TimelineSession) => {
+      const prev = timelineSessionRef.current;
       timelineSessionRef.current = next;
       setTimelineSession(next);
       commitHistory();
+
+      // Immediately propagate live track mix changes (volume/pan/mute/solo) to audio buses
+      const mixMap = resolveEffectiveTrackMixMap(
+        next,
+        timelinePlayheadTickRef.current,
+        automationLanesRef.current,
+        automationModeRef.current !== 'off'
+      );
+      mpcAudio.syncTimelineTrackMix(mixMap.values());
+
+      // If clips, instruments, or loop settings changed while playing Timeline, immediately resync lookahead
+      if (
+        isPlayingRef.current &&
+        playbackSourceRef.current === 'timeline' &&
+        (!prev ||
+          prev.clips !== next.clips ||
+          prev.loopEnabled !== next.loopEnabled ||
+          prev.loopStartTick !== next.loopStartTick ||
+          prev.loopEndTick !== next.loopEndTick ||
+          prev.tracks.some((t, i) => next.tracks[i]?.instrument !== t.instrument))
+      ) {
+        timelineResyncRef.current += 1;
+      }
     },
     [commitHistory]
   );
@@ -1231,6 +1298,26 @@ export default function App() {
       timelineSessionRef.current = next;
       setTimelineSession(next);
       commitHistory(`mixer-track-${trackId}`, 600);
+
+      const mixMap = resolveEffectiveTrackMixMap(
+        next,
+        timelinePlayheadTickRef.current,
+        automationLanesRef.current,
+        automationModeRef.current !== 'off'
+      );
+      mpcAudio.syncTimelineTrackMix(mixMap.values());
+
+      if (patchTrack.monitor !== undefined && isAudioRecordingRef.current && audioRecordingTrackIdRef.current === trackId) {
+        mpcAudio.setTimelineAudioMonitor(Boolean(patchTrack.monitor));
+      }
+
+      if (
+        patchTrack.instrument !== undefined &&
+        isPlayingRef.current &&
+        playbackSourceRef.current === 'timeline'
+      ) {
+        timelineResyncRef.current += 1;
+      }
 
       if (automationModeRef.current === 'touch' && track) {
         const tick = timelinePlayheadTickRef.current;
@@ -1303,13 +1390,409 @@ export default function App() {
     [commitHistory]
   );
 
+  // ── PR #12 (Release 3): Audio Tracks, Mic Input, Latency Calibration, Punch-In & Comping ──
+  const [audioDevices, setAudioDevices] = useState<AudioInputDeviceOption[]>([]);
+  const [audioPermission, setAudioPermission] = useState<AudioPermissionState>('prompt');
+  const [audioPermissionNotice, setAudioPermissionNotice] = useState<string | null>(null);
+  const [isAudioRecording, setIsAudioRecording] = useState<boolean>(false);
+  const [audioRecordingTrackId, setAudioRecordingTrackId] = useState<string | null>(null);
+  const [audioInputLevel, setAudioInputLevel] = useState<number>(0);
+
+  const isAudioRecordingRef = useRef<boolean>(false);
+  const audioRecordingTrackIdRef = useRef<string | null>(null);
+  const audioRecordStartTickRef = useRef<number>(0);
+
+  useEffect(() => {
+    let active = true;
+    const refreshDevices = async () => {
+      const info = await mpcAudio.enumerateAudioInputs();
+      if (!active) return;
+      setAudioDevices(info.devices);
+      setAudioPermission((prev) => (prev === 'denied' ? 'denied' : info.permission));
+    };
+    void refreshDevices();
+    const md = typeof navigator !== 'undefined' ? navigator.mediaDevices : undefined;
+    const onChange = () => void refreshDevices();
+    md?.addEventListener?.('devicechange', onChange);
+    return () => {
+      active = false;
+      md?.removeEventListener?.('devicechange', onChange);
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!isAudioRecording) {
+      setAudioInputLevel(0);
+      return;
+    }
+    const id = window.setInterval(() => {
+      setAudioInputLevel(mpcAudio.getAudioInputMeterLevel());
+    }, 60);
+    return () => window.clearInterval(id);
+  }, [isAudioRecording]);
+
+  const handleRequestMicPermission = useCallback(
+    async (deviceId?: string) => {
+      const res = await mpcAudio.requestMicrophoneAccess(deviceId);
+      if (res.ok) {
+        setAudioDevices(res.devices);
+        setAudioPermission('granted');
+        setAudioPermissionNotice(null);
+        notify('Microphone access granted — input monitoring stays OFF by default to prevent feedback.', 'success');
+      } else {
+        setAudioPermission(res.permission);
+        setAudioPermissionNotice(res.reason);
+        notify(res.reason, 'info');
+      }
+    },
+    [notify]
+  );
+
+  const commitRecordedAudioBufferToTrack = useCallback(
+    (
+      trackId: string,
+      rawChannels: Float32Array[],
+      sampleRate: number,
+      startTick: number,
+      labelOverride?: string
+    ) => {
+      const session = timelineSessionRef.current;
+      if (!session) return;
+      const track = session.tracks.find((t) => t.id === trackId);
+      if (!track) return;
+
+      const latencyMs = track.latencyOffsetMs ?? DEFAULT_RECORDING_LATENCY_MS;
+      const compensated = compensateRecordingLatency(rawChannels, sampleRate, latencyMs);
+      const frames = compensated[0]?.length ?? 0;
+      if (frames <= 0) return;
+
+      const durationSec = frames / sampleRate;
+      const audioAssetId = createUniqueId('aud-tl');
+      mpcAudio.setTimelineAudioFromPcm(audioAssetId, { sampleRate, channels: compensated });
+
+      const activeBpm = Math.max(40, Math.min(240, bpmRef.current || session.bpm));
+      const punch = resolvePunchWindow(session);
+      const rawLengthTicks = Math.max(TICKS_PER_QUARTER, secondsToTicks(durationSec, activeBpm));
+      const lengthTicks = punch.enabled
+        ? Math.min(rawLengthTicks, Math.max(TICKS_PER_QUARTER, punch.endTick - startTick))
+        : rawLengthTicks;
+
+      const peaks = computeWaveformPeaks(compensated, 64);
+      const res = appendAudioTakeToTrack(session, trackId, {
+        name: labelOverride,
+        audioAssetId,
+        startTick,
+        lengthTicks,
+        durationSec,
+        sampleRate,
+        channels: compensated.length,
+        latencyCompMs: latencyMs,
+        waveformPeaks: peaks,
+      });
+      timelineSessionRef.current = res.session;
+      setTimelineSession(res.session);
+      commitHistory();
+      if (isPlayingRef.current && playbackSourceRef.current === 'timeline') {
+        timelineResyncRef.current += 1;
+      }
+      notify(
+        `Captured ${res.take.name} on "${track.name}" (${durationSec.toFixed(1)}s, -${latencyMs}ms latency comp).`,
+        'success'
+      );
+    },
+    [commitHistory, notify]
+  );
+
+  const finalizeLiveAudioRecordingRef = useRef<() => Promise<void>>(async () => {});
+  finalizeLiveAudioRecordingRef.current = async () => {
+    const trackId = audioRecordingTrackIdRef.current;
+    isAudioRecordingRef.current = false;
+    audioRecordingTrackIdRef.current = null;
+    setIsAudioRecording(false);
+    setAudioRecordingTrackId(null);
+
+    if (!trackId) {
+      mpcAudio.cancelTimelineAudioRecording();
+      return;
+    }
+    try {
+      const captured = await mpcAudio.stopTimelineAudioRecording();
+      if (!captured) return;
+      const channels: Float32Array[] = [];
+      for (let ch = 0; ch < captured.audioBuffer.numberOfChannels; ch++) {
+        channels.push(captured.audioBuffer.getChannelData(ch).slice());
+      }
+      commitRecordedAudioBufferToTrack(
+        trackId,
+        channels,
+        captured.audioBuffer.sampleRate,
+        audioRecordStartTickRef.current
+      );
+    } catch (err) {
+      notify(
+        `Audio recording stop failed: ${err instanceof Error ? err.message : String(err)}`,
+        'error'
+      );
+    }
+  };
+
+  const handleToggleAudioRecord = useCallback(
+    async (trackId: string) => {
+      if (isAudioRecordingRef.current) {
+        await finalizeLiveAudioRecordingRef.current();
+        return;
+      }
+      const session = timelineSessionRef.current;
+      if (!session) return;
+      const track = session.tracks.find((t) => t.id === trackId);
+      if (!track) return;
+
+      ensureAudioReady();
+      const punch = resolvePunchWindow(session);
+      const startTick = punch.enabled
+        ? punch.startTick
+        : Math.max(0, Math.round(timelinePlayheadTickRef.current));
+
+      const started = await mpcAudio.startTimelineAudioRecording({
+        deviceId: track.audioInputDeviceId || undefined,
+        monitor: Boolean(track.monitor),
+      });
+      if (!started.ok) {
+        setAudioPermission(started.permission);
+        setAudioPermissionNotice(started.reason);
+        notify(started.reason, 'info');
+        return;
+      }
+
+      setAudioPermission('granted');
+      setAudioPermissionNotice(null);
+      audioRecordStartTickRef.current = startTick;
+      audioRecordingTrackIdRef.current = trackId;
+      isAudioRecordingRef.current = true;
+      setAudioRecordingTrackId(trackId);
+      setIsAudioRecording(true);
+
+      // Start timeline playback if not already running so the musician records in sync with the arrangement
+      if (!isPlayingRef.current || playbackSourceRef.current !== 'timeline') {
+        timelinePlayheadTickRef.current = startTick;
+        setTimelinePlayheadTick(startTick);
+        playbackSourceRef.current = 'timeline';
+        setPlaybackSource('timeline');
+        isTimelinePausedRef.current = false;
+        setIsTimelinePaused(false);
+        setIsPlaying(true);
+        setTransportRun((n) => n + 1);
+      }
+      notify(
+        `Recording audio on "${track.name}" (Monitor ${track.monitor ? 'ON' : 'OFF'}${punch.enabled ? `, Punch Bar ${Math.floor(punch.startTick / TICKS_PER_BAR) + 1}→${Math.ceil(punch.endTick / TICKS_PER_BAR) + 1}` : ''}).`,
+        'info'
+      );
+    },
+    [ensureAudioReady, notify]
+  );
+
+  const handleRecordTestTake = useCallback(
+    (trackId: string) => {
+      const session = timelineSessionRef.current;
+      if (!session) return;
+      const track = session.tracks.find((t) => t.id === trackId);
+      if (!track) return;
+
+      ensureAudioReady();
+      const activeBpm = Math.max(40, Math.min(240, bpmRef.current || session.bpm));
+      const punch = resolvePunchWindow(session);
+      const startTick = punch.enabled
+        ? punch.startTick
+        : Math.floor(Math.max(0, timelinePlayheadTickRef.current) / TICKS_PER_BAR) * TICKS_PER_BAR;
+      const targetTicks = punch.enabled
+        ? Math.max(TICKS_PER_BAR, punch.endTick - punch.startTick)
+        : Math.min(TICKS_PER_BAR * 4, Math.max(TICKS_PER_BAR, session.totalTicks - startTick));
+
+      const latencyMs = track.latencyOffsetMs ?? DEFAULT_RECORDING_LATENCY_MS;
+      const targetSec = ticksToSeconds(targetTicks, activeBpm);
+      const variant = (track.takeLanes?.length ?? 0) + 1;
+      const sampleRate = mpcAudio.ctx?.sampleRate ?? 44100;
+      // Add leading latency lead-in so latency compensation trims it accurately back to exact phrase length
+      const synth = synthesizeVocalTestPhrase(sampleRate, targetSec + latencyMs / 1000, variant);
+      commitRecordedAudioBufferToTrack(trackId, synth.channels, synth.sampleRate, startTick);
+    },
+    [commitRecordedAudioBufferToTrack, ensureAudioReady]
+  );
+
+  const handleImportAudioFile = useCallback(
+    async (trackId: string, file: File) => {
+      const session = timelineSessionRef.current;
+      if (!session) return;
+      ensureAudioReady();
+      if (!mpcAudio.ctx) {
+        notify('Audio engine not ready yet — click Enable Audio first.', 'info');
+        return;
+      }
+      try {
+        const arr = await file.arrayBuffer();
+        const decoded = await mpcAudio.ctx.decodeAudioData(arr);
+        const channels: Float32Array[] = [];
+        for (let ch = 0; ch < decoded.numberOfChannels; ch++) {
+          channels.push(decoded.getChannelData(ch).slice());
+        }
+        const punch = resolvePunchWindow(session);
+        const startTick = punch.enabled
+          ? punch.startTick
+          : Math.floor(Math.max(0, timelinePlayheadTickRef.current) / TICKS_PER_BAR) * TICKS_PER_BAR;
+        const cleanName = file.name.replace(/\.[^.]+$/, '').slice(0, 32) || undefined;
+        commitRecordedAudioBufferToTrack(trackId, channels, decoded.sampleRate, startTick, cleanName);
+      } catch (err) {
+        notify(
+          `Could not decode audio file "${file.name}": ${err instanceof Error ? err.message : String(err)}`,
+          'error'
+        );
+      }
+    },
+    [commitRecordedAudioBufferToTrack, ensureAudioReady, notify]
+  );
+
+  const handleAutoCalibrateLatency = useCallback(
+    (trackId: string) => {
+      const measuredMs = mpcAudio.measureAudioLatencyHintMs();
+      handleUpdateTimelineTrack(trackId, { latencyOffsetMs: measuredMs });
+      notify(`Calibrated audio input latency compensation to ${measuredMs} ms.`, 'success');
+    },
+    [handleUpdateTimelineTrack, notify]
+  );
+
+  const handleLoadDemoLoop = useCallback(
+    (trackId: string) => {
+      const session = timelineSessionRef.current;
+      if (!session) return;
+      const track = session.tracks.find((t) => t.id === trackId);
+      if (!track) return;
+
+      ensureAudioReady();
+      const activeBpm = Math.max(40, Math.min(240, bpmRef.current || session.bpm));
+      const sampleRate = mpcAudio.ctx?.sampleRate ?? 44100;
+      const synth = synthesizeFourBarDrumLoop(100, sampleRate);
+      const assetId = createUniqueId('tl-loop');
+      mpcAudio.setTimelineAudioFromPcm(assetId, {
+        sampleRate: synth.sampleRate,
+        channels: synth.channels,
+      });
+
+      const peaks = computeWaveformPeaks(synth.channels, 64);
+      const transients = detectTransients(synth.channels, synth.sampleRate, 0.55);
+      const startTick =
+        Math.floor(Math.max(0, timelinePlayheadTickRef.current) / TICKS_PER_BAR) * TICKS_PER_BAR;
+
+      const { session: withTake, take } = appendAudioTakeToTrack(session, trackId, {
+        name: '4-Bar Break (100 BPM)',
+        audioAssetId: assetId,
+        startTick,
+        lengthTicks: TICKS_PER_BAR * 4,
+        durationSec: synth.durationSec,
+        sampleRate: synth.sampleRate,
+        channels: synth.channels.length,
+        latencyCompMs: 0,
+        waveformPeaks: peaks,
+      });
+
+      const loopCfg = createDefaultLoopEditConfig(synth.durationSec, activeBpm, transients, 4);
+      const finalSession = updateTakeLoopEdit(withTake, trackId, take.id, {
+        ...loopCfg,
+        sourceBpm: 100,
+        barsCount: 4,
+        followProjectTempo: true,
+        stretchMode: 'granular',
+      });
+
+      timelineSessionRef.current = finalSession;
+      setTimelineSession(finalSession);
+      setProjectAudioRev((v) => v + 1);
+      notify(
+        `Loaded 4-bar 100 BPM loop (${transients.length} transients detected) synced to ${Math.round(activeBpm)} BPM.`,
+        'success'
+      );
+    },
+    [ensureAudioReady, notify]
+  );
+
+  const handleFreezeTakeLoop = useCallback(
+    (trackId: string, takeId: string) => {
+      const session = timelineSessionRef.current;
+      if (!session) return;
+      const track = session.tracks.find((t) => t.id === trackId);
+      const take = track?.takeLanes?.find((tk) => tk.id === takeId);
+      if (!track || !take) return;
+
+      const sourcePcm = mpcAudio.getTimelineAudioPcm(take.audioAssetId);
+      if (!sourcePcm) {
+        notify('Source audio buffer is still loading — try again in a moment.', 'info');
+        return;
+      }
+
+      const activeBpm = Math.max(40, Math.min(240, bpmRef.current || session.bpm));
+      const cfg = take.loopEdit ?? createDefaultLoopEditConfig(take.durationSec, activeBpm);
+      const rendered = renderLoopEditPcm(sourcePcm, { ...cfg, enabled: true, bypass: false }, activeBpm);
+
+      const frozenAssetId = createUniqueId('tl-frz');
+      mpcAudio.setTimelineAudioFromPcm(frozenAssetId, {
+        sampleRate: rendered.sampleRate,
+        channels: rendered.channels,
+      });
+
+      const nextSession = freezeTakeLoopAudio(session, trackId, takeId, {
+        frozenAudioAssetId: frozenAssetId,
+        frozenWaveformPeaks: rendered.peaks,
+        frozenAtBpm: activeBpm,
+        frozenDurationSec: rendered.durationSec,
+        lastRenderCpuMs: rendered.renderMs,
+        lastRenderRealtimePercent: rendered.realtimeCpuPercent,
+      });
+
+      timelineSessionRef.current = nextSession;
+      setTimelineSession(nextSession);
+      setProjectAudioRev((v) => v + 1);
+      notify(
+        `Rendered & froze "${take.name}" @ ${Math.round(activeBpm)} BPM in ${rendered.renderMs.toFixed(1)} ms (${rendered.realtimeCpuPercent.toFixed(2)}% RT CPU).`,
+        'success'
+      );
+    },
+    [notify]
+  );
+
+  const handleRedetectTakeTransients = useCallback(
+    (trackId: string, takeId: string, sensitivity: number) => {
+      const session = timelineSessionRef.current;
+      if (!session) return;
+      const track = session.tracks.find((t) => t.id === trackId);
+      const take = track?.takeLanes?.find((tk) => tk.id === takeId);
+      if (!track || !take) return;
+
+      const sourcePcm = mpcAudio.getTimelineAudioPcm(take.audioAssetId);
+      if (!sourcePcm) return;
+
+      const markers = detectTransients(sourcePcm.channels, sourcePcm.sampleRate, sensitivity);
+      const nextSession = updateTakeLoopEdit(session, trackId, takeId, {
+        transientSensitivity: sensitivity,
+        transientMarkersSec: markers,
+      });
+      timelineSessionRef.current = nextSession;
+      setTimelineSession(nextSession);
+      notify(`Detected ${markers.length} transient markers on "${take.name}".`, 'info');
+    },
+    [notify]
+  );
+
   const handleSeekTimelineTick = useCallback((tick: number) => {
-    const safeTick = Math.max(0, Math.round(tick));
-    timelinePlayheadTickRef.current = safeTick;
-    setTimelinePlayheadTick(safeTick);
+    const maxTick = timelineSessionRef.current?.totalTicks;
+    const clamped =
+      typeof maxTick === 'number' && maxTick > 0
+        ? Math.min(maxTick, Math.max(0, Math.round(tick)))
+        : Math.max(0, Math.round(tick));
+    timelinePlayheadTickRef.current = clamped;
+    setTimelinePlayheadTick(clamped);
+    setCurrentStep(Math.floor(clamped / TICKS_PER_SIXTEENTH));
 
     if (automationModeRef.current !== 'off' && automationLanesRef.current.length > 0) {
-      const evaluated = evaluateAllAutomationAtTick(automationLanesRef.current, safeTick);
+      const evaluated = evaluateAllAutomationAtTick(automationLanesRef.current, clamped);
       let nextSession = timelineSessionRef.current;
       let sessionChanged = false;
       for (const [target, val] of Object.entries(evaluated)) {
@@ -1344,9 +1827,19 @@ export default function App() {
         setTimelineSession(nextSession);
       }
     }
+
+    // If actively playing the multitrack timeline, immediately jump the live audio scheduler to the new seek tick
+    if (isPlayingRef.current && playbackSourceRef.current === 'timeline') {
+      mpcAudio.cancelScheduledNotes();
+      setTransportRun((n) => n + 1);
+    }
   }, []);
 
   const getCurrentOverdubTick = useCallback((): number => {
+    // When recording MIDI overdub while playing the multitrack timeline, lock directly to the live playhead clock
+    if (isPlayingRef.current && playbackSourceRef.current === 'timeline') {
+      return Math.max(0, Math.round(timelinePlayheadTickRef.current));
+    }
     const elapsedSec = Math.max(0, (performance.now() - overdubStartWallMsRef.current) / 1000);
     const ticksPerSec = (bpmRef.current / 60) * 480;
     return Math.round((overdubBufferRef.current?.startTick ?? timelinePlayheadTickRef.current) + elapsedSec * ticksPerSec);
@@ -2129,11 +2622,21 @@ export default function App() {
     if (isOverdubRecordingRef.current) handleToggleOverdubRecord();
     setIsPlaying(false);
     setIsRecording(false);
+    setIsTimelinePaused(false);
+    isTimelinePausedRef.current = false;
     setSongModePlaying(false);
     songModePlayingRef.current = false;
     if (playbackSourceRef.current === 'song') {
       playbackSourceRef.current = 'pattern';
       setPlaybackSource('pattern');
+    }
+    if (playbackSourceRef.current === 'timeline') {
+      const resetCursor = stopTimelineCursor(timelineSessionRef.current);
+      timelinePlayheadTickRef.current = resetCursor.playheadTick;
+      setTimelinePlayheadTick(resetCursor.playheadTick);
+      setCurrentStep(Math.floor(resetCursor.playheadTick / TICKS_PER_SIXTEENTH));
+    } else {
+      setCurrentStep(0);
     }
     if (seqTimerRef.current !== null) {
       window.clearInterval(seqTimerRef.current);
@@ -2144,7 +2647,6 @@ export default function App() {
     setFlowRuntime(null);
     stackStepRef.current = 0;
     setStackStep(0);
-    setCurrentStep(0);
     setTakePlayheadTick(0);
   }, [finalizeActiveTakeCapture, handleToggleOverdubRecord, releaseActiveSeqChord]);
 
@@ -2159,7 +2661,9 @@ export default function App() {
       notify('Add at least one sequence block in Song Mode first.', 'info');
       return;
     }
-    if (playbackSourceRef.current === 'flow') stopSequencer();
+    if (playbackSourceRef.current === 'flow' || playbackSourceRef.current === 'timeline') stopSequencer();
+    setIsTimelinePaused(false);
+    isTimelinePausedRef.current = false;
     const firstSeqIdx = sequencesRef.current.findIndex((s) => s.id === blocks[0].seqId);
     const resolvedIdx = firstSeqIdx >= 0 ? firstSeqIdx : 0;
     activeSeqIndexRef.current = resolvedIdx;
@@ -2298,6 +2802,11 @@ export default function App() {
         notify('Start node could not be resolved in Flow graph.', 'error');
         return;
       }
+      if (playbackSourceRef.current === 'timeline' && isPlayingRef.current) {
+        mpcAudio.cancelScheduledNotes();
+      }
+      isTimelinePausedRef.current = false;
+      setIsTimelinePaused(false);
       songModePlayingRef.current = false;
       setSongModePlaying(false);
       playbackSourceRef.current = 'flow';
@@ -2434,7 +2943,9 @@ export default function App() {
       const take = takesRef.current.find((t) => t.id === takeId);
       if (!take) return;
       ensureAudioReady();
-      if (playbackSourceRef.current === 'flow') stopSequencer();
+      if (playbackSourceRef.current === 'flow' || playbackSourceRef.current === 'timeline') stopSequencer();
+      setIsTimelinePaused(false);
+      isTimelinePausedRef.current = false;
       selectedTakeIdRef.current = take.id;
       setSelectedTakeId(take.id);
       songModePlayingRef.current = false;
@@ -2451,6 +2962,89 @@ export default function App() {
     },
     [ensureAudioReady, stopSequencer]
   );
+
+  const handlePlayPauseTimeline = useCallback(() => {
+    ensureAudioReady();
+
+    // Pause if already playing the multitrack timeline — preserves exact playhead tick
+    if (isPlayingRef.current && playbackSourceRef.current === 'timeline') {
+      const paused = pauseTimelineCursor(
+        { status: 'playing', playheadTick: timelinePlayheadTickRef.current },
+        timelinePlayheadTickRef.current
+      );
+      timelinePlayheadTickRef.current = paused.playheadTick;
+      setTimelinePlayheadTick(paused.playheadTick);
+      setCurrentStep(Math.floor(paused.playheadTick / TICKS_PER_SIXTEENTH));
+      isTimelinePausedRef.current = true;
+      setIsTimelinePaused(true);
+      mpcAudio.cancelScheduledNotes();
+      setIsPlaying(false);
+      return;
+    }
+
+    // Build a timeline from Flow Plan on the fly if none exists yet
+    let session = timelineSessionRef.current;
+    if (!session && flowArrangementRef.current && flowArrangementRef.current.nodes.length > 0) {
+      const compiled = compileFlowPlan(flowArrangementRef.current, sequencesRef.current);
+      if (compiled.ok) {
+        session = createTimelineFromSpans({
+          name: `${projectNameRef.current || 'Arrangement'} (Plan)`,
+          sourceType: 'plan',
+          bpm: bpmRef.current,
+          swing: swingRef.current,
+          spans: compiled.spans,
+          scenes: flowArrangementRef.current.scenes,
+          sequences: sequencesRef.current,
+        });
+        timelineSessionRef.current = session;
+        setTimelineSession(session);
+      }
+    }
+
+    if (!session) {
+      notify('Build or load a Multitrack Arrangement Timeline first.', 'info');
+      return;
+    }
+
+    if (isPlayingRef.current && playbackSourceRef.current !== 'timeline') {
+      stopSequencer();
+    }
+
+    const nextCursor = startOrResumeTimelineCursor(
+      {
+        status: isTimelinePausedRef.current ? 'paused' : 'stopped',
+        playheadTick: timelinePlayheadTickRef.current,
+      },
+      session
+    );
+
+    timelinePlayheadTickRef.current = nextCursor.playheadTick;
+    setTimelinePlayheadTick(nextCursor.playheadTick);
+    setCurrentStep(Math.floor(nextCursor.playheadTick / TICKS_PER_SIXTEENTH));
+    isTimelinePausedRef.current = false;
+    setIsTimelinePaused(false);
+    songModePlayingRef.current = false;
+    setSongModePlaying(false);
+    playbackSourceRef.current = 'timeline';
+    setPlaybackSource('timeline');
+    if (isPlayingRef.current) setTransportRun((n) => n + 1);
+    setIsPlaying(true);
+  }, [ensureAudioReady, notify, stopSequencer]);
+
+  const handleStopTimeline = useCallback(() => {
+    if (isAudioRecordingRef.current) {
+      void finalizeLiveAudioRecordingRef.current();
+    }
+    const wasTimeline = playbackSourceRef.current === 'timeline';
+    stopSequencer();
+    if (!wasTimeline && timelineSessionRef.current) {
+      const resetCursor = stopTimelineCursor(timelineSessionRef.current);
+      timelinePlayheadTickRef.current = resetCursor.playheadTick;
+      setTimelinePlayheadTick(resetCursor.playheadTick);
+      setCurrentStep(Math.floor(resetCursor.playheadTick / TICKS_PER_SIXTEENTH));
+    }
+    handleSeekTimelineTick(stopTimelineCursor(timelineSessionRef.current).playheadTick);
+  }, [handleSeekTimelineTick, stopSequencer]);
 
   const handleExportFlowPlanWav = useCallback(async () => {
     const arr = flowArrangementRef.current;
@@ -2609,6 +3203,261 @@ export default function App() {
 
     let cancelled = false;
     const sourceNow = playbackSourceRef.current;
+
+    // ── INDEPENDENT MULTITRACK TIMELINE SCHEDULER (PR #11) ──
+    if (sourceNow === 'timeline') {
+      const initialSession = timelineSessionRef.current;
+      if (!initialSession) {
+        setIsPlaying(false);
+        return;
+      }
+
+      let scheduledTick = Math.max(0, Math.round(timelinePlayheadTickRef.current));
+      let scheduledAudioTime = ctx.currentTime + START_OFFSET_SEC;
+      let resyncSeen = timelineResyncRef.current;
+      let runFinished = false;
+      let isBoundaryStart = true;
+      const lastAppliedFx: Record<string, number> = {};
+      const playheadSegments: { startTime: number; endTime: number; fromTick: number; toTick: number }[] = [];
+      const uiQueue: { time: number; run: () => void }[] = [];
+      const queueUi = (time: number, run: () => void) => uiQueue.push({ time, run });
+
+      mpcAudio.setTransportAnchor(scheduledAudioTime);
+
+      const computeAudibleTick = (now: number): number => {
+        while (playheadSegments.length > 1 && playheadSegments[0].endTime <= now) {
+          playheadSegments.shift();
+        }
+        const seg = playheadSegments[0];
+        if (!seg) return timelinePlayheadTickRef.current;
+        if (now <= seg.startTime) return seg.fromTick;
+        if (now >= seg.endTime) return seg.toTick;
+        const span = Math.max(0.0001, seg.endTime - seg.startTime);
+        const ratio = Math.max(0, Math.min(1, (now - seg.startTime) / span));
+        return Math.round(seg.fromTick + ratio * (seg.toTick - seg.fromTick));
+      };
+
+      let rafId = 0;
+      const drainUi = () => {
+        if (cancelled) return;
+        const now = ctx.currentTime;
+        while (uiQueue.length > 0 && uiQueue[0].time <= now) {
+          uiQueue.shift()!.run();
+        }
+        if (!runFinished && playheadSegments.length > 0) {
+          const audibleTick = computeAudibleTick(now);
+          if (audibleTick !== timelinePlayheadTickRef.current) {
+            timelinePlayheadTickRef.current = audibleTick;
+            setTimelinePlayheadTick(audibleTick);
+            const nextStep = Math.floor(audibleTick / TICKS_PER_SIXTEENTH);
+            if (nextStep !== currentStepRef.current) {
+              currentStepRef.current = nextStep;
+              setCurrentStep(nextStep);
+            }
+          }
+        }
+        rafId = window.requestAnimationFrame(drainUi);
+      };
+      rafId = window.requestAnimationFrame(drainUi);
+
+      const CHUNK_SEC = 0.04;
+      const TIMELINE_LOOKAHEAD_SEC = 0.11;
+
+      const tickTimeline = () => {
+        if (cancelled || runFinished) return;
+        const liveSession = timelineSessionRef.current;
+        if (!liveSession) {
+          runFinished = true;
+          setIsPlaying(false);
+          return;
+        }
+        const now = ctx.currentTime;
+        const activeBpm = Math.max(40, Math.min(240, bpmRef.current || liveSession.bpm));
+        const autoEnabled = automationModeRef.current !== 'off';
+
+        // Live edit resync: moving/trimming/splitting/duplicating/comping/instrument changes take effect immediately
+        if (resyncSeen !== timelineResyncRef.current) {
+          resyncSeen = timelineResyncRef.current;
+          const audibleNow = computeAudibleTick(now);
+          mpcAudio.cancelScheduledNotes();
+          playheadSegments.length = 0;
+          scheduledTick = audibleNow;
+          scheduledAudioTime = now + 0.015;
+          isBoundaryStart = true;
+        }
+
+        // Background tab catchup
+        if (scheduledAudioTime < now - 1.5) {
+          scheduledAudioTime = now + 0.02;
+        }
+
+        while (!runFinished && scheduledAudioTime < now + TIMELINE_LOOKAHEAD_SEC) {
+          const deltaTicks = Math.max(1, Math.round((CHUNK_SEC * activeBpm * TICKS_PER_QUARTER) / 60));
+          const adv = advanceTimelineWindow(liveSession, scheduledTick, deltaTicks);
+
+          let scheduledChunkTicks = 0;
+          for (const seg of adv.segments) {
+            const segTicks = Math.max(0, seg.toTick - seg.fromTick);
+            if (segTicks <= 0) continue;
+            scheduledChunkTicks += segTicks;
+            const segStartAudioTime =
+              scheduledAudioTime + ticksToSeconds(seg.offsetTicksFromWindowStart, activeBpm);
+            const segDurSec = ticksToSeconds(segTicks, activeBpm);
+            const segEndAudioTime = segStartAudioTime + segDurSec;
+
+            playheadSegments.push({
+              startTime: segStartAudioTime,
+              endTime: segEndAudioTime,
+              fromTick: seg.fromTick,
+              toTick: seg.toTick,
+            });
+
+            // Optional metronome click aligned to quarter-note grid
+            if (metronomeRef.current) {
+              const firstBeat = Math.ceil(seg.fromTick / TICKS_PER_QUARTER) * TICKS_PER_QUARTER;
+              for (let bt = firstBeat; bt < seg.toTick; bt += TICKS_PER_QUARTER) {
+                const btTime = segStartAudioTime + ticksToSeconds(bt - seg.fromTick, activeBpm);
+                mpcAudio.triggerMetronomeClick(bt % TICKS_PER_BAR === 0, btTime);
+              }
+            }
+
+            // Per-track mix & automation sync
+            const mixMap = resolveEffectiveTrackMixMap(
+              liveSession,
+              seg.fromTick,
+              automationLanesRef.current,
+              autoEnabled
+            );
+            mpcAudio.syncTimelineTrackMix(mixMap.values());
+
+            const fxValues = resolveTimelineFxAutomationAtTick(
+              seg.fromTick,
+              automationLanesRef.current,
+              autoEnabled
+            );
+            for (const [fxKey, val] of Object.entries(fxValues)) {
+              if (Math.abs((lastAppliedFx[fxKey] ?? -999) - val) > 0.004) {
+                lastAppliedFx[fxKey] = val;
+                const fxId = fxKey as PerformFxId;
+                queueUi(segStartAudioTime, () => {
+                  mpcAudio.setPerformFx(fxId, val);
+                  setPerformFx((prev) => ({ ...prev, [fxId]: val }));
+                });
+              }
+            }
+
+            // Collect & schedule audible multitrack note events with preserved instruments & track buses
+            const events = collectTimelineEventsInWindow(
+              liveSession,
+              seg.fromTick,
+              seg.toTick,
+              automationLanesRef.current,
+              autoEnabled
+            );
+            for (const ev of events) {
+              const when = segStartAudioTime + ticksToSeconds(ev.startTick - seg.fromTick, activeBpm);
+              if (when < now - 0.03) continue;
+              const durSec = Math.max(0.03, ticksToSeconds(ev.durationTicks, activeBpm));
+              const pad = ev.padId ? findPadById(ev.padId) : null;
+              mpcAudio.scheduleTimelineNote({
+                trackId: ev.trackId,
+                instrument: ev.instrument,
+                isDrum: ev.isDrum,
+                midi: ev.midi,
+                when,
+                durationSec: durSec,
+                velocity: ev.velocity,
+                trackGain: ev.trackGain,
+                trackPan: ev.trackPan,
+                pad,
+                voiceId: `tl:${ev.trackId}:${ev.clipId}`,
+              });
+              if (ev.padId) {
+                const flashId = ev.padId;
+                queueUi(when, () => flashPadVisual(flashId));
+              }
+            }
+
+            // Collect & schedule Audio Track comp slices synchronized with MIDI tracks
+            const audioSlices = collectAudioPlaybackSlicesInWindow(
+              liveSession,
+              seg.fromTick,
+              seg.toTick,
+              activeBpm,
+              automationLanesRef.current,
+              autoEnabled,
+              isBoundaryStart || seg.wrapped
+            );
+            for (const slice of audioSlices) {
+              const when = segStartAudioTime + ticksToSeconds(slice.startTick - seg.fromTick, activeBpm);
+              if (when < now - 0.03) continue;
+              mpcAudio.scheduleTimelineAudioSlice({
+                trackId: slice.trackId,
+                audioAssetId: slice.audioAssetId,
+                when,
+                audioOffsetSec: slice.audioOffsetSec,
+                playDurationSec: slice.playDurationSec,
+                clipGain: slice.clipGain,
+                trackGain: slice.trackGain,
+                trackPan: slice.trackPan,
+                playbackRate: slice.playbackRate,
+                fadeInSec: slice.fadeInSec,
+                fadeOutSec: slice.fadeOutSec,
+              });
+            }
+            isBoundaryStart = false;
+
+            // Automatic Punch-Out: finalize live audio recording cleanly when playhead reaches punchOutTick
+            if (isAudioRecordingRef.current) {
+              const punch = resolvePunchWindow(liveSession);
+              if (punch.enabled && seg.fromTick < punch.endTick && seg.toTick >= punch.endTick) {
+                const punchOutTime =
+                  segStartAudioTime + ticksToSeconds(punch.endTick - seg.fromTick, activeBpm);
+                queueUi(punchOutTime, () => {
+                  if (isAudioRecordingRef.current) {
+                    void finalizeLiveAudioRecordingRef.current();
+                  }
+                });
+              }
+            }
+          }
+
+          scheduledTick = adv.nextTick;
+          scheduledAudioTime +=
+            scheduledChunkTicks > 0 ? ticksToSeconds(scheduledChunkTicks, activeBpm) : CHUNK_SEC;
+
+          if (adv.ended) {
+            runFinished = true;
+            const endAt = scheduledAudioTime;
+            queueUi(endAt, () => {
+              const resetCursor = stopTimelineCursor(timelineSessionRef.current);
+              timelinePlayheadTickRef.current = resetCursor.playheadTick;
+              setTimelinePlayheadTick(resetCursor.playheadTick);
+              setCurrentStep(Math.floor(resetCursor.playheadTick / TICKS_PER_SIXTEENTH));
+              isTimelinePausedRef.current = false;
+              setIsTimelinePaused(false);
+              setIsPlaying(false);
+            });
+          }
+        }
+      };
+
+      tickTimeline();
+      seqTimerRef.current = window.setInterval(tickTimeline, SCHEDULER_TICK_MS);
+
+      return () => {
+        cancelled = true;
+        window.cancelAnimationFrame(rafId);
+        if (seqTimerRef.current !== null) {
+          window.clearInterval(seqTimerRef.current);
+          seqTimerRef.current = null;
+        }
+        if (!runFinished) {
+          mpcAudio.cancelScheduledNotes();
+        }
+      };
+    }
+
     const takeToPlay = sourceNow === 'take'
       ? takesRef.current.find((t) => t.id === selectedTakeIdRef.current) ?? takesRef.current.at(-1)
       : undefined;
@@ -3390,6 +4239,13 @@ export default function App() {
   // -------------------------
   /** Stops transport, chop flip, note repeat, Lydian latch/arp, AUM and every sounding voice. */
   const haltAllPlayback = useCallback(() => {
+    if (isAudioRecordingRef.current) {
+      isAudioRecordingRef.current = false;
+      audioRecordingTrackIdRef.current = null;
+      setIsAudioRecording(false);
+      setAudioRecordingTrackId(null);
+      mpcAudio.cancelTimelineAudioRecording();
+    }
     stopSequencer();
     stopChopFlip();
     lydianStateRef.current.latched = false;
@@ -3428,12 +4284,16 @@ export default function App() {
 
   const handleTogglePlay = useCallback(() => {
     ensureAudioReady();
+    if (playbackSourceRef.current === 'timeline' && timelineSessionRef.current) {
+      handlePlayPauseTimeline();
+      return;
+    }
     if (countingInRef.current || (isPlayingRef.current && playbackSourceRef.current === 'flow')) {
       stopSequencer();
       return;
     }
     setIsPlaying((p) => !p);
-  }, [ensureAudioReady, stopSequencer]);
+  }, [ensureAudioReady, handlePlayPauseTimeline, stopSequencer]);
 
   const handleToggleRecord = useCallback(() => {
     ensureAudioReady();
@@ -3488,7 +4348,7 @@ export default function App() {
     setSequences(nextSeqs);
   }, [bpm, swing]);
 
-  const buildProjectState = useCallback((): Omit<ProjectSnapshot, 'padAudio' | 'savedAt'> => {
+  const buildProjectState = useCallback((): Omit<ProjectSnapshot, 'padAudio' | 'timelineAudio' | 'savedAt'> => {
     const activeIdx = activeSeqIndexRef.current;
     const seqs = sequencesRef.current.map((s, i) =>
       i === activeIdx && (s.bpm !== bpmRef.current || s.swing !== swingRef.current)
@@ -3527,7 +4387,11 @@ export default function App() {
       let ok = false;
       try {
         const state = buildProjectState();
-        const result = await saveProjectToStorage({ ...state, padAudio: collectPadAudioSources(state.padBanks) });
+        const result = await saveProjectToStorage({
+          ...state,
+          padAudio: collectPadAudioSources(state.padBanks),
+          timelineAudio: collectTimelineAudioSources(state.timelineSession),
+        });
         ok = result.ok;
         if (!result.ok) console.warn('[autosave]', result.reason);
       } catch (err) {
@@ -3555,6 +4419,7 @@ export default function App() {
       haltAllPlayback();
       projectGenerationRef.current += 1;
       mpcAudio.resetPadBuffers();
+      mpcAudio.clearTimelineAudioBuffers();
       // One AudioBuffer per audioId, shared by every pad that references it
       const built = new Map<string, AudioBuffer>();
       for (const [padId, audioId] of Object.entries(project.padAudioRefs)) {
@@ -3572,6 +4437,13 @@ export default function App() {
         } else {
           // Kept as pending PCM until audio unlocks; saving before then reuses the same audioId
           bufferAudioIds.set(decoded, audioId);
+        }
+      }
+      // Hydrate all recorded/imported Audio Track take lanes referenced by timelineSession
+      for (const audioId of collectReferencedTimelineAudioIds(project.timelineSession)) {
+        const decoded = audio[audioId];
+        if (decoded) {
+          mpcAudio.setTimelineAudioFromPcm(audioId, decoded);
         }
       }
 
@@ -3856,6 +4728,7 @@ export default function App() {
       const project = serializeProject({
         ...state,
         padAudio: collectPadAudioSources(state.padBanks),
+        timelineAudio: collectTimelineAudioSources(state.timelineSession),
         savedAt: new Date(),
       });
       const filename = `${safeFileStem(project.name)}.mpc.json`;
@@ -4691,9 +5564,10 @@ export default function App() {
   }, [ensureAudioReady, handleUpdatePad, notify, selectedPadConfig]);
 
   // -------------------------
-  // WEB MIDI HARDWARE ROUTER (PR 02: DUAL-CHANNEL & SEPARATE PORTS)
+  // WEB MIDI HARDWARE ROUTER & EXTERNAL SYNC (PR 02 + PR 13)
   // -------------------------
   const midi = useMidiInputs({
+    bpm,
     onNoteOn: (noteName, velocity) => {
       ensureAudioReady();
       triggerNoteOn(noteName, velocity, false, 'midi');
@@ -4746,8 +5620,105 @@ export default function App() {
       }
       return false;
     },
+    onExternalBpm: (extBpm) => {
+      const clamped = Math.max(40, Math.min(200, Math.round(extBpm)));
+      if (clamped !== bpmRef.current) {
+        setBpm(clamped);
+        if (timelineSessionRef.current) {
+          const updated = { ...timelineSessionRef.current, bpm: clamped };
+          timelineSessionRef.current = updated;
+          setTimelineSession(updated);
+        }
+      }
+    },
+    onExternalStart: () => {
+      ensureAudioReady();
+      if (playbackSourceRef.current === 'timeline' && timelineSessionRef.current) {
+        const startTick = timelineSessionRef.current.loopEnabled
+          ? (timelineSessionRef.current.loopStartTick ?? 0)
+          : 0;
+        timelinePlayheadTickRef.current = startTick;
+        setTimelinePlayheadTick(startTick);
+        setCurrentStep(Math.floor(startTick / TICKS_PER_SIXTEENTH));
+        isTimelinePausedRef.current = false;
+        setIsTimelinePaused(false);
+        if (isPlayingRef.current) setTransportRun((n) => n + 1);
+        setIsPlaying(true);
+        return;
+      }
+      if (playbackSourceRef.current === 'flow' && flowArrangementRef.current?.enabled) {
+        startFlowPlayback();
+        return;
+      }
+      currentStepRef.current = 0;
+      stackStepRef.current = 0;
+      setCurrentStep(0);
+      setStackStep(0);
+      if (isPlayingRef.current) setTransportRun((n) => n + 1);
+      setIsPlaying(true);
+    },
+    onExternalContinue: () => {
+      ensureAudioReady();
+      if (isPlayingRef.current) return;
+      if (playbackSourceRef.current === 'timeline' && timelineSessionRef.current) {
+        isTimelinePausedRef.current = false;
+        setIsTimelinePaused(false);
+        setIsPlaying(true);
+        return;
+      }
+      setIsPlaying(true);
+    },
+    onExternalStop: () => {
+      if (isPlayingRef.current) {
+        stopSequencer();
+      }
+    },
+    onExternalSongPosition: (midiBeats, tick) => {
+      if (playbackSourceRef.current === 'timeline' && timelineSessionRef.current) {
+        handleSeekTimelineTick(tick);
+      } else {
+        const step = Math.max(0, Math.round(midiBeats));
+        currentStepRef.current = step;
+        stackStepRef.current = step;
+        setCurrentStep(step);
+        setStackStep(step);
+      }
+    },
+    onClockLost: (reason) => {
+      mpcAudio.cancelScheduledNotes();
+      if (isPlayingRef.current || countingInRef.current) {
+        stopSequencer();
+      }
+      notify(reason, 'error');
+    },
   });
   midiPanicRef.current = midi.panicMidi;
+
+  // Transmit MIDI Start (0xFA) / Continue (0xFB) / Stop (0xFC) when role === 'send'
+  const prevSyncPlayingRef = useRef(false);
+  const prevSyncRunRef = useRef(transportRun);
+  const notifySyncStartRef = useRef(midi.notifySyncTransportStart);
+  notifySyncStartRef.current = midi.notifySyncTransportStart;
+  const notifySyncStopRef = useRef(midi.notifySyncTransportStop);
+  notifySyncStopRef.current = midi.notifySyncTransportStop;
+
+  useEffect(() => {
+    const wasPlaying = prevSyncPlayingRef.current;
+    const runChanged = prevSyncRunRef.current !== transportRun;
+    prevSyncPlayingRef.current = isPlaying;
+    prevSyncRunRef.current = transportRun;
+
+    if (isPlaying && (!wasPlaying || runChanged)) {
+      const isTimelineResume =
+        playbackSourceRef.current === 'timeline' && timelinePlayheadTickRef.current > 0;
+      const sppBeats = isTimelineResume
+        ? Math.floor(timelinePlayheadTickRef.current / TICKS_PER_SIXTEENTH)
+        : 0;
+      notifySyncStartRef.current(isTimelineResume, sppBeats);
+    } else if (!isPlaying && wasPlaying) {
+      notifySyncStopRef.current();
+    }
+  }, [isPlaying, transportRun]);
 
   // -------------------------
   // COMPUTER KEYBOARD SHORTCUTS (PADS vs PIANO + SPACE TRANSPORT)
@@ -5463,6 +6434,8 @@ export default function App() {
         currentStep={currentStep}
         meterLevel={meterLevel}
         midiStatus={midi.statusLabel}
+        midiSyncStatus={midi.syncStatus}
+        onDismissSyncWarning={midi.dismissSyncWarning}
         playbackSource={playbackSource}
         onOpenMidiSettings={() => setShowMidiSettings(true)}
         onTogglePlay={handleTogglePlay}
@@ -5471,7 +6444,14 @@ export default function App() {
         onToggleOverdub={handleToggleOverdub}
         onToggleMetronome={() => setMetronomeOn((m) => !m)}
         onTapTempo={handleTapTempo}
-        onBpmChange={(nextBpm) => setBpm(nextBpm)}
+        onBpmChange={(nextBpm) => {
+          setBpm(nextBpm);
+          if (timelineSessionRef.current) {
+            const updated = { ...timelineSessionRef.current, bpm: nextBpm };
+            timelineSessionRef.current = updated;
+            setTimelineSession(updated);
+          }
+        }}
         onSwingChange={(nextSwing) => setSwing(nextSwing)}
         onPanic={handlePanic}
         isMasterRecording={isMasterRecording}
@@ -5527,10 +6507,19 @@ export default function App() {
         supported={midi.supported}
         permissionState={midi.permissionState}
         ports={midi.ports}
+        outputPorts={midi.outputPorts}
         resolvedPerfPortId={midi.resolvedPerfPortId}
         resolvedCtrlPortId={midi.resolvedCtrlPortId}
+        resolvedClockOutPortId={midi.resolvedClockOutPortId}
+        resolvedClockInPortId={midi.resolvedClockInPortId}
         profile={midi.profile}
         onProfileChange={midi.setProfile}
+        syncConfig={midi.syncConfig}
+        onSyncConfigChange={midi.setSyncConfig}
+        syncStatus={midi.syncStatus}
+        syncFeedbackWarning={midi.syncFeedbackWarning}
+        onDismissSyncWarning={midi.dismissSyncWarning}
+        projectBpm={bpm}
         learnAction={midi.learnAction}
         onStartLearn={midi.startLearn}
         onClearBinding={midi.clearBinding}
@@ -6013,13 +7002,31 @@ export default function App() {
                 onConvertTakeToSong={handleConvertTakeToSong}
                 timelineSession={timelineSession}
                 timelinePlayheadTick={timelinePlayheadTick}
+                isTimelinePaused={isTimelinePaused}
                 isOverdubRecording={isOverdubRecording}
                 onUpdateTimelineSession={handleUpdateTimelineSession}
+                onUpdateTimelineTrack={handleUpdateTimelineTrack}
+                onPlayPauseTimeline={handlePlayPauseTimeline}
+                onStopTimeline={handleStopTimeline}
                 onBuildTimelineFromPlan={handleBuildTimelineFromPlan}
                 onBuildTimelineFromActiveTake={handleBuildTimelineFromActiveTake}
                 onSeekTimelineTick={handleSeekTimelineTick}
                 onToggleOverdubRecord={handleToggleOverdubRecord}
                 onOpenFlStudioExport={() => setFlExportOpen(true)}
+                audioDevices={audioDevices}
+                audioPermission={audioPermission}
+                audioPermissionNotice={audioPermissionNotice}
+                isAudioRecording={isAudioRecording}
+                audioRecordingTrackId={audioRecordingTrackId}
+                audioInputLevel={audioInputLevel}
+                onRequestMicPermission={(deviceId) => void handleRequestMicPermission(deviceId)}
+                onToggleAudioRecord={(trackId) => void handleToggleAudioRecord(trackId)}
+                onRecordTestTake={handleRecordTestTake}
+                onImportAudioFile={(trackId, file) => void handleImportAudioFile(trackId, file)}
+                onAutoCalibrateLatency={handleAutoCalibrateLatency}
+                onLoadDemoLoop={handleLoadDemoLoop}
+                onFreezeTakeLoop={handleFreezeTakeLoop}
+                onRedetectTakeTransients={handleRedetectTakeTransients}
               />
             )}
 

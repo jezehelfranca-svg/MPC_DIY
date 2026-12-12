@@ -25,8 +25,9 @@ import {
   type PlaybackSource,
 } from '../engine/flow';
 import type { PadAccentColor } from '../engine/sequencerLogic';
-import type { TimelineSession } from '../engine/timeline';
+import type { TimelineSession, TimelineTrack } from '../engine/timeline';
 import { ArrangementTimeline } from './ArrangementTimeline';
+import type { AudioInputDeviceOption, AudioPermissionState } from './AudioTrackCompPanel';
 
 export interface TakeTimelineProps {
   takes: FlowTake[];
@@ -47,16 +48,35 @@ export interface TakeTimelineProps {
   onExportTakeWav: (takeId: string) => void;
   onExportPlanWav: () => void;
   onConvertTakeToSong: (takeId: string) => void;
-  /** PR 08 & PR 10: Multitrack Arrangement Timeline & FL Studio Export */
+  /** PR 08, PR 10 & PR 11: Multitrack Arrangement Timeline, Playback & FL Studio Export */
   timelineSession: TimelineSession | null;
   timelinePlayheadTick: number;
+  isTimelinePaused: boolean;
   isOverdubRecording: boolean;
   onUpdateTimelineSession: (next: TimelineSession) => void;
+  onUpdateTimelineTrack: (trackId: string, patch: Partial<TimelineTrack>) => void;
+  onPlayPauseTimeline: () => void;
+  onStopTimeline: () => void;
   onBuildTimelineFromPlan: () => void;
   onBuildTimelineFromActiveTake: () => void;
   onSeekTimelineTick: (tick: number) => void;
   onToggleOverdubRecord: () => void;
   onOpenFlStudioExport: () => void;
+  /** PR #12: Audio Tracks, Recording, Latency Calibration, Punch-In & Comping */
+  audioDevices?: AudioInputDeviceOption[];
+  audioPermission?: AudioPermissionState;
+  audioPermissionNotice?: string | null;
+  isAudioRecording?: boolean;
+  audioRecordingTrackId?: string | null;
+  audioInputLevel?: number;
+  onRequestMicPermission?: (deviceId?: string) => void;
+  onToggleAudioRecord?: (trackId: string) => void;
+  onRecordTestTake?: (trackId: string) => void;
+  onImportAudioFile?: (trackId: string, file: File) => void;
+  onAutoCalibrateLatency?: (trackId: string) => void;
+  onLoadDemoLoop?: (trackId: string) => void;
+  onFreezeTakeLoop?: (trackId: string, takeId: string) => void;
+  onRedetectTakeTransients?: (trackId: string, takeId: string, sensitivity: number) => void;
 }
 
 const SPAN_BG: Record<PadAccentColor, string> = {
@@ -87,13 +107,31 @@ export const TakeTimeline: React.FC<TakeTimelineProps> = ({
   onConvertTakeToSong,
   timelineSession,
   timelinePlayheadTick,
+  isTimelinePaused,
   isOverdubRecording,
   onUpdateTimelineSession,
+  onUpdateTimelineTrack,
+  onPlayPauseTimeline,
+  onStopTimeline,
   onBuildTimelineFromPlan,
   onBuildTimelineFromActiveTake,
   onSeekTimelineTick,
   onToggleOverdubRecord,
   onOpenFlStudioExport,
+  audioDevices,
+  audioPermission,
+  audioPermissionNotice,
+  isAudioRecording,
+  audioRecordingTrackId,
+  audioInputLevel,
+  onRequestMicPermission,
+  onToggleAudioRecord,
+  onRecordTestTake,
+  onImportAudioFile,
+  onAutoCalibrateLatency,
+  onLoadDemoLoop,
+  onFreezeTakeLoop,
+  onRedetectTakeTransients,
 }) => {
   const activeTake = takes.find((t) => t.id === selectedTakeId) ?? takes[takes.length - 1] ?? null;
   const [nameDraft, setNameDraft] = useState(activeTake?.name ?? '');
@@ -169,14 +207,33 @@ export const TakeTimeline: React.FC<TakeTimelineProps> = ({
           session={timelineSession}
           playheadTick={timelinePlayheadTick}
           isPlaying={isPlaying}
+          isTimelinePlaying={isPlaying && playbackSource === 'timeline'}
+          isTimelinePaused={isTimelinePaused}
           isOverdubRecording={isOverdubRecording}
           onUpdateSession={onUpdateTimelineSession}
+          onUpdateTrack={onUpdateTimelineTrack}
+          onPlayPauseTimeline={onPlayPauseTimeline}
+          onStopTimeline={onStopTimeline}
           onBuildFromPlan={onBuildTimelineFromPlan}
           onBuildFromActiveTake={onBuildTimelineFromActiveTake}
           hasActiveTake={!!activeTake}
           onSeekTick={onSeekTimelineTick}
           onToggleOverdubRecord={onToggleOverdubRecord}
           onOpenFlStudioExport={onOpenFlStudioExport}
+          audioDevices={audioDevices}
+          audioPermission={audioPermission}
+          audioPermissionNotice={audioPermissionNotice}
+          isAudioRecording={isAudioRecording}
+          audioRecordingTrackId={audioRecordingTrackId}
+          audioInputLevel={audioInputLevel}
+          onRequestMicPermission={onRequestMicPermission}
+          onToggleAudioRecord={onToggleAudioRecord}
+          onRecordTestTake={onRecordTestTake}
+          onImportAudioFile={onImportAudioFile}
+          onAutoCalibrateLatency={onAutoCalibrateLatency}
+          onLoadDemoLoop={onLoadDemoLoop}
+          onFreezeTakeLoop={onFreezeTakeLoop}
+          onRedetectTakeTransients={onRedetectTakeTransients}
         />
       </div>
     );

@@ -8,12 +8,13 @@
  */
 import type { PadAccentColor, SongBlock } from '../sequencerLogic';
 import type { HarmonyNoteClip } from '../harmony/sceneBridge';
+import type { SceneLaunchQuantize, TimeSignatureSpec } from '../timeline/musicalTiming';
 
 export const TICKS_PER_QUARTER = 480;
 export const TICKS_PER_SIXTEENTH = 120;
 export const TICKS_PER_BAR = 1920; // 4/4 time
 
-export type PlaybackSource = 'pattern' | 'song' | 'flow' | 'take';
+export type PlaybackSource = 'pattern' | 'song' | 'flow' | 'take' | 'timeline';
 
 export type TransitionRule = 'default' | 'countedReturn' | 'alternate';
 
@@ -68,16 +69,22 @@ export interface FlowArrangement {
   useAlternateExits?: boolean;
   /** Optional Bank B slot assignments (up to 7 sceneIds; slot 8 is Hold). */
   bankBSlots?: (string | null)[];
+  /** Release 4: Custom scene launch quantization interval (defaults to '1bar'). */
+  launchQuantize?: SceneLaunchQuantize;
+  /** Release 4: Optional global meter override (defaults to 4/4). */
+  timeSignature?: TimeSignatureSpec;
 }
 
 export interface PendingSceneLaunch {
   /** Target node to enter (or first node matching sceneId). */
   nodeId: string;
   sceneId: string;
-  /** Global timeline tick at which the transition will take effect (next eligible bar). */
+  /** Global timeline tick at which the transition will take effect. */
   targetTick: number;
   /** 1-based bar number for UI display. */
   targetBar: number;
+  /** Active launch quantization interval used to schedule this launch. */
+  quantize?: SceneLaunchQuantize;
 }
 
 export interface FlowRuntimeState {

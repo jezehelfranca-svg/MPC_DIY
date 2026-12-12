@@ -9,10 +9,13 @@
 import React from 'react';
 import {
   Activity,
+  AlertTriangle,
   CheckCircle2,
   CircleDot,
+  Clock,
   OctagonX,
   Radio,
+  ShieldCheck,
   Trash2,
   X,
 } from 'lucide-react';
@@ -28,6 +31,12 @@ import {
   type TransportActionId,
 } from '../engine/midi/profiles';
 import type { MidiMonitorEntry } from '../engine/midi/router';
+import type {
+  MidiSyncConfig,
+  MidiSyncFeedbackWarning,
+  MidiSyncRole,
+  MidiSyncRuntimeStatus,
+} from '../engine/midi/sync';
 import type { MidiPortSummary } from '../hooks/useMidiInputs';
 
 export interface MidiSettingsProps {
@@ -36,10 +45,19 @@ export interface MidiSettingsProps {
   supported: boolean;
   permissionState: 'pending' | 'granted' | 'denied' | 'unsupported';
   ports: MidiPortSummary[];
+  outputPorts: MidiPortSummary[];
   resolvedPerfPortId: string | null;
   resolvedCtrlPortId: string | null;
+  resolvedClockOutPortId: string | null;
+  resolvedClockInPortId: string | null;
   profile: ControllerProfile;
   onProfileChange: (next: ControllerProfile | ((prev: ControllerProfile) => ControllerProfile)) => void;
+  syncConfig: MidiSyncConfig;
+  onSyncConfigChange: (next: MidiSyncConfig | ((prev: MidiSyncConfig) => MidiSyncConfig)) => void;
+  syncStatus: MidiSyncRuntimeStatus;
+  syncFeedbackWarning: MidiSyncFeedbackWarning | null;
+  onDismissSyncWarning: () => void;
+  projectBpm: number;
   learnAction: TransportActionId | null;
   onStartLearn: (action: TransportActionId | null) => void;
   onClearBinding: (action: TransportActionId) => void;
@@ -64,10 +82,19 @@ export const MidiSettings: React.FC<MidiSettingsProps> = ({
   supported,
   permissionState,
   ports,
+  outputPorts,
   resolvedPerfPortId,
   resolvedCtrlPortId,
+  resolvedClockOutPortId,
+  resolvedClockInPortId,
   profile,
   onProfileChange,
+  syncConfig,
+  onSyncConfigChange,
+  syncStatus,
+  syncFeedbackWarning,
+  onDismissSyncWarning,
+  projectBpm,
   learnAction,
   onStartLearn,
   onClearBinding,
@@ -79,6 +106,10 @@ export const MidiSettings: React.FC<MidiSettingsProps> = ({
 
   const perfSelection = (profile.performancePortId && resolvedPerfPortId) || profile.performancePortId;
   const ctrlSelection = (profile.controlPortId && resolvedCtrlPortId) || profile.controlPortId;
+  const clockOutSelection =
+    (syncConfig.clockOutPortId && resolvedClockOutPortId) || syncConfig.clockOutPortId;
+  const clockInSelection =
+    (syncConfig.clockInPortId && resolvedClockInPortId) || syncConfig.clockInPortId;
 
   const applyPreset = (presetId: PadMapPresetId) => {
     const preset = BUILTIN_CONTROLLER_PROFILES.find((p) => p.padMapPreset === presetId);
@@ -113,6 +144,27 @@ export const MidiSettings: React.FC<MidiSettingsProps> = ({
     }));
   };
 
+  const handleSelectClockOutPort = (portId: string) => {
+    const found = outputPorts.find((p) => p.id === portId);
+    onSyncConfigChange((prev) => ({
+      ...prev,
+      clockOutPortId: portId,
+      clockOutPortName: found?.name ?? '',
+    }));
+  };
+
+  const handleSelectClockInPort = (portId: string) => {
+    const found = ports.find((p) => p.id === portId);
+    onSyncConfigChange((prev) => ({
+      ...prev,
+      clockInPortId: portId,
+      clockInPortName: found?.name ?? '',
+    }));
+  };
+
+  const resolvedClockOutPort = outputPorts.find((p) => p.id === resolvedClockOutPortId) ?? null;
+  const resolvedClockInPort = ports.find((p) => p.id === resolvedClockInPortId) ?? null;
+
   return (
     <div
       role="dialog"
@@ -132,10 +184,10 @@ export const MidiSettings: React.FC<MidiSettingsProps> = ({
             <Radio className="w-4 h-4 text-amber-400" />
             <div>
               <h2 className="font-display text-sm font-semibold text-white">
-                MIDI Controller & Port Routing
+                MIDI Controller, Port Routing & External Sync
               </h2>
               <p className="text-[11px] text-[#8d98ae]">
-                Separate Performance Port (Ch {profile.keyChannel} Keys / Ch {profile.padChannel} Pads) from Software Control Port.
+                Separate Performance Port (Ch {profile.keyChannel} Keys / Ch {profile.padChannel} Pads), Software Control, and MIDI Clock Sync.
               </p>
             </div>
           </div>
@@ -172,6 +224,9 @@ export const MidiSettings: React.FC<MidiSettingsProps> = ({
               <span className="font-mono text-[11px] text-[#9aa5ba]">
                 Detected MIDI Inputs:{' '}
                 <strong className="text-emerald-300">{ports.length}</strong>
+                <span className="mx-2 text-[#3a455e]">|</span>
+                MIDI Outputs:{' '}
+                <strong className="text-sky-300">{outputPorts.length}</strong>
               </span>
               <span className="font-mono text-[11px] text-[#7f8ba3]">
                 DAW / Plugin / DIN ports are ignored during auto-pick unless manually selected.
@@ -494,12 +549,322 @@ export const MidiSettings: React.FC<MidiSettingsProps> = ({
             </div>
           </div>
 
-          {/* Live MIDI Event Monitor */}
+          {/* 4. External MIDI Sync (Clock Send / Receive — PR 13) */}
+          <div
+            data-testid="midi-sync-section"
+            className="p-3 rounded-md border border-[#22293a] bg-[#0c1019] flex flex-col gap-3"
+          >
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <h3 className="font-mono text-[11px] uppercase tracking-wider text-amber-300 font-semibold flex items-center gap-1.5">
+                <Clock className="w-3.5 h-3.5 text-amber-400" />
+                4. External MIDI Sync (24 PPQN Clock & Transport)
+              </h3>
+              <span className="inline-flex items-center gap-1 font-mono text-[10px] text-emerald-300">
+                <ShieldCheck className="w-3 h-3" />
+                <span>Send & Receive mutually exclusive (no feedback loops)</span>
+              </span>
+            </div>
+
+            {/* Role selector */}
+            <div
+              role="group"
+              aria-label="MIDI Clock Sync Role"
+              className="grid grid-cols-1 sm:grid-cols-3 gap-1.5 bg-[#121723] border border-[#2a3348] rounded p-1"
+            >
+              {(
+                [
+                  { id: 'off', label: 'Off (Internal Clock)' },
+                  { id: 'send', label: 'Send Clock (Master → Gear)' },
+                  { id: 'receive', label: 'Receive Clock (Ext Master)' },
+                ] as { id: MidiSyncRole; label: string }[]
+              ).map((opt) => {
+                const active = syncConfig.role === opt.id;
+                return (
+                  <button
+                    key={opt.id}
+                    type="button"
+                    data-testid={`midi-sync-role-${opt.id}`}
+                    aria-pressed={active}
+                    onClick={() => onSyncConfigChange((prev) => ({ ...prev, role: opt.id }))}
+                    className={`py-1.5 px-2 rounded text-[11px] font-semibold cursor-pointer transition-colors whitespace-nowrap ${
+                      active
+                        ? opt.id === 'send'
+                          ? 'bg-teal-500 text-slate-950'
+                          : opt.id === 'receive'
+                            ? 'bg-emerald-500 text-slate-950'
+                            : 'bg-[#252e42] text-white'
+                        : 'text-[#9aa5ba] hover:text-white'
+                    }`}
+                  >
+                    {opt.label}
+                  </button>
+                );
+              })}
+            </div>
+
+            {/* Live Sync Status Readout */}
+            <div
+              data-testid="midi-sync-status"
+              className="flex flex-wrap items-center justify-between gap-2 px-2.5 py-2 rounded border border-[#1f2636] bg-[#080b12]"
+            >
+              <div className="flex items-center gap-2 min-w-0">
+                <div className="flex items-center gap-1 shrink-0" aria-hidden="true">
+                  {[0, 1, 2, 3].map((beat) => {
+                    const lit =
+                      (syncStatus.lockState === 'sending' || syncStatus.lockState === 'locked') &&
+                      syncStatus.beatPhase === beat;
+                    return (
+                      <span
+                        key={beat}
+                        className={`w-2 h-2 rounded-full transition-colors ${
+                          syncStatus.lockState === 'lost'
+                            ? 'bg-rose-500'
+                            : lit
+                              ? beat === 0
+                                ? 'bg-amber-400'
+                                : 'bg-emerald-400'
+                              : 'bg-[#202738]'
+                        }`}
+                      />
+                    );
+                  })}
+                </div>
+                <span className="font-mono text-[11px] text-[#dce2ee] truncate">
+                  {syncConfig.role === 'off' && 'Internal clock active · MIDI Clock Send & Receive off'}
+                  {syncConfig.role === 'send' &&
+                    (resolvedClockOutPort
+                      ? `Sending 24 PPQN · ${projectBpm.toFixed(1)} BPM → ${resolvedClockOutPort.name}`
+                      : 'Waiting for a connected MIDI Output port')}
+                  {syncConfig.role === 'receive' &&
+                    (syncStatus.lockState === 'locked' && syncStatus.externalBpm !== null
+                      ? `External Clock Locked · ${syncStatus.externalBpm.toFixed(1)} BPM (±${syncStatus.jitterMs.toFixed(1)} ms)`
+                      : syncStatus.lockState === 'locking'
+                        ? 'Locking onto incoming 0xF8 pulses...'
+                        : syncStatus.lockState === 'lost'
+                          ? 'Clock Lost — transport stopped cleanly'
+                          : resolvedClockInPort
+                            ? `Waiting for external 0xF8 clock on ${resolvedClockInPort.name}...`
+                            : 'Select a connected MIDI Input port for external clock')}
+                </span>
+              </div>
+              <span className="font-mono text-[10px] text-[#7f8ba3] shrink-0 tabular-nums">
+                {syncConfig.role !== 'off' ? `${syncStatus.pulseCount} pulses` : '24 PPQN'}
+              </span>
+            </div>
+
+            {/* Clock-Loss / Runtime Warning */}
+            {syncStatus.warning && (
+              <div
+                role="alert"
+                data-testid="midi-sync-warning"
+                className={`flex items-start justify-between gap-2 px-2.5 py-2 rounded border text-[11px] ${
+                  syncStatus.lockState === 'lost'
+                    ? 'border-rose-500/60 bg-rose-950/40 text-rose-200'
+                    : 'border-amber-500/40 bg-amber-950/30 text-amber-200'
+                }`}
+              >
+                <div className="flex items-start gap-1.5">
+                  <AlertTriangle className="w-3.5 h-3.5 shrink-0 mt-0.5" />
+                  <span>{syncStatus.warning}</span>
+                </div>
+                <button
+                  type="button"
+                  onClick={onDismissSyncWarning}
+                  aria-label="Dismiss sync warning"
+                  className="text-[10px] font-mono underline shrink-0 cursor-pointer hover:text-white"
+                >
+                  Dismiss
+                </button>
+              </div>
+            )}
+
+            {/* Feedback Prevention Guard Banner */}
+            {syncFeedbackWarning && (
+              <div
+                data-testid="midi-sync-feedback-guard"
+                className={`flex items-start gap-1.5 px-2.5 py-2 rounded border text-[11px] ${
+                  syncFeedbackWarning.severity === 'warning'
+                    ? 'border-amber-500/50 bg-amber-950/35 text-amber-200'
+                    : 'border-sky-500/30 bg-sky-950/25 text-sky-200'
+                }`}
+              >
+                <ShieldCheck className="w-3.5 h-3.5 shrink-0 mt-0.5" />
+                <span>{syncFeedbackWarning.message}</span>
+              </div>
+            )}
+
+            {/* Send Clock Role Options */}
+            {syncConfig.role === 'send' && (
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-3 pt-1">
+                <label className="flex flex-col gap-1">
+                  <span className="text-[11px] text-[#9aa5ba]">
+                    Clock Output Port <span className="text-[#6e7b93]">(MPK mini IV / Synth / Drum Machine)</span>
+                  </span>
+                  <select
+                    aria-label="Clock Output MIDI Port"
+                    data-testid="midi-clock-out-select"
+                    value={clockOutSelection}
+                    onChange={(e) => handleSelectClockOutPort(e.target.value)}
+                    className="bg-[#121723] border border-[#2a3348] rounded px-2 py-1.5 text-xs text-white focus:outline-none focus:border-teal-400 cursor-pointer"
+                  >
+                    <option value="">
+                      Auto-pick MIDI Output
+                      {resolvedClockOutPort ? ` (${resolvedClockOutPort.name})` : ' (None connected)'}
+                    </option>
+                    <option value="__none__">Disabled (No Output)</option>
+                    {clockOutSelection &&
+                      clockOutSelection !== '__none__' &&
+                      !outputPorts.some((p) => p.id === clockOutSelection) && (
+                        <option value={clockOutSelection}>
+                          {syncConfig.clockOutPortName || 'Saved output'} (Disconnected)
+                        </option>
+                      )}
+                    {outputPorts.map((p) => (
+                      <option key={p.id} value={p.id}>
+                        {p.name} {p.manufacturer ? `· ${p.manufacturer}` : ''}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+
+                <label className="flex flex-col gap-1">
+                  <span className="text-[11px] text-[#9aa5ba]">
+                    Clock Send Offset <span className="text-[#6e7b93]">(-50 to +50 ms)</span>
+                  </span>
+                  <div className="flex items-center gap-2">
+                    <input
+                      aria-label="Clock Send Offset milliseconds"
+                      type="range"
+                      min={-50}
+                      max={50}
+                      step={1}
+                      value={syncConfig.sendOffsetMs}
+                      onChange={(e) =>
+                        onSyncConfigChange((prev) => ({
+                          ...prev,
+                          sendOffsetMs: Number(e.target.value),
+                        }))
+                      }
+                      className="studio-slider flex-1"
+                    />
+                    <span className="font-mono text-[11px] text-teal-300 tabular-nums w-12 text-right">
+                      {syncConfig.sendOffsetMs > 0 ? `+${syncConfig.sendOffsetMs}` : syncConfig.sendOffsetMs} ms
+                    </span>
+                  </div>
+                </label>
+
+                <div className="md:col-span-2 flex flex-wrap items-center gap-x-5 gap-y-2 text-[11px] text-[#cbd5e1]">
+                  <label className="flex items-center gap-1.5 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={syncConfig.sendTransport}
+                      onChange={(e) =>
+                        onSyncConfigChange((prev) => ({ ...prev, sendTransport: e.target.checked }))
+                      }
+                    />
+                    <span>Send Start / Continue / Stop (0xFA / 0xFB / 0xFC)</span>
+                  </label>
+                  <label className="flex items-center gap-1.5 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={syncConfig.sendIdleClock}
+                      onChange={(e) =>
+                        onSyncConfigChange((prev) => ({ ...prev, sendIdleClock: e.target.checked }))
+                      }
+                    />
+                    <span>Send Idle Clock while stopped (locks MPK Arp & Note Repeat)</span>
+                  </label>
+                </div>
+
+                <p className="md:col-span-2 text-[10px] text-[#7f8ba3]">
+                  MPK mini IV tip: Set Global Clock to <strong>External</strong> (Shift + Loop) so hardware Arpeggiator and Note Repeat lock tightly to project BPM.
+                </p>
+              </div>
+            )}
+
+            {/* Receive Clock Role Options */}
+            {syncConfig.role === 'receive' && (
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-3 pt-1">
+                <label className="flex flex-col gap-1">
+                  <span className="text-[11px] text-[#9aa5ba]">
+                    Clock Input Port <span className="text-[#6e7b93]">(External DAW / Sequencer Master)</span>
+                  </span>
+                  <select
+                    aria-label="Clock Input MIDI Port"
+                    data-testid="midi-clock-in-select"
+                    value={clockInSelection}
+                    onChange={(e) => handleSelectClockInPort(e.target.value)}
+                    className="bg-[#121723] border border-[#2a3348] rounded px-2 py-1.5 text-xs text-white focus:outline-none focus:border-emerald-400 cursor-pointer"
+                  >
+                    <option value="">
+                      Auto-pick MIDI Input
+                      {resolvedClockInPort ? ` (${resolvedClockInPort.name})` : ' (None connected)'}
+                    </option>
+                    <option value="__none__">Disabled (No Clock Input)</option>
+                    {clockInSelection &&
+                      clockInSelection !== '__none__' &&
+                      !ports.some((p) => p.id === clockInSelection) && (
+                        <option value={clockInSelection}>
+                          {syncConfig.clockInPortName || 'Saved clock input'} (Disconnected)
+                        </option>
+                      )}
+                    {ports.map((p) => (
+                      <option key={p.id} value={p.id}>
+                        {p.name} {p.manufacturer ? `· ${p.manufacturer}` : ''}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+
+                <label className="flex flex-col gap-1">
+                  <span className="text-[11px] text-[#9aa5ba]">
+                    Clock-Loss Timeout <span className="text-[#6e7b93]">(Clean stop if master drops)</span>
+                  </span>
+                  <select
+                    aria-label="Clock Loss Timeout"
+                    data-testid="midi-clock-timeout-select"
+                    value={syncConfig.clockLossTimeoutMs}
+                    onChange={(e) =>
+                      onSyncConfigChange((prev) => ({
+                        ...prev,
+                        clockLossTimeoutMs: Number(e.target.value),
+                      }))
+                    }
+                    className="bg-[#121723] border border-[#2a3348] rounded px-2 py-1.5 font-mono text-xs text-white focus:outline-none focus:border-emerald-400 cursor-pointer"
+                  >
+                    <option value={400}>400 ms (Tight)</option>
+                    <option value={600}>600 ms (Recommended)</option>
+                    <option value={1000}>1000 ms (Relaxed)</option>
+                    <option value={1500}>1500 ms (Slow tempos)</option>
+                  </select>
+                </label>
+
+                <div className="md:col-span-2 flex flex-wrap items-center gap-x-5 gap-y-2 text-[11px] text-[#cbd5e1]">
+                  <label className="flex items-center gap-1.5 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={syncConfig.receiveTransport}
+                      onChange={(e) =>
+                        onSyncConfigChange((prev) => ({ ...prev, receiveTransport: e.target.checked }))
+                      }
+                    />
+                    <span>Follow External Start / Continue / Stop & Song Position Pointer</span>
+                  </label>
+                </div>
+
+                <p className="md:col-span-2 text-[10px] text-[#7f8ba3]">
+                  While receiving external clock, MIDI Clock Send is disabled automatically. Disconnecting the external clock source halts playback cleanly and displays a warning.
+                </p>
+              </div>
+            )}
+          </div>
+
+          {/* 5. Live MIDI Event Monitor */}
           <div className="p-3 rounded-md border border-[#22293a] bg-[#0c1019] flex flex-col gap-2">
             <div className="flex items-center justify-between">
               <h3 className="font-mono text-[11px] uppercase tracking-wider text-[#9aa5ba] font-semibold flex items-center gap-1.5">
                 <Activity className="w-3.5 h-3.5 text-emerald-400" />
-                Live MIDI Monitor
+                5. Live MIDI Monitor
               </h3>
               <button
                 type="button"
@@ -520,7 +885,9 @@ export const MidiSettings: React.FC<MidiSettingsProps> = ({
                     <div key={entry.id} className="flex items-center justify-between gap-2">
                       <span className="text-[#8894aa] truncate max-w-[140px]">{entry.portName}</span>
                       <span className="text-[#8894aa] shrink-0 capitalize">{entry.role}</span>
-                      <span className="text-sky-300 shrink-0">Ch {entry.channel}</span>
+                      <span className="text-sky-300 shrink-0">
+                        {entry.channel === 0 ? 'SYS' : `Ch ${entry.channel}`}
+                      </span>
                       <span className="text-[#e5ebf5] flex-1 truncate">{entry.summary}</span>
                       <span className="text-teal-300 shrink-0">{entry.action}</span>
                     </div>

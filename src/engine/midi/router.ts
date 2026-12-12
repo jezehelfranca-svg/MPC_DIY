@@ -35,7 +35,7 @@ export interface MidiMonitorEntry {
   id: number;
   at: number;
   portName: string;
-  role: 'performance' | 'control' | 'unassigned';
+  role: 'performance' | 'control' | 'sync' | 'unassigned';
   channel: number;
   summary: string;
   action: string;

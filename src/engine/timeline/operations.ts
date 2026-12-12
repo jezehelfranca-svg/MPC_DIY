@@ -21,6 +21,8 @@ import {
 import { relativeTakeSpans } from '../flow/take';
 import { getSceneBlockAtStep } from '../flow/advance';
 import { DRUM_MIDI } from '../harmony/drums';
+import { isDrumInstrument, isMelodicInstrument } from '../harmony/instruments';
+import type { InstrumentId, PartId } from '../harmony/types';
 import type {
   ClipEditScope,
   RecordedMidiNote,
@@ -272,8 +274,55 @@ function extractSpanNotesByPart(
 }
 
 /**
+ * Discover Harmony Lab instrument assignments for each part from a FlowScene
+ * (checking native `scene.harmonyClips` first, then sequence `harmonyKit` / `harmonyInstrument`).
+ */
+function resolveSceneHarmonyInstruments(
+  scene: FlowScene,
+  sequences: SequencePattern[]
+): Partial<Record<PartId, InstrumentId>> {
+  const found: Partial<Record<PartId, InstrumentId>> = {};
+  if (scene.harmonyClips && scene.harmonyClips.length > 0) {
+    for (const hClip of scene.harmonyClips) {
+      if (!hClip || !hClip.instrument) continue;
+      if (hClip.part === 'drums') {
+        if (isDrumInstrument(hClip.instrument)) found.drums = hClip.instrument;
+      } else if (isMelodicInstrument(hClip.instrument)) {
+        found[hClip.part] = hClip.instrument;
+      }
+    }
+  }
+
+  // Fallback: inspect primary sequence for Harmony routing if clips were omitted
+  const primarySeqId = scene.blocks[0]?.seqId;
+  const seq = primarySeqId ? sequences.find((s) => s.id === primarySeqId) : undefined;
+  if (seq) {
+    if (!found.drums) {
+      const kit = seq.tracks.find((t) => isDrumInstrument(t.harmonyKit))?.harmonyKit;
+      if (kit) found.drums = kit;
+    }
+    if (seq.harmonyClips && seq.harmonyClips.length > 0) {
+      for (const hClip of seq.harmonyClips) {
+        if (!hClip || found[hClip.part]) continue;
+        if (hClip.part === 'drums' && isDrumInstrument(hClip.instrument)) {
+          found.drums = hClip.instrument;
+        } else if (hClip.part !== 'drums' && isMelodicInstrument(hClip.instrument)) {
+          found[hClip.part] = hClip.instrument;
+        }
+      }
+    }
+    if (!found.arp && seq.pianoRollNotes) {
+      const firstInst = seq.pianoRollNotes.find((n) => isMelodicInstrument(n.harmonyInstrument))?.harmonyInstrument;
+      if (firstInst) found.arp = firstInst;
+    }
+  }
+  return found;
+}
+
+/**
  * Build a complete multitrack TimelineSession from an ordered list of TimedSectionSpans
- * (either from a compiled Flow Plan or a captured FlowTake).
+ * (either from a compiled Flow Plan or a captured FlowTake), preserving Harmony Lab
+ * instrument assignments across all tracks and clips.
  */
 export function createTimelineFromSpans(params: {
   name: string;
@@ -291,6 +340,38 @@ export function createTimelineFromSpans(params: {
   const tracks = createDefaultTimelineTracks();
   const sceneMap = new Map(scenes.map((s) => [s.id, s]));
 
+  // Pass 1: discover Harmony Lab instrument assignments from all referenced scenes
+  // so track defaults preserve the exact instruments chosen in Harmony Lab.
+  const sceneInstruments = new Map<string, Partial<Record<PartId, InstrumentId>>>();
+  const primaryTrackInstruments: Partial<Record<PartId, InstrumentId>> = {};
+  for (const span of spans) {
+    const scene = sceneMap.get(span.sceneId);
+    if (!scene) continue;
+    let insts = sceneInstruments.get(scene.id);
+    if (!insts) {
+      insts = resolveSceneHarmonyInstruments(scene, sequences);
+      sceneInstruments.set(scene.id, insts);
+    }
+    for (const part of ['chords', 'arp', 'bass', 'drums'] as const) {
+      if (!primaryTrackInstruments[part] && insts[part]) {
+        primaryTrackInstruments[part] = insts[part];
+      }
+    }
+  }
+
+  for (const track of tracks) {
+    if (track.kind === 'chords' && primaryTrackInstruments.chords) {
+      track.instrument = primaryTrackInstruments.chords;
+    } else if (track.kind === 'arp' && primaryTrackInstruments.arp) {
+      track.instrument = primaryTrackInstruments.arp;
+    } else if (track.kind === 'bass' && primaryTrackInstruments.bass) {
+      track.instrument = primaryTrackInstruments.bass;
+    } else if (track.kind === 'drums' && primaryTrackInstruments.drums) {
+      track.instrument = primaryTrackInstruments.drums;
+    }
+  }
+
+  const trackById = new Map(tracks.map((t) => [t.id, t]));
   const clips: TimelineClip[] = [];
   const sectionMarkers: TimelineSectionMarker[] = [];
 
@@ -309,6 +390,7 @@ export function createTimelineFromSpans(params: {
 
     const lengthTicks = Math.max(1, span.endTick - span.startTick);
     const notesByPart = extractSpanNotesByPart(span, scene, sequences);
+    const insts = sceneInstruments.get(scene.id) ?? {};
 
     const partToTrack: { part: 'chords' | 'arp' | 'bass' | 'drums'; trackId: string }[] = [
       { part: 'chords', trackId: 'trk-chords' },
@@ -320,6 +402,8 @@ export function createTimelineFromSpans(params: {
     for (const { part, trackId } of partToTrack) {
       const notes = notesByPart[part];
       if (notes.length === 0) continue;
+      const trackInst = trackById.get(trackId)?.instrument;
+      const scenePartInst = insts[part];
       clips.push({
         id: `clip-${span.id}-${part}`,
         trackId,
@@ -335,6 +419,7 @@ export function createTimelineFromSpans(params: {
         loop: false,
         loopLengthTicks: lengthTicks,
         quantizeGridTicks: 0,
+        ...(scenePartInst && scenePartInst !== trackInst ? { instrument: scenePartInst } : {}),
         notes,
       });
     }
@@ -350,6 +435,9 @@ export function createTimelineFromSpans(params: {
     bpm,
     swing,
     totalTicks,
+    loopEnabled: false,
+    loopStartTick: 0,
+    loopEndTick: totalTicks,
     tracks,
     clips,
     sectionMarkers,
@@ -393,30 +481,51 @@ export function recomputeTotalTicks(session: TimelineSession): number {
 
 export function addTimelineTrack(
   session: TimelineSession,
-  spec: { name: string; kind: TrackKind; color?: PadAccentColor; inputSource?: 'none' | 'keys' | 'pads' | 'both' }
+  spec: {
+    name: string;
+    kind: TrackKind;
+    color?: PadAccentColor;
+    inputSource?: 'none' | 'keys' | 'pads' | 'both' | 'audio';
+    instrument?: InstrumentId | 'synth' | 'kit' | 'audio';
+  }
 ): TimelineSession {
   const usedChannels = new Set(session.tracks.map((t) => t.midiChannel));
   let ch = spec.kind === 'drums' || spec.kind === 'pads' ? 9 : 0;
   if (ch !== 9) {
     while (usedChannels.has(ch) || ch === 9) ch = (ch + 1) % 16;
   }
+  const isAudio = spec.kind === 'audio';
+  const defaultInstrument: InstrumentId | 'synth' | 'kit' | 'audio' =
+    spec.instrument ??
+    (isAudio
+      ? 'audio'
+      : spec.kind === 'pads' || spec.kind === 'drums'
+        ? 'kit'
+        : spec.kind === 'bass'
+          ? 'subBass'
+          : spec.kind === 'chords'
+            ? 'keys'
+            : spec.kind === 'arp'
+              ? 'pluck'
+              : 'synth');
   const newTrack: TimelineTrack = {
     id: createUniqueId('trk'),
     name: spec.name.trim() || `Track ${session.tracks.length + 1}`,
     kind: spec.kind,
     color: spec.color ?? (spec.kind === 'pads' || spec.kind === 'drums' ? 'emerald' : 'violet'),
-    inputSource: spec.inputSource ?? (spec.kind === 'pads' || spec.kind === 'drums' ? 'pads' : 'keys'),
+    inputSource: spec.inputSource ?? (isAudio ? 'audio' : spec.kind === 'pads' || spec.kind === 'drums' ? 'pads' : 'keys'),
     armed: true,
-    monitor: true,
+    monitor: !isAudio,
     muted: false,
     solo: false,
     gain: 0.9,
     pan: 0,
     reverbSend: 0.15,
     delaySend: 0.08,
-    instrument: spec.kind === 'pads' || spec.kind === 'drums' ? 'kit' : 'synth',
+    instrument: defaultInstrument,
     midiChannel: ch,
     midiProgram: 0,
+    ...(isAudio ? { audioInputDeviceId: '', latencyOffsetMs: 45, takeLanes: [], compRegions: [], takeLanesExpanded: true } : {}),
   };
   return {
     ...session,
@@ -429,9 +538,44 @@ export function updateTimelineTrack(
   trackId: string,
   patch: Partial<TimelineTrack>
 ): TimelineSession {
+  const nextTracks = session.tracks.map((t) => (t.id === trackId ? { ...t, ...patch } : t));
+  // When the user explicitly reassigns a track's instrument, clear per-clip overrides on that track
+  // so the chosen instrument takes effect immediately across all clips on the track.
+  const nextClips =
+    patch.instrument !== undefined
+      ? session.clips.map((c) => {
+          if (c.trackId !== trackId || c.instrument === undefined) return c;
+          const { instrument: _drop, ...rest } = c;
+          return rest;
+        })
+      : session.clips;
   return {
     ...session,
-    tracks: session.tracks.map((t) => (t.id === trackId ? { ...t, ...patch } : t)),
+    tracks: nextTracks,
+    clips: nextClips,
+  };
+}
+
+export function setTimelineLoopRegion(
+  session: TimelineSession,
+  patch: { loopEnabled?: boolean; loopStartTick?: number; loopEndTick?: number }
+): TimelineSession {
+  const total = Math.max(TICKS_PER_BAR, Math.round(session.totalTicks));
+  const rawStart =
+    patch.loopStartTick !== undefined
+      ? Math.max(0, Math.round(patch.loopStartTick))
+      : session.loopStartTick ?? 0;
+  const rawEnd =
+    patch.loopEndTick !== undefined
+      ? Math.round(patch.loopEndTick)
+      : session.loopEndTick ?? total;
+  const loopStartTick = Math.min(Math.max(0, total - TICKS_PER_QUARTER), rawStart);
+  const loopEndTick = Math.min(total, Math.max(loopStartTick + TICKS_PER_QUARTER, rawEnd));
+  return {
+    ...session,
+    loopEnabled: patch.loopEnabled !== undefined ? patch.loopEnabled : Boolean(session.loopEnabled),
+    loopStartTick,
+    loopEndTick,
   };
 }
 
@@ -461,6 +605,7 @@ export function duplicateTimelineClip(
     ...clip,
     id: newClipId,
     name: `${clip.name} (Copy)`,
+    linkedSourceId: undefined,
     startTick: clip.startTick + (offsetTicks ?? clip.lengthTicks),
     notes: clip.notes.map((n) => ({ ...n, id: createUniqueId('nt') })),
     controllers: clip.controllers ? clip.controllers.map((cc) => ({ ...cc, id: createUniqueId('cc') })) : undefined,
@@ -581,6 +726,13 @@ export function toggleTimelineClipLoop(session: TimelineSession, clipId: string)
   return {
     ...session,
     clips: session.clips.map((c) => (c.id === clipId ? { ...c, loop: !c.loop } : c)),
+  };
+}
+
+export function toggleTimelineClipMute(session: TimelineSession, clipId: string): TimelineSession {
+  return {
+    ...session,
+    clips: session.clips.map((c) => (c.id === clipId ? { ...c, muted: !c.muted } : c)),
   };
 }
 

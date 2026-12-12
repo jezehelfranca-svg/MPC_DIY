@@ -36,6 +36,7 @@ import { PlaylistTimelineView } from './PlaylistTimelineView';
 import { SceneLauncher } from './SceneLauncher';
 import { SongFlowView } from './SongFlowView';
 import { TakeTimeline } from './TakeTimeline';
+import type { AudioInputDeviceOption, AudioPermissionState } from './AudioTrackCompPanel';
 import {
   compileFlowPlan,
   type FlowArrangement,
@@ -44,7 +45,7 @@ import {
   type PlaybackSource,
 } from '../engine/flow';
 import type { BankBMode } from '../engine/midi/profiles';
-import type { TimelineSession } from '../engine/timeline';
+import type { TimelineSession, TimelineTrack } from '../engine/timeline';
 
 interface SequencerScreenProps {
   sequences: SequencePattern[];
@@ -138,13 +139,32 @@ interface SequencerScreenProps {
   // ── Release 2: Multitrack Arrangement Timeline & FL Studio Export ──
   timelineSession: TimelineSession | null;
   timelinePlayheadTick: number;
+  isTimelinePaused: boolean;
   isOverdubRecording: boolean;
   onUpdateTimelineSession: (next: TimelineSession) => void;
+  onUpdateTimelineTrack: (trackId: string, patch: Partial<TimelineTrack>) => void;
+  onPlayPauseTimeline: () => void;
+  onStopTimeline: () => void;
   onBuildTimelineFromPlan: () => void;
   onBuildTimelineFromActiveTake: () => void;
   onSeekTimelineTick: (tick: number) => void;
   onToggleOverdubRecord: () => void;
   onOpenFlStudioExport: () => void;
+  // ── Release 3 (PR #12): Audio Tracks, Recording, Latency & Comping ──
+  audioDevices?: AudioInputDeviceOption[];
+  audioPermission?: AudioPermissionState;
+  audioPermissionNotice?: string | null;
+  isAudioRecording?: boolean;
+  audioRecordingTrackId?: string | null;
+  audioInputLevel?: number;
+  onRequestMicPermission?: (deviceId?: string) => void;
+  onToggleAudioRecord?: (trackId: string) => void;
+  onRecordTestTake?: (trackId: string) => void;
+  onImportAudioFile?: (trackId: string, file: File) => void;
+  onAutoCalibrateLatency?: (trackId: string) => void;
+  onLoadDemoLoop?: (trackId: string) => void;
+  onFreezeTakeLoop?: (trackId: string, takeId: string) => void;
+  onRedetectTakeTransients?: (trackId: string, takeId: string, sensitivity: number) => void;
 }
 
 const STEP_COLOR: Record<PadAccentColor, string> = {
@@ -241,13 +261,31 @@ export const SequencerScreen: React.FC<SequencerScreenProps> = ({
   onConvertTakeToSong,
   timelineSession,
   timelinePlayheadTick,
+  isTimelinePaused,
   isOverdubRecording,
   onUpdateTimelineSession,
+  onUpdateTimelineTrack,
+  onPlayPauseTimeline,
+  onStopTimeline,
   onBuildTimelineFromPlan,
   onBuildTimelineFromActiveTake,
   onSeekTimelineTick,
   onToggleOverdubRecord,
   onOpenFlStudioExport,
+  audioDevices,
+  audioPermission,
+  audioPermissionNotice,
+  isAudioRecording,
+  audioRecordingTrackId,
+  audioInputLevel,
+  onRequestMicPermission,
+  onToggleAudioRecord,
+  onRecordTestTake,
+  onImportAudioFile,
+  onAutoCalibrateLatency,
+  onLoadDemoLoop,
+  onFreezeTakeLoop,
+  onRedetectTakeTransients,
 }) => {
   const [subView, setSubView] = useState<'grid' | 'playlist' | 'song' | 'scenes' | 'flow' | 'timeline'>('grid');
   const [viewedBar, setViewedBar] = useState<number>(0);
@@ -664,13 +702,31 @@ export const SequencerScreen: React.FC<SequencerScreenProps> = ({
           onConvertTakeToSong={onConvertTakeToSong}
           timelineSession={timelineSession}
           timelinePlayheadTick={timelinePlayheadTick}
+          isTimelinePaused={isTimelinePaused}
           isOverdubRecording={isOverdubRecording}
           onUpdateTimelineSession={onUpdateTimelineSession}
+          onUpdateTimelineTrack={onUpdateTimelineTrack}
+          onPlayPauseTimeline={onPlayPauseTimeline}
+          onStopTimeline={onStopTimeline}
           onBuildTimelineFromPlan={onBuildTimelineFromPlan}
           onBuildTimelineFromActiveTake={onBuildTimelineFromActiveTake}
           onSeekTimelineTick={onSeekTimelineTick}
           onToggleOverdubRecord={onToggleOverdubRecord}
           onOpenFlStudioExport={onOpenFlStudioExport}
+          audioDevices={audioDevices}
+          audioPermission={audioPermission}
+          audioPermissionNotice={audioPermissionNotice}
+          isAudioRecording={isAudioRecording}
+          audioRecordingTrackId={audioRecordingTrackId}
+          audioInputLevel={audioInputLevel}
+          onRequestMicPermission={onRequestMicPermission}
+          onToggleAudioRecord={onToggleAudioRecord}
+          onRecordTestTake={onRecordTestTake}
+          onImportAudioFile={onImportAudioFile}
+          onAutoCalibrateLatency={onAutoCalibrateLatency}
+          onLoadDemoLoop={onLoadDemoLoop}
+          onFreezeTakeLoop={onFreezeTakeLoop}
+          onRedetectTakeTransients={onRedetectTakeTransients}
         />
       ) : subView === 'flow' ? (
         <SongFlowView

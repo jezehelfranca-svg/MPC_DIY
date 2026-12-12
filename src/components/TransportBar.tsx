@@ -14,9 +14,13 @@ import {
   FolderOpen,
   FilePlus,
   Radio,
+  AlertTriangle,
+  Clock,
+  X,
 } from 'lucide-react';
 import { getCountInBeats, isCountInAccentBeat, type CountInBars } from '../engine/mpcWorkflows';
 import type { PlaybackSource } from '../engine/flow';
+import type { MidiSyncRuntimeStatus } from '../engine/midi/sync';
 
 export type ProjectSaveStatus = 'saved' | 'saving' | 'unsaved' | 'local-off';
 
@@ -99,6 +103,8 @@ interface TransportBarProps {
   onOpenHelp?: () => void;
   playbackSource?: PlaybackSource;
   onOpenMidiSettings?: () => void;
+  midiSyncStatus?: MidiSyncRuntimeStatus;
+  onDismissSyncWarning?: () => void;
 }
 
 export const TransportBar: React.FC<TransportBarProps> = ({
@@ -145,6 +151,8 @@ export const TransportBar: React.FC<TransportBarProps> = ({
   onOpenHelp,
   playbackSource = 'pattern',
   onOpenMidiSettings,
+  midiSyncStatus,
+  onDismissSyncWarning,
 }) => {
   const loadInputRef = useRef<HTMLInputElement>(null);
   const countInTotal = getCountInBeats(countInBars);
@@ -272,13 +280,15 @@ export const TransportBar: React.FC<TransportBarProps> = ({
                 <span
                   data-testid="playback-source-badge"
                   className={`px-1 py-0.5 rounded font-mono text-[9px] font-bold uppercase leading-none ${
-                    playbackSource === 'flow'
-                      ? 'bg-teal-500/20 text-teal-300 border border-teal-500/40'
-                      : playbackSource === 'take'
-                        ? 'bg-violet-500/20 text-violet-300 border border-violet-500/40'
-                        : playbackSource === 'song'
-                          ? 'bg-sky-500/20 text-sky-300 border border-sky-500/40'
-                          : 'bg-[#1a2030] text-[#9aa5ba] border border-[#2a3348]'
+                    playbackSource === 'timeline'
+                      ? 'bg-amber-500/20 text-amber-300 border border-amber-400/50'
+                      : playbackSource === 'flow'
+                        ? 'bg-teal-500/20 text-teal-300 border border-teal-500/40'
+                        : playbackSource === 'take'
+                          ? 'bg-violet-500/20 text-violet-300 border border-violet-500/40'
+                          : playbackSource === 'song'
+                            ? 'bg-sky-500/20 text-sky-300 border border-sky-500/40'
+                            : 'bg-[#1a2030] text-[#9aa5ba] border border-[#2a3348]'
                   }`}
                 >
                   {playbackSource}
@@ -295,8 +305,13 @@ export const TransportBar: React.FC<TransportBarProps> = ({
             <div className="h-6 w-px bg-[#232836]" aria-hidden="true" />
 
             <div className="flex items-center gap-2">
-              <label htmlFor="transport-bpm" className="text-[11px] text-[#8d98ae] whitespace-nowrap">
-                BPM
+              <label htmlFor="transport-bpm" className="text-[11px] text-[#8d98ae] whitespace-nowrap flex items-center gap-1">
+                <span>BPM</span>
+                {midiSyncStatus?.role === 'receive' && midiSyncStatus.lockState === 'locked' && (
+                  <span className="px-1 py-0.5 rounded bg-emerald-500/20 border border-emerald-500/40 text-[9px] font-mono font-bold text-emerald-300 leading-none">
+                    EXT
+                  </span>
+                )}
               </label>
               <input
                 id="transport-bpm"
@@ -339,11 +354,14 @@ export const TransportBar: React.FC<TransportBarProps> = ({
           </div>
         </div>
 
-        {/* Right: Output Level Meter, Web MIDI Readout & Panic */}
-        <div className="flex items-center gap-3">
-          <div className="hidden lg:flex items-center gap-2" aria-label="Master Output Level">
+        {/* Right: Output Level Meter, Sync Badge, Web MIDI Readout & Panic */}
+        <div className="flex items-center gap-2">
+          <div
+            className={`${midiSyncStatus && midiSyncStatus.role !== 'off' ? 'hidden 2xl:flex' : 'hidden xl:flex'} items-center gap-1.5`}
+            aria-label="Master Output Level"
+          >
             <span className="text-[11px] text-[#7b869c]">Out</span>
-            <div className="w-20 h-2 bg-[#090b10] border border-[#232836] rounded-sm overflow-hidden flex items-center">
+            <div className="w-16 h-2 bg-[#090b10] border border-[#232836] rounded-sm overflow-hidden flex items-center">
               <div
                 className="h-full transition-[width] duration-75"
                 style={{
@@ -359,15 +377,52 @@ export const TransportBar: React.FC<TransportBarProps> = ({
             </div>
           </div>
 
+          {midiSyncStatus && midiSyncStatus.role !== 'off' && (
+            <button
+              type="button"
+              data-testid="transport-sync-badge"
+              onClick={onOpenMidiSettings}
+              title="Open External MIDI Sync settings"
+              className={`px-2 py-1.5 rounded-md text-[11px] font-mono font-semibold border flex items-center gap-1 whitespace-nowrap shrink-0 cursor-pointer transition-colors ${
+                midiSyncStatus.lockState === 'lost'
+                  ? 'bg-rose-950/70 text-rose-200 border-rose-500/70 animate-pulse'
+                  : midiSyncStatus.role === 'send'
+                    ? midiSyncStatus.lockState === 'sending'
+                      ? 'bg-teal-950/50 text-teal-200 border-teal-500/50'
+                      : 'bg-amber-950/40 text-amber-200 border-amber-500/40'
+                    : midiSyncStatus.lockState === 'locked'
+                      ? 'bg-emerald-950/50 text-emerald-200 border-emerald-500/50'
+                      : 'bg-amber-950/40 text-amber-200 border-amber-500/40'
+              }`}
+            >
+              {midiSyncStatus.lockState === 'lost' ? (
+                <AlertTriangle className="w-3.5 h-3.5 text-rose-400 shrink-0" />
+              ) : (
+                <Clock className="w-3.5 h-3.5 shrink-0" />
+              )}
+              <span>
+                {midiSyncStatus.lockState === 'lost'
+                  ? 'CLOCK LOST'
+                  : midiSyncStatus.role === 'send'
+                    ? midiSyncStatus.lockState === 'sending'
+                      ? 'SYNC OUT'
+                      : 'SYNC WAIT'
+                    : midiSyncStatus.lockState === 'locked' && midiSyncStatus.externalBpm !== null
+                      ? `EXT ${midiSyncStatus.externalBpm.toFixed(0)}`
+                      : 'EXT WAIT'}
+              </span>
+            </button>
+          )}
+
           <button
             type="button"
             data-testid="midi-settings-btn"
             onClick={onOpenMidiSettings}
-            title="Configure MIDI Performance & Software Control ports"
+            title="Configure MIDI Performance, Software Control & External Sync"
             className="px-2 py-1.5 rounded-md text-xs font-mono bg-[#181d2b] hover:bg-[#232b40] text-[#b4c0d6] hover:text-white border border-[#2a3348] flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer transition-colors"
           >
             <Radio className="w-3.5 h-3.5 text-amber-400 shrink-0" />
-            <span className="max-w-[130px] truncate">{midiStatus}</span>
+            <span className="max-w-[104px] truncate">{midiStatus}</span>
           </button>
 
           <button
@@ -540,6 +595,41 @@ export const TransportBar: React.FC<TransportBarProps> = ({
           </button>
         </div>
       </div>
+
+      {/* Prominent Clock-Loss Warning Strip (PR 13) */}
+      {midiSyncStatus?.lockState === 'lost' && midiSyncStatus.warning && (
+        <div
+          role="alert"
+          data-testid="transport-sync-lost-banner"
+          className="max-w-[1440px] mx-auto mt-2 px-3 py-1.5 rounded border border-rose-500/60 bg-rose-950/50 text-rose-100 flex items-center justify-between gap-2 text-xs"
+        >
+          <div className="flex items-center gap-2 min-w-0">
+            <AlertTriangle className="w-4 h-4 text-rose-400 shrink-0" />
+            <span className="truncate font-medium">{midiSyncStatus.warning}</span>
+          </div>
+          <div className="flex items-center gap-2 shrink-0">
+            {onOpenMidiSettings && (
+              <button
+                type="button"
+                onClick={onOpenMidiSettings}
+                className="px-2 py-0.5 rounded bg-rose-900/70 hover:bg-rose-800/80 border border-rose-400/50 text-[11px] font-semibold cursor-pointer"
+              >
+                Sync Settings
+              </button>
+            )}
+            {onDismissSyncWarning && (
+              <button
+                type="button"
+                onClick={onDismissSyncWarning}
+                aria-label="Dismiss clock loss alert"
+                className="p-0.5 rounded hover:bg-rose-900/70 text-rose-200 cursor-pointer"
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
+            )}
+          </div>
+        </div>
+      )}
     </section>
   );
 };

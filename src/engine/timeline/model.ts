@@ -8,10 +8,90 @@
  */
 import type { PadAccentColor } from '../sequencerLogic';
 import type { InstrumentId } from '../harmony/types';
+import type { TempoChangeEvent, TimeSignatureEvent } from './musicalTiming';
 
-export type TrackKind = 'chords' | 'arp' | 'bass' | 'drums' | 'keys' | 'pads';
+export type TrackKind = 'chords' | 'arp' | 'bass' | 'drums' | 'keys' | 'pads' | 'audio';
 
-export type TrackInputSource = 'none' | 'keys' | 'pads' | 'both';
+export type TrackInputSource = 'none' | 'keys' | 'pads' | 'both' | 'audio';
+
+export type AudioStretchMode = 'off' | 'repitch' | 'granular';
+
+export interface AudioLoopEditConfig {
+  /** Whether loop warp / trim / fade editing is active on this take/clip. */
+  enabled: boolean;
+  /** Non-destructive bypass: restores untouched source audio immediately without losing settings. */
+  bypass: boolean;
+  /** Detected or user-entered original loop tempo (40..240 BPM). */
+  sourceBpm: number;
+  /** Musical length of one loop cycle in bars (e.g. 1, 2, 4, 8). */
+  barsCount: number;
+  /** Number of consecutive bar-locked loop cycles (1..16) with zero cumulative drift. */
+  loopRepeats: number;
+  /** When true, loop automatically tracks the project timeline BPM. */
+  followProjectTempo: boolean;
+  /** Time-stretch engine: pitch-preserving granular/WSOLA, classic repitch, or off. */
+  stretchMode: AudioStretchMode;
+  /** Non-destructive trim start in seconds relative to original source audio. */
+  trimStartSec: number;
+  /** Non-destructive trim end in seconds relative to original source audio. */
+  trimEndSec: number;
+  /** Non-destructive fade-in duration in seconds (0..2). */
+  fadeInSec: number;
+  /** Non-destructive fade-out duration in seconds (0..2). */
+  fadeOutSec: number;
+  /** Transient detection sensitivity (0.1..1.0). */
+  transientSensitivity: number;
+  /** Detected or user-edited transient onset timestamps in seconds (source audio time). */
+  transientMarkersSec: number[];
+  /** True when rendered & frozen to a pre-stretched buffer (zero live DSP stretch overhead). */
+  frozen: boolean;
+  /** Frozen rendered audio asset ID (source `audioAssetId` always remains intact). */
+  frozenAudioAssetId?: string;
+  /** Waveform peaks of the frozen rendered loop. */
+  frozenWaveformPeaks?: number[];
+  /** Target BPM used when generating the current frozen buffer. */
+  frozenAtBpm?: number;
+  /** Duration in seconds of the frozen rendered loop buffer. */
+  frozenDurationSec?: number;
+  /** Measured CPU render time in milliseconds for the last stretch/freeze render. */
+  lastRenderCpuMs?: number;
+  /** Measured realtime CPU load percentage (`renderMs / outputDurationMs * 100`). */
+  lastRenderRealtimePercent?: number;
+}
+
+export interface AudioTakeLane {
+  id: string;
+  name: string;
+  /** References an entry in `project.audioAssets` / IndexedDB `audio` store. */
+  audioAssetId: string;
+  recordedAt: string;
+  /** Timeline tick where this recorded take begins (after latency compensation). */
+  startTick: number;
+  /** Timeline length of this take in 480-PPQ ticks. */
+  lengthTicks: number;
+  /** Source audio duration in seconds. */
+  durationSec: number;
+  sampleRate: number;
+  channels: number;
+  /** Round-trip recording latency compensation applied in milliseconds. */
+  latencyCompMs: number;
+  /** Compact normalized amplitude peaks (0..1) for fast waveform rendering. */
+  waveformPeaks: number[];
+  muted?: boolean;
+  /** Non-destructive loop editing, time-stretch, transient markers, trim/fades, and freeze state. */
+  loopEdit?: AudioLoopEditConfig;
+}
+
+export interface AudioCompRegion {
+  id: string;
+  /** References `AudioTakeLane.id` on the owning track. */
+  takeId: string;
+  /** Half-open timeline range `[startTick, endTick)` in 480-PPQ ticks. */
+  startTick: number;
+  endTick: number;
+  gain?: number;
+  muted?: boolean;
+}
 
 export interface TimelineTrack {
   id: string;
@@ -31,12 +111,22 @@ export interface TimelineTrack {
   reverbSend: number;
   /** Delay aux send (0..1). */
   delaySend: number;
-  /** Sound target: 'synth', 'kit', or a Harmony Lab InstrumentId. */
-  instrument: InstrumentId | 'synth' | 'kit';
+  /** Sound target: 'synth', 'kit', 'audio', or a Harmony Lab InstrumentId. */
+  instrument: InstrumentId | 'synth' | 'kit' | 'audio';
   /** Zero-based MIDI channel (0..15; 9 = drums). */
   midiChannel: number;
   /** General MIDI program number (0..127). */
   midiProgram: number;
+  /** Audio track input device ID (empty string = system default microphone). */
+  audioInputDeviceId?: string;
+  /** Round-trip latency compensation in ms for audio overdubs on this track. */
+  latencyOffsetMs?: number;
+  /** Non-destructive recorded/imported audio take lanes (for `kind === 'audio'`). */
+  takeLanes?: AudioTakeLane[];
+  /** Active non-destructive phrase comping regions referencing `takeLanes`. */
+  compRegions?: AudioCompRegion[];
+  /** UI hint: whether the track's take lanes & comping drawer is expanded. */
+  takeLanesExpanded?: boolean;
 }
 
 export interface RecordedMidiNote {
@@ -72,6 +162,8 @@ export interface TimelineClip {
   id: string;
   trackId: string;
   name: string;
+  /** Defaults to `'midi'` when omitted for full backward compatibility. */
+  clipType?: 'midi' | 'audio';
   sourceSceneId?: string;
   sourceRevision: number;
   /**
@@ -95,6 +187,16 @@ export interface TimelineClip {
   loopLengthTicks: number;
   /** Active quantization grid in ticks (0 = raw/unquantized). */
   quantizeGridTicks: number;
+  /** Optional per-clip instrument override when a scene's Harmony Lab instrument differs from the track default. */
+  instrument?: InstrumentId | 'synth' | 'kit' | 'audio';
+  /** Optional audio clip references (when `clipType === 'audio'`). */
+  audioAssetId?: string;
+  audioOffsetSec?: number;
+  audioDurationSec?: number;
+  waveformPeaks?: number[];
+  sourceTakeId?: string;
+  /** Projected non-destructive loop editing config from the owning take lane. */
+  loopEdit?: AudioLoopEditConfig;
   notes: RecordedMidiNote[];
   controllers?: RecordedMidiCc[];
 }
@@ -115,6 +217,18 @@ export interface TimelineSession {
   bpm: number;
   swing: number;
   totalTicks: number;
+  /** Optional arrangement loop region toggle & bounds (480 PPQ). */
+  loopEnabled?: boolean;
+  loopStartTick?: number;
+  loopEndTick?: number;
+  /** Optional punch-in / punch-out recording range (480 PPQ). */
+  punchInEnabled?: boolean;
+  punchInTick?: number;
+  punchOutTick?: number;
+  /** Release 4: Optional tempo change map (step jumps & smooth BPM ramps). */
+  tempoMap?: TempoChangeEvent[];
+  /** Release 4: Optional odd time signature & mid-song meter change map. */
+  timeSignatures?: TimeSignatureEvent[];
   tracks: TimelineTrack[];
   clips: TimelineClip[];
   sectionMarkers: TimelineSectionMarker[];

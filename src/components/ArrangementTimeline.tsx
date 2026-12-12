@@ -1,5 +1,6 @@
 import React, { useMemo, useState } from 'react';
 import {
+  AudioWaveform,
   Circle,
   Copy,
   Download,
@@ -7,12 +8,17 @@ import {
   Layers,
   Link2,
   Link2Off,
+  Mic,
   Music,
+  Pause,
+  Play,
   Plus,
   Repeat,
   Scissors,
   Sliders,
+  Square,
   Trash2,
+  VolumeX,
   Wand2,
 } from 'lucide-react';
 import {
@@ -22,14 +28,22 @@ import {
   ticksToSeconds,
 } from '../engine/flow/model';
 import {
+  addAudioTrack,
   addTimelineTrack,
+  DEFAULT_RECORDING_LATENCY_MS,
   deleteTimelineClip,
   duplicateTimelineClip,
   editClipNotes,
+  formatTimelinePosition,
   moveTimelineClip,
   quantizeTimelineClip,
+  resolvePunchWindow,
+  resolveTimelineLoopBounds,
+  setTimelineLoopRegion,
+  setTimelinePunchRange,
   splitTimelineClipAtTick,
   toggleTimelineClipLoop,
+  toggleTimelineClipMute,
   trimTimelineClip,
   updateTimelineTrack,
   type ClipEditScope,
@@ -37,6 +51,13 @@ import {
   type TimelineSession,
   type TimelineTrack,
 } from '../engine/timeline';
+import {
+  AudioTrackCompPanel,
+  type AudioInputDeviceOption,
+  type AudioPermissionState,
+} from './AudioTrackCompPanel';
+import { INSTRUMENTS, MELODIC_INSTRUMENT_GROUPS } from '../engine/harmony/instruments';
+import type { InstrumentId } from '../engine/harmony/types';
 import { midiNumberToNoteName } from '../engine/musicTheory';
 import { createUniqueId, type PadAccentColor } from '../engine/sequencerLogic';
 
@@ -56,37 +77,104 @@ const MARKER_DOT: Record<PadAccentColor, string> = {
   violet: 'bg-violet-400',
 };
 
+const DRUM_INSTRUMENTS = INSTRUMENTS.filter((inst) => inst.group === 'drums');
+const MELODIC_BY_GROUP = MELODIC_INSTRUMENT_GROUPS.map((g) => ({
+  group: g.group,
+  label: g.label,
+  items: INSTRUMENTS.filter((inst) => inst.group === g.group),
+})).filter((g) => g.items.length > 0);
+
+function formatPanLabel(pan: number): string {
+  if (Math.abs(pan) < 0.04) return 'C';
+  const pct = Math.round(Math.abs(pan) * 100);
+  return pan < 0 ? `L${pct}` : `R${pct}`;
+}
+
 export interface ArrangementTimelineProps {
   session: TimelineSession | null;
   playheadTick: number;
   isPlaying: boolean;
+  isTimelinePlaying: boolean;
+  isTimelinePaused: boolean;
   isOverdubRecording: boolean;
   onUpdateSession: (next: TimelineSession) => void;
+  onUpdateTrack: (trackId: string, patch: Partial<TimelineTrack>) => void;
+  onPlayPauseTimeline: () => void;
+  onStopTimeline: () => void;
   onBuildFromPlan: () => void;
   onBuildFromActiveTake: () => void;
   hasActiveTake: boolean;
   onSeekTick: (tick: number) => void;
   onToggleOverdubRecord: () => void;
   onOpenFlStudioExport: () => void;
+  /** PR #12 — Audio Tracks, Recording, Latency Calibration, Punch-In & Comping */
+  audioDevices?: AudioInputDeviceOption[];
+  audioPermission?: AudioPermissionState;
+  audioPermissionNotice?: string | null;
+  isAudioRecording?: boolean;
+  audioRecordingTrackId?: string | null;
+  audioInputLevel?: number;
+  onRequestMicPermission?: (deviceId?: string) => void;
+  onToggleAudioRecord?: (trackId: string) => void;
+  onRecordTestTake?: (trackId: string) => void;
+  onImportAudioFile?: (trackId: string, file: File) => void;
+  onAutoCalibrateLatency?: (trackId: string) => void;
+  onLoadDemoLoop?: (trackId: string) => void;
+  onFreezeTakeLoop?: (trackId: string, takeId: string) => void;
+  onRedetectTakeTransients?: (trackId: string, takeId: string, sensitivity: number) => void;
 }
 
 export const ArrangementTimeline: React.FC<ArrangementTimelineProps> = ({
   session,
   playheadTick,
   isPlaying,
+  isTimelinePlaying,
+  isTimelinePaused,
   isOverdubRecording,
   onUpdateSession,
+  onUpdateTrack,
+  onPlayPauseTimeline,
+  onStopTimeline,
   onBuildFromPlan,
   onBuildFromActiveTake,
   hasActiveTake,
   onSeekTick,
   onToggleOverdubRecord,
   onOpenFlStudioExport,
+  audioDevices = [],
+  audioPermission = 'prompt',
+  audioPermissionNotice = null,
+  isAudioRecording = false,
+  audioRecordingTrackId = null,
+  audioInputLevel = 0,
+  onRequestMicPermission,
+  onToggleAudioRecord,
+  onRecordTestTake,
+  onImportAudioFile,
+  onAutoCalibrateLatency,
+  onLoadDemoLoop,
+  onFreezeTakeLoop,
+  onRedetectTakeTransients,
 }) => {
   const [selectedClipId, setSelectedClipId] = useState<string | null>(null);
+  const [selectedAudioTrackId, setSelectedAudioTrackId] = useState<string | null>(null);
   const [editScope, setEditScope] = useState<ClipEditScope>('copy');
   const [snapGridTicks, setSnapGridTicks] = useState<number>(TICKS_PER_QUARTER);
   const [pxPerBar, setPxPerBar] = useState<number>(28);
+
+  const audioTracks = useMemo(
+    () => (session ? session.tracks.filter((t) => t.kind === 'audio') : []),
+    [session]
+  );
+
+  const activeAudioTrack: TimelineTrack | null = useMemo(() => {
+    if (audioTracks.length === 0) return null;
+    if (selectedAudioTrackId) {
+      const found = audioTracks.find((t) => t.id === selectedAudioTrackId);
+      if (found) return found;
+    }
+    return audioTracks.find((t) => t.takeLanesExpanded !== false) ?? audioTracks[0] ?? null;
+  }, [audioTracks, selectedAudioTrackId]);
 
   const selectedClip: TimelineClip | null = useMemo(() => {
     if (!session) return null;
@@ -145,6 +233,20 @@ export const ArrangementTimeline: React.FC<ArrangementTimelineProps> = ({
   const tickToPx = (tick: number) => (tick / Math.max(1, totalBars * TICKS_PER_BAR)) * laneWidthPx;
   const playheadX = tickToPx(playheadTick);
   const totalSec = ticksToSeconds(session.totalTicks, session.bpm);
+  const playheadPos = formatTimelinePosition(playheadTick, session.bpm);
+  const loopBounds = resolveTimelineLoopBounds(session);
+  const loopStartBar = Math.max(1, Math.floor(loopBounds.startTick / TICKS_PER_BAR) + 1);
+  const loopEndBar = Math.max(loopStartBar + 1, Math.ceil(loopBounds.endTick / TICKS_PER_BAR) + 1);
+  const loopLeftPx = tickToPx(loopBounds.startTick);
+  const loopWidthPx = Math.max(8, tickToPx(loopBounds.endTick - loopBounds.startTick));
+
+  const patchTrack = (trackId: string, patch: Partial<TimelineTrack>) => {
+    if (onUpdateTrack) {
+      onUpdateTrack(trackId, patch);
+    } else {
+      onUpdateSession(updateTimelineTrack(session, trackId, patch));
+    }
+  };
 
   const handleTransposeSelected = (semitones: number) => {
     if (!selectedClip) return;
@@ -210,10 +312,226 @@ export const ArrangementTimeline: React.FC<ArrangementTimelineProps> = ({
     if (res.rightClipId) setSelectedClipId(res.rightClipId);
   };
 
+  const handleLoopStartBarChange = (bar1Based: number) => {
+    const safeStartBar = Math.max(1, Math.min(totalBars, Math.round(bar1Based) || 1));
+    const startTick = (safeStartBar - 1) * TICKS_PER_BAR;
+    const minEndTick = Math.min(session.totalTicks, startTick + TICKS_PER_BAR);
+    const nextEndTick = Math.max(minEndTick, loopBounds.endTick);
+    onUpdateSession(
+      setTimelineLoopRegion(session, {
+        loopEnabled: session.loopEnabled,
+        loopStartTick: startTick,
+        loopEndTick: nextEndTick,
+      })
+    );
+  };
+
+  const handleLoopEndBarChange = (bar1BasedExclusive: number) => {
+    const safeEndBar = Math.max(loopStartBar + 1, Math.min(totalBars + 1, Math.round(bar1BasedExclusive) || totalBars + 1));
+    const endTick = Math.min(session.totalTicks, (safeEndBar - 1) * TICKS_PER_BAR);
+    onUpdateSession(
+      setTimelineLoopRegion(session, {
+        loopEnabled: session.loopEnabled,
+        loopStartTick: loopBounds.startTick,
+        loopEndTick: Math.max(loopBounds.startTick + TICKS_PER_QUARTER, endTick),
+      })
+    );
+  };
+
+  const punchBounds = resolvePunchWindow(session);
+  const punchStartBar = Math.floor(punchBounds.startTick / TICKS_PER_BAR) + 1;
+  const punchEndBar = Math.max(punchStartBar + 1, Math.ceil(punchBounds.endTick / TICKS_PER_BAR) + 1);
+  const punchLeftPx = tickToPx(punchBounds.startTick);
+  const punchWidthPx = Math.max(6, tickToPx(punchBounds.endTick - punchBounds.startTick));
+
+  const handlePunchStartBarChange = (bar1Based: number) => {
+    const safeStartBar = Math.max(1, Math.min(totalBars, Math.round(bar1Based) || 1));
+    const startTick = (safeStartBar - 1) * TICKS_PER_BAR;
+    const minEndTick = Math.min(session.totalTicks, startTick + TICKS_PER_BAR);
+    onUpdateSession(
+      setTimelinePunchRange(session, {
+        enabled: session.punchInEnabled,
+        startTick,
+        endTick: Math.max(minEndTick, punchBounds.endTick),
+      })
+    );
+  };
+
+  const handlePunchEndBarChange = (bar1BasedExclusive: number) => {
+    const safeEndBar = Math.max(punchStartBar + 1, Math.min(totalBars + 1, Math.round(bar1BasedExclusive) || punchStartBar + 4));
+    const endTick = Math.min(session.totalTicks, (safeEndBar - 1) * TICKS_PER_BAR);
+    onUpdateSession(
+      setTimelinePunchRange(session, {
+        enabled: session.punchInEnabled,
+        startTick: punchBounds.startTick,
+        endTick: Math.max(punchBounds.startTick + TICKS_PER_QUARTER, endTick),
+      })
+    );
+  };
+
   return (
     <div data-testid="arrangement-timeline" className="flex flex-col gap-2.5">
-      {/* Top Arrangement Toolbar */}
+      {/* Row 1: Multitrack Transport, Synchronized Playhead & Loop Region Controls */}
       <div className="flex flex-wrap items-center justify-between gap-2 bg-[#0c1019] border border-[#1d2333] rounded-md px-2.5 py-2">
+        <div className="flex flex-wrap items-center gap-1.5">
+          <button
+            type="button"
+            data-testid="timeline-play-pause-btn"
+            aria-pressed={isTimelinePlaying}
+            onClick={onPlayPauseTimeline}
+            className={`px-3 py-1 rounded text-xs font-semibold flex items-center gap-1.5 cursor-pointer transition-colors ${
+              isTimelinePlaying
+                ? 'bg-amber-500 hover:bg-amber-400 text-slate-950'
+                : isTimelinePaused
+                  ? 'bg-emerald-500 hover:bg-emerald-400 text-slate-950'
+                  : 'bg-emerald-600 hover:bg-emerald-500 text-white'
+            }`}
+          >
+            {isTimelinePlaying ? (
+              <>
+                <Pause className="w-3.5 h-3.5 fill-current" />
+                <span>Pause</span>
+              </>
+            ) : (
+              <>
+                <Play className="w-3.5 h-3.5 fill-current" />
+                <span>{isTimelinePaused ? 'Resume' : 'Play Timeline'}</span>
+              </>
+            )}
+          </button>
+
+          <button
+            type="button"
+            data-testid="timeline-stop-btn"
+            onClick={onStopTimeline}
+            className="px-2.5 py-1 rounded bg-[#161c2a] hover:bg-[#222b40] border border-[#2a3348] text-xs font-semibold text-[#dce4f2] flex items-center gap-1 cursor-pointer"
+          >
+            <Square className="w-3 h-3 fill-current" />
+            <span>Stop</span>
+          </button>
+
+          <div
+            data-testid="timeline-playhead-readout"
+            className="px-2.5 py-1 rounded bg-[#070a10] border border-[#242c40] font-mono text-[11px] tabular-nums flex items-center gap-2"
+          >
+            <span className={isTimelinePlaying ? 'text-teal-300 font-bold' : isTimelinePaused ? 'text-amber-300 font-bold' : 'text-[#dbe4f5]'}>
+              {playheadPos.barBeatLabel}
+            </span>
+            <span className="text-[#6f7c96]">·</span>
+            <span className="text-[#9aa6be]">{playheadPos.timeLabel}</span>
+            {isTimelinePaused && (
+              <span className="px-1 py-0.2 rounded bg-amber-500/20 text-amber-300 text-[9px] font-bold uppercase">
+                Paused
+              </span>
+            )}
+          </div>
+
+          {/* Loop Region Toggle & Bounds */}
+          <div className="flex items-center gap-1 bg-[#090c13] border border-[#222a3d] rounded px-1.5 py-0.5">
+            <button
+              type="button"
+              data-testid="timeline-loop-toggle"
+              aria-pressed={loopBounds.enabled}
+              onClick={() =>
+                onUpdateSession(
+                  setTimelineLoopRegion(session, {
+                    loopEnabled: !loopBounds.enabled,
+                    loopStartTick: loopBounds.startTick,
+                    loopEndTick: loopBounds.endTick,
+                  })
+                )
+              }
+              className={`px-2 py-0.5 rounded text-[11px] font-semibold flex items-center gap-1 cursor-pointer transition-colors ${
+                loopBounds.enabled
+                  ? 'bg-amber-500 text-slate-950'
+                  : 'text-[#8e9ab0] hover:text-white'
+              }`}
+            >
+              <Repeat className="w-3 h-3" />
+              <span>Loop</span>
+            </button>
+            <label className="flex items-center gap-1 font-mono text-[10px] text-[#8d9ab2] pl-1">
+              <span>B</span>
+              <input
+                type="number"
+                aria-label="Loop Start Bar"
+                data-testid="timeline-loop-start"
+                min={1}
+                max={totalBars}
+                value={loopStartBar}
+                onChange={(e) => handleLoopStartBarChange(Number(e.target.value))}
+                className="w-14 bg-[#121726] border border-[#28324a] rounded px-1.5 py-0.5 text-[10px] text-[#eef3fc] text-right tabular-nums"
+              />
+            </label>
+            <span className="text-[10px] text-[#6d7990]">→</span>
+            <label className="flex items-center gap-1 font-mono text-[10px] text-[#8d9ab2]">
+              <span>B</span>
+              <input
+                type="number"
+                aria-label="Loop End Bar"
+                data-testid="timeline-loop-end"
+                min={loopStartBar + 1}
+                max={totalBars + 1}
+                value={loopEndBar}
+                onChange={(e) => handleLoopEndBarChange(Number(e.target.value))}
+                className="w-14 bg-[#121726] border border-[#28324a] rounded px-1.5 py-0.5 text-[10px] text-[#eef3fc] text-right tabular-nums"
+              />
+            </label>
+          </div>
+          {/* Punch-In / Punch-Out Toggle & Bar Range */}
+          <div className="flex items-center gap-1 bg-[#090c13] border border-[#222a3d] rounded px-1.5 py-0.5">
+            <button
+              type="button"
+              data-testid="timeline-punch-toggle"
+              aria-pressed={punchBounds.enabled}
+              onClick={() =>
+                onUpdateSession(
+                  setTimelinePunchRange(session, {
+                    enabled: !punchBounds.enabled,
+                    startTick: punchBounds.startTick,
+                    endTick: punchBounds.endTick,
+                  })
+                )
+              }
+              className={`px-2 py-0.5 rounded text-[11px] font-semibold flex items-center gap-1 cursor-pointer transition-colors ${
+                punchBounds.enabled
+                  ? 'bg-rose-600 text-white'
+                  : 'text-[#8e9ab0] hover:text-white'
+              }`}
+            >
+              <Mic className="w-3 h-3" />
+              <span>Punch</span>
+            </button>
+            <label className="flex items-center gap-1 font-mono text-[10px] text-[#8d9ab2] pl-0.5">
+              <span>B</span>
+              <input
+                type="number"
+                aria-label="Punch-In Start Bar"
+                data-testid="timeline-punch-start"
+                min={1}
+                max={totalBars}
+                value={punchStartBar}
+                onChange={(e) => handlePunchStartBarChange(Number(e.target.value))}
+                className="w-12 bg-[#121726] border border-[#28324a] rounded px-1 py-0.5 text-[10px] text-[#eef3fc] text-right tabular-nums"
+              />
+            </label>
+            <span className="text-[10px] text-[#6d7990]">→</span>
+            <label className="flex items-center gap-1 font-mono text-[10px] text-[#8d9ab2]">
+              <span>B</span>
+              <input
+                type="number"
+                aria-label="Punch-Out End Bar"
+                data-testid="timeline-punch-end"
+                min={punchStartBar + 1}
+                max={totalBars + 1}
+                value={punchEndBar}
+                onChange={(e) => handlePunchEndBarChange(Number(e.target.value))}
+                className="w-12 bg-[#121726] border border-[#28324a] rounded px-1 py-0.5 text-[10px] text-[#eef3fc] text-right tabular-nums"
+              />
+            </label>
+          </div>
+        </div>
+
         <div className="flex flex-wrap items-center gap-1.5">
           <button
             type="button"
@@ -232,20 +550,35 @@ export const ArrangementTimeline: React.FC<ArrangementTimelineProps> = ({
 
           <button
             type="button"
+            data-testid="add-audio-track-btn"
+            onClick={() => {
+              const res = addAudioTrack(session);
+              onUpdateSession(res.session);
+              setSelectedAudioTrackId(res.track.id);
+            }}
+            className="px-2 py-1 rounded bg-violet-600/25 hover:bg-violet-600/40 border border-violet-500/50 text-[11px] font-semibold text-violet-200 flex items-center gap-1 cursor-pointer"
+          >
+            <AudioWaveform className="w-3 h-3" />
+            <span>+ Audio Track</span>
+          </button>
+
+          <button
+            type="button"
             data-testid="add-timeline-track-btn"
             onClick={() =>
               onUpdateSession(
                 addTimelineTrack(session, {
-                  name: `Keys Overdub ${session.tracks.length - 3}`,
+                  name: `MIDI Track ${session.tracks.length + 1}`,
                   kind: 'keys',
                   inputSource: 'keys',
+                  instrument: 'keys',
                 })
               )
             }
             className="px-2 py-1 rounded bg-[#161c2a] hover:bg-[#21293d] border border-[#2a3348] text-[11px] font-semibold text-[#dce4f2] flex items-center gap-1 cursor-pointer"
           >
             <Plus className="w-3 h-3" />
-            <span>Add Track</span>
+            <span>Add MIDI Track</span>
           </button>
 
           <button
@@ -267,6 +600,23 @@ export const ArrangementTimeline: React.FC<ArrangementTimelineProps> = ({
               Load Take
             </button>
           )}
+        </div>
+      </div>
+
+      {/* Row 2: Scope, Snap, Zoom & Export */}
+      <div className="flex flex-wrap items-center justify-between gap-2 px-2.5 py-1.5 rounded bg-[#0a0d15] border border-[#1a2030]">
+        <div
+          data-testid="arrangement-summary"
+          className="flex flex-wrap items-center gap-2 font-mono text-[11px] text-[#9aa6be]"
+        >
+          <span>
+            <strong className="text-[#e6ecf8]">{session.name}</strong> · {session.tracks.length} tracks ·{' '}
+            {session.clips.length} clips · {session.sectionMarkers.length} markers
+          </span>
+          <span className="text-[#5d6880]">|</span>
+          <span>
+            {totalBars} bars ({totalSec.toFixed(1)}s @ {session.bpm} BPM)
+          </span>
         </div>
 
         <div className="flex flex-wrap items-center gap-1.5">
@@ -337,133 +687,255 @@ export const ArrangementTimeline: React.FC<ArrangementTimelineProps> = ({
         </div>
       </div>
 
-      {/* Summary Strip */}
-      <div
-        data-testid="arrangement-summary"
-        className="flex flex-wrap items-center justify-between gap-2 px-2.5 py-1 rounded bg-[#0a0d15] border border-[#1a2030] font-mono text-[11px] text-[#9aa6be]"
-      >
-        <span>
-          <strong className="text-[#e6ecf8]">{session.name}</strong> · {session.tracks.length} tracks ·{' '}
-          {session.clips.length} clips · {session.sectionMarkers.length} markers
-        </span>
-        <span>
-          {totalBars} bars · {session.totalTicks.toLocaleString()} ticks ({totalSec.toFixed(1)}s @ {session.bpm} BPM)
-        </span>
-      </div>
-
       {/* Multitrack Grid: Fixed Track Headers + Scrollable Clip Lanes */}
       <div className="rounded-md border border-[#1f2636] bg-[#07090f] flex overflow-hidden">
         {/* Left Track Header Column */}
-        <div className="w-[184px] shrink-0 border-r border-[#1f2636] bg-[#0b0e17] flex flex-col">
+        <div className="w-[232px] shrink-0 border-r border-[#1f2636] bg-[#0b0e17] flex flex-col">
           {/* Header Spacer matching Marker + Bar Ruler */}
-          <div className="h-[46px] border-b border-[#1f2636] px-2.5 flex items-center justify-between font-mono text-[10px] uppercase tracking-wider text-[#73809b]">
-            <span>Tracks</span>
-            <span>Arm · M · S</span>
+          <div className="h-[46px] border-b border-[#1f2636] px-2.5 flex items-center justify-between gap-2 font-mono text-[10px] uppercase tracking-wider text-[#73809b] whitespace-nowrap">
+            <span>Track / Inst</span>
+            <span>R · M · S</span>
           </div>
 
-          {session.tracks.map((track) => (
-            <div
-              key={track.id}
-              data-testid={`timeline-track-header-${track.id}`}
-              className="h-[58px] border-b border-[#171d2c] px-2 py-1.5 flex flex-col justify-between"
-            >
-              <div className="flex items-center justify-between gap-1">
-                <div className="flex items-center gap-1.5 min-w-0">
-                  <span className={`w-2 h-2 rounded-full shrink-0 ${MARKER_DOT[track.color]}`} />
-                  <span className="text-[11px] font-semibold text-[#e6ecf8] truncate">{track.name}</span>
+          {session.tracks.map((track) => {
+            const isAudioTrack = track.kind === 'audio';
+            const isDrumTrack = track.kind === 'drums' || track.kind === 'pads';
+            const takeCount = track.takeLanes?.length ?? 0;
+            return (
+              <div
+                key={track.id}
+                data-testid={`timeline-track-header-${track.id}`}
+                className={`h-[82px] border-b border-[#171d2c] px-2 py-1.5 flex flex-col justify-between gap-1 ${
+                  isAudioTrack && activeAudioTrack?.id === track.id ? 'bg-violet-500/10' : ''
+                }`}
+              >
+                {/* Row 1: Name + Instrument Selector (or Takes Drawer toggle for Audio Track) */}
+                <div className="flex items-center justify-between gap-1">
+                  <div className="flex items-center gap-1.5 min-w-0">
+                    <span className={`w-2 h-2 rounded-full shrink-0 ${MARKER_DOT[track.color]}`} />
+                    <span className="text-[11px] font-semibold text-[#e6ecf8] truncate">{track.name}</span>
+                  </div>
+                  {isAudioTrack ? (
+                    <button
+                      type="button"
+                      data-testid={`track-takes-toggle-${track.id}`}
+                      onClick={() => {
+                        setSelectedAudioTrackId(track.id);
+                        patchTrack(track.id, { takeLanesExpanded: true });
+                      }}
+                      className="px-1.5 py-0.5 rounded bg-violet-500/20 hover:bg-violet-500/35 border border-violet-400/50 text-[9px] font-mono text-violet-200 flex items-center gap-1 shrink-0 cursor-pointer"
+                    >
+                      <AudioWaveform className="w-2.5 h-2.5" />
+                      <span>Takes ({takeCount})</span>
+                    </button>
+                  ) : (
+                    <select
+                      aria-label={`${track.name} Instrument`}
+                      data-testid={`track-instrument-${track.id}`}
+                      value={track.instrument}
+                      onChange={(e) =>
+                        patchTrack(track.id, {
+                          instrument: e.target.value as InstrumentId | 'synth' | 'kit',
+                        })
+                      }
+                      className="bg-[#121726] border border-[#263047] rounded px-1 py-0.5 text-[9px] font-mono text-amber-200 max-w-[108px] truncate cursor-pointer"
+                    >
+                      {isDrumTrack ? (
+                        <>
+                          <optgroup label="MPC Pads">
+                            <option value="kit">MPC Pad Kit</option>
+                          </optgroup>
+                          <optgroup label="Harmony Drum Kits">
+                            {DRUM_INSTRUMENTS.map((inst) => (
+                              <option key={inst.id} value={inst.id}>
+                                {inst.name}
+                              </option>
+                            ))}
+                          </optgroup>
+                        </>
+                      ) : (
+                        <>
+                          <optgroup label="MPC Synth">
+                            <option value="synth">MPC Synth</option>
+                          </optgroup>
+                          {MELODIC_BY_GROUP.map((grp) => (
+                            <optgroup key={grp.group} label={grp.label}>
+                              {grp.items.map((inst) => (
+                                <option key={inst.id} value={inst.id}>
+                                  {inst.name}
+                                </option>
+                              ))}
+                            </optgroup>
+                          ))}
+                          <optgroup label="Drum Kits">
+                            <option value="kit">MPC Pad Kit</option>
+                            {DRUM_INSTRUMENTS.map((inst) => (
+                              <option key={inst.id} value={inst.id}>
+                                {inst.name}
+                              </option>
+                            ))}
+                          </optgroup>
+                        </>
+                      )}
+                    </select>
+                  )}
                 </div>
-                <span className="font-mono text-[9px] text-[#7c88a3] shrink-0">Ch {track.midiChannel + 1}</span>
-              </div>
 
-              <div className="flex items-center justify-between gap-1">
-                <select
-                  aria-label={`${track.name} Input Source`}
-                  value={track.inputSource}
-                  onChange={(e) =>
-                    onUpdateSession(
-                      updateTimelineTrack(session, track.id, {
-                        inputSource: e.target.value as TimelineTrack['inputSource'],
-                      })
-                    )
-                  }
-                  className="bg-[#121726] border border-[#252e44] rounded px-1 py-0.5 text-[9px] font-mono text-[#b5c2db] max-w-[60px]"
-                >
-                  <option value="keys">Keys</option>
-                  <option value="pads">Pads</option>
-                  <option value="both">Both</option>
-                  <option value="none">Off</option>
-                </select>
+                {/* Row 2: Input Source + Arm / Monitor / Mute / Solo */}
+                <div className="flex items-center justify-between gap-1">
+                  <div className="flex items-center gap-1">
+                    {isAudioTrack ? (
+                      <span className="font-mono text-[9px] text-violet-300/90">
+                        Mic · {track.latencyOffsetMs ?? DEFAULT_RECORDING_LATENCY_MS}ms
+                      </span>
+                    ) : (
+                      <>
+                        <select
+                          aria-label={`${track.name} Input Source`}
+                          value={track.inputSource}
+                          onChange={(e) =>
+                            patchTrack(track.id, {
+                              inputSource: e.target.value as TimelineTrack['inputSource'],
+                            })
+                          }
+                          className="bg-[#121726] border border-[#252e44] rounded px-1 py-0.5 text-[9px] font-mono text-[#b5c2db] max-w-[56px]"
+                        >
+                          <option value="keys">Keys</option>
+                          <option value="pads">Pads</option>
+                          <option value="both">Both</option>
+                          <option value="none">Off</option>
+                        </select>
+                        <span className="font-mono text-[9px] text-[#6d7990]">Ch {track.midiChannel + 1}</span>
+                      </>
+                    )}
+                  </div>
 
-                <div className="flex items-center gap-0.5">
-                  <button
-                    type="button"
-                    aria-label={`Arm ${track.name}`}
-                    aria-pressed={track.armed}
-                    onClick={() =>
-                      onUpdateSession(updateTimelineTrack(session, track.id, { armed: !track.armed }))
-                    }
-                    className={`w-5 h-5 rounded text-[10px] font-bold cursor-pointer ${
-                      track.armed
-                        ? 'bg-rose-600 text-white'
-                        : 'bg-[#161c2a] text-[#7c88a3] hover:text-white'
-                    }`}
-                  >
-                    R
-                  </button>
-                  <button
-                    type="button"
-                    aria-label={`Monitor ${track.name}`}
-                    aria-pressed={track.monitor}
-                    onClick={() =>
-                      onUpdateSession(updateTimelineTrack(session, track.id, { monitor: !track.monitor }))
-                    }
-                    className={`w-5 h-5 rounded flex items-center justify-center cursor-pointer ${
-                      track.monitor
-                        ? 'bg-amber-500/25 text-amber-300 border border-amber-400/50'
-                        : 'bg-[#161c2a] text-[#6d7990] hover:text-white'
-                    }`}
-                  >
-                    <Headphones className="w-2.5 h-2.5" />
-                  </button>
-                  <button
-                    type="button"
-                    aria-label={`Mute ${track.name}`}
-                    aria-pressed={track.muted}
-                    onClick={() =>
-                      onUpdateSession(updateTimelineTrack(session, track.id, { muted: !track.muted }))
-                    }
-                    className={`w-5 h-5 rounded text-[10px] font-bold cursor-pointer ${
-                      track.muted
-                        ? 'bg-rose-500/80 text-white'
-                        : 'bg-[#161c2a] text-[#7c88a3] hover:text-white'
-                    }`}
-                  >
-                    M
-                  </button>
-                  <button
-                    type="button"
-                    aria-label={`Solo ${track.name}`}
-                    aria-pressed={track.solo}
-                    onClick={() =>
-                      onUpdateSession(updateTimelineTrack(session, track.id, { solo: !track.solo }))
-                    }
-                    className={`w-5 h-5 rounded text-[10px] font-bold cursor-pointer ${
-                      track.solo
-                        ? 'bg-amber-400 text-slate-950'
-                        : 'bg-[#161c2a] text-[#7c88a3] hover:text-white'
-                    }`}
-                  >
-                    S
-                  </button>
+                  <div className="flex items-center gap-0.5">
+                    <button
+                      type="button"
+                      aria-label={`Arm ${track.name}`}
+                      data-testid={`track-arm-${track.id}`}
+                      aria-pressed={track.armed}
+                      onClick={() => patchTrack(track.id, { armed: !track.armed })}
+                      className={`w-5 h-5 rounded text-[10px] font-bold cursor-pointer ${
+                        track.armed
+                          ? 'bg-rose-600 text-white'
+                          : 'bg-[#161c2a] text-[#7c88a3] hover:text-white'
+                      }`}
+                    >
+                      R
+                    </button>
+                    <button
+                      type="button"
+                      aria-label={`Monitor ${track.name}`}
+                      aria-pressed={track.monitor}
+                      onClick={() => patchTrack(track.id, { monitor: !track.monitor })}
+                      className={`w-5 h-5 rounded flex items-center justify-center cursor-pointer ${
+                        track.monitor
+                          ? 'bg-amber-500/25 text-amber-300 border border-amber-400/50'
+                          : 'bg-[#161c2a] text-[#6d7990] hover:text-white'
+                      }`}
+                    >
+                      <Headphones className="w-2.5 h-2.5" />
+                    </button>
+                    <button
+                      type="button"
+                      aria-label={`Mute ${track.name}`}
+                      data-testid={`track-mute-${track.id}`}
+                      aria-pressed={track.muted}
+                      onClick={() => patchTrack(track.id, { muted: !track.muted })}
+                      className={`w-5 h-5 rounded text-[10px] font-bold cursor-pointer ${
+                        track.muted
+                          ? 'bg-rose-500/80 text-white'
+                          : 'bg-[#161c2a] text-[#7c88a3] hover:text-white'
+                      }`}
+                    >
+                      M
+                    </button>
+                    <button
+                      type="button"
+                      aria-label={`Solo ${track.name}`}
+                      data-testid={`track-solo-${track.id}`}
+                      aria-pressed={track.solo}
+                      onClick={() => patchTrack(track.id, { solo: !track.solo })}
+                      className={`w-5 h-5 rounded text-[10px] font-bold cursor-pointer ${
+                        track.solo
+                          ? 'bg-amber-400 text-slate-950'
+                          : 'bg-[#161c2a] text-[#7c88a3] hover:text-white'
+                      }`}
+                    >
+                      S
+                    </button>
+                  </div>
+                </div>
+
+                {/* Row 3: Per-Track Volume & Pan Controls */}
+                <div className="flex items-center gap-2">
+                  <div className="flex items-center gap-1 flex-1 min-w-0">
+                    <span className="font-mono text-[8px] text-[#7c88a3] uppercase">Vol</span>
+                    <input
+                      type="range"
+                      aria-label={`${track.name} Volume`}
+                      data-testid={`track-gain-${track.id}`}
+                      min={0}
+                      max={1.4}
+                      step={0.02}
+                      value={track.gain}
+                      onChange={(e) => patchTrack(track.id, { gain: Number(e.target.value) })}
+                      className="studio-slider flex-1 min-w-[44px]"
+                    />
+                    <span className="font-mono text-[8px] text-[#9eb0cc] tabular-nums w-6 text-right">
+                      {Math.round(track.gain * 100)}
+                    </span>
+                  </div>
+                  <div className="flex items-center gap-1 w-[84px] shrink-0">
+                    <span className="font-mono text-[8px] text-[#7c88a3] uppercase">Pan</span>
+                    <input
+                      type="range"
+                      aria-label={`${track.name} Pan`}
+                      data-testid={`track-pan-${track.id}`}
+                      min={-1}
+                      max={1}
+                      step={0.05}
+                      value={track.pan}
+                      onChange={(e) => patchTrack(track.id, { pan: Number(e.target.value) })}
+                      className="studio-slider w-10"
+                    />
+                    <span className="font-mono text-[8px] text-[#9eb0cc] tabular-nums w-6 text-right">
+                      {formatPanLabel(track.pan)}
+                    </span>
+                  </div>
                 </div>
               </div>
-            </div>
-          ))}
+            );
+          })}
         </div>
 
         {/* Right Scrollable Ruler + Clip Lanes */}
         <div className="flex-1 overflow-x-auto relative">
           <div className="relative" style={{ width: `${laneWidthPx}px` }}>
+            {/* Loop Region Overlay across Ruler & Track Lanes */}
+            {loopBounds.enabled && (
+              <div
+                data-testid="timeline-loop-overlay"
+                style={{ left: `${loopLeftPx}px`, width: `${loopWidthPx}px` }}
+                className="absolute top-[22px] bottom-0 bg-amber-400/10 border-x border-amber-400/60 pointer-events-none z-10"
+              >
+                <div className="h-[3px] w-full bg-amber-400/80" />
+              </div>
+            )}
+
+            {/* Punch-In / Punch-Out Region Overlay */}
+            {punchBounds.enabled && (
+              <div
+                data-testid="timeline-punch-overlay"
+                style={{ left: `${punchLeftPx}px`, width: `${punchWidthPx}px` }}
+                className="absolute top-[22px] bottom-0 bg-rose-500/12 border-x border-rose-500/75 pointer-events-none z-10"
+              >
+                <div className="h-[3px] w-full bg-rose-500" />
+              </div>
+            )}
+
             {/* Section Markers Row */}
             <div
               data-testid="timeline-markers-row"
@@ -486,6 +958,7 @@ export const ArrangementTimeline: React.FC<ArrangementTimelineProps> = ({
 
             {/* Bar Ruler Row (Click to Seek) */}
             <div
+              data-testid="timeline-bar-ruler"
               className="relative h-[24px] border-b border-[#1f2636] bg-[#080b12] cursor-pointer"
               onClick={(e) => {
                 const rect = e.currentTarget.getBoundingClientRect();
@@ -513,11 +986,15 @@ export const ArrangementTimeline: React.FC<ArrangementTimelineProps> = ({
             {/* Track Lanes */}
             {session.tracks.map((track) => {
               const trackClips = session.clips.filter((c) => c.trackId === track.id);
+              const anySolo = session.tracks.some((t) => t.solo);
+              const laneDimmed = track.muted || (anySolo && !track.solo);
               return (
                 <div
                   key={track.id}
                   data-testid={`timeline-lane-${track.id}`}
-                  className="relative h-[58px] border-b border-[#171d2c]"
+                  className={`relative h-[82px] border-b border-[#171d2c] transition-opacity ${
+                    laneDimmed ? 'opacity-45' : ''
+                  }`}
                 >
                   {/* Subtle 4-bar gridlines */}
                   {Array.from({ length: Math.ceil(totalBars / 4) }, (_, idx) => (
@@ -539,31 +1016,61 @@ export const ArrangementTimeline: React.FC<ArrangementTimelineProps> = ({
                         data-testid={`timeline-clip-${clip.id}`}
                         onClick={() => setSelectedClipId(clip.id)}
                         style={{ left: `${left}px`, width: `${width}px` }}
-                        className={`absolute top-1 bottom-1 rounded border px-1.5 py-0.5 text-left flex flex-col justify-between overflow-hidden transition-shadow cursor-pointer ${
+                        className={`absolute top-1.5 bottom-1.5 rounded border px-1.5 py-1 text-left flex flex-col justify-between overflow-hidden transition-shadow cursor-pointer ${
                           CLIP_STYLE[track.color]
                         } ${isSelected ? 'ring-2 ring-white/90 z-10' : 'opacity-90 hover:opacity-100'} ${
-                          clip.muted ? 'opacity-40 line-through' : ''
+                          clip.muted ? 'opacity-35 line-through' : ''
                         }`}
                       >
                         <div className="flex items-center justify-between gap-1 text-[10px] font-semibold leading-tight truncate">
                           <span className="truncate">{clip.name}</span>
                           {clip.loop && <Repeat className="w-2.5 h-2.5 shrink-0 opacity-80" />}
                         </div>
-                        {/* Mini MIDI note density strip */}
-                        <div className="relative h-3.5 w-full overflow-hidden opacity-80">
-                          {clip.notes.slice(0, 28).map((n) => {
-                            const nLeft = (n.startTick / Math.max(1, clip.lengthTicks)) * 100;
-                            const nWidth = Math.max(2, (n.durationTicks / Math.max(1, clip.lengthTicks)) * 100);
-                            const yPct = 100 - Math.max(0, Math.min(100, ((n.midi - 30) / 60) * 100));
-                            return (
-                              <span
-                                key={n.id}
-                                style={{ left: `${nLeft}%`, width: `${nWidth}%`, top: `${yPct * 0.7}%` }}
-                                className="absolute h-[2px] rounded-full bg-current"
-                              />
-                            );
-                          })}
-                        </div>
+                        {/* Audio Waveform OR Mini MIDI Note Density Strip */}
+                        {clip.clipType === 'audio' ? (
+                          <div className="relative h-7 w-full overflow-hidden opacity-90">
+                            <svg
+                              viewBox={`0 0 ${Math.max(40, (clip.waveformPeaks?.length ?? 16) * 3)} 28`}
+                              preserveAspectRatio="none"
+                              className="w-full h-full block"
+                              aria-hidden="true"
+                            >
+                              {(clip.waveformPeaks && clip.waveformPeaks.length > 0
+                                ? clip.waveformPeaks
+                                : [0.2, 0.4, 0.35, 0.5, 0.25, 0.4]
+                              ).map((peak, pIdx, arr) => {
+                                const bw = Math.max(40, arr.length * 3) / arr.length;
+                                const amp = Math.max(1.5, Math.min(1, peak) * 12);
+                                return (
+                                  <rect
+                                    key={pIdx}
+                                    x={pIdx * bw + 0.3}
+                                    y={14 - amp}
+                                    width={Math.max(1, bw - 0.6)}
+                                    height={amp * 2}
+                                    rx={0.5}
+                                    fill="currentColor"
+                                  />
+                                );
+                              })}
+                            </svg>
+                          </div>
+                        ) : (
+                          <div className="relative h-7 w-full overflow-hidden opacity-85">
+                            {clip.notes.slice(0, 32).map((n) => {
+                              const nLeft = (n.startTick / Math.max(1, clip.lengthTicks)) * 100;
+                              const nWidth = Math.max(2, (n.durationTicks / Math.max(1, clip.lengthTicks)) * 100);
+                              const yPct = 100 - Math.max(0, Math.min(100, ((n.midi - 30) / 60) * 100));
+                              return (
+                                <span
+                                  key={n.id}
+                                  style={{ left: `${nLeft}%`, width: `${nWidth}%`, top: `${yPct * 0.78}%` }}
+                                  className="absolute h-[2.5px] rounded-full bg-current"
+                                />
+                              );
+                            })}
+                          </div>
+                        )}
                       </button>
                     );
                   })}
@@ -576,15 +1083,42 @@ export const ArrangementTimeline: React.FC<ArrangementTimelineProps> = ({
               data-testid="arrangement-playhead"
               style={{ left: `${playheadX}px` }}
               className={`absolute top-0 bottom-0 w-0.5 pointer-events-none z-20 ${
-                isPlaying ? 'bg-teal-300 shadow-[0_0_8px_rgba(94,234,212,0.85)]' : 'bg-amber-400/80'
+                isTimelinePlaying || isPlaying
+                  ? 'bg-teal-300 shadow-[0_0_8px_rgba(94,234,212,0.85)]'
+                  : 'bg-amber-400/80'
               }`}
             />
           </div>
         </div>
       </div>
 
-      {/* Selected Clip Inspector & Inline Note Editor */}
-      {selectedClip && selectedTrack && (
+      {/* Audio Track Input, Latency Calibration, Take Lanes & Reversible Phrase Comping Drawer */}
+      {activeAudioTrack && (
+        <AudioTrackCompPanel
+          session={session}
+          track={activeAudioTrack}
+          playheadTick={playheadTick}
+          audioDevices={audioDevices}
+          audioPermission={audioPermission}
+          audioPermissionNotice={audioPermissionNotice}
+          isAudioRecording={isAudioRecording}
+          audioRecordingTrackId={audioRecordingTrackId}
+          audioInputLevel={audioInputLevel}
+          onUpdateSession={onUpdateSession}
+          onUpdateTrack={patchTrack}
+          onRequestMicPermission={(deviceId) => onRequestMicPermission?.(deviceId)}
+          onToggleAudioRecord={(trackId) => onToggleAudioRecord?.(trackId)}
+          onRecordTestTake={(trackId) => onRecordTestTake?.(trackId)}
+          onImportAudioFile={(trackId, file) => onImportAudioFile?.(trackId, file)}
+          onAutoCalibrateLatency={(trackId) => onAutoCalibrateLatency?.(trackId)}
+          onLoadDemoLoop={(trackId) => onLoadDemoLoop?.(trackId)}
+          onFreezeTakeLoop={(trackId, takeId) => onFreezeTakeLoop?.(trackId, takeId)}
+          onRedetectTakeTransients={(trackId, takeId, sens) => onRedetectTakeTransients?.(trackId, takeId, sens)}
+        />
+      )}
+
+      {/* Selected Clip Inspector & Inline Note Editor (for MIDI clips) */}
+      {selectedClip && selectedTrack && selectedClip.clipType !== 'audio' && (
         <div
           data-testid="clip-inspector"
           className="rounded-md border border-[#222a3d] bg-[#0c1019] p-2.5 flex flex-col gap-2"
@@ -613,6 +1147,7 @@ export const ArrangementTimeline: React.FC<ArrangementTimelineProps> = ({
             <div className="flex flex-wrap items-center gap-1">
               <button
                 type="button"
+                data-testid="clip-move-left-btn"
                 onClick={() =>
                   onUpdateSession(
                     moveTimelineClip(session, selectedClip.id, selectedClip.startTick - snapGridTicks, snapGridTicks)
@@ -624,6 +1159,7 @@ export const ArrangementTimeline: React.FC<ArrangementTimelineProps> = ({
               </button>
               <button
                 type="button"
+                data-testid="clip-move-right-btn"
                 onClick={() =>
                   onUpdateSession(
                     moveTimelineClip(session, selectedClip.id, selectedClip.startTick + snapGridTicks, snapGridTicks)
@@ -644,6 +1180,7 @@ export const ArrangementTimeline: React.FC<ArrangementTimelineProps> = ({
               </button>
               <button
                 type="button"
+                data-testid="clip-trim-short-btn"
                 onClick={() =>
                   onUpdateSession(
                     trimTimelineClip(session, selectedClip.id, 'end', -TICKS_PER_BAR, TICKS_PER_QUARTER)
@@ -655,6 +1192,7 @@ export const ArrangementTimeline: React.FC<ArrangementTimelineProps> = ({
               </button>
               <button
                 type="button"
+                data-testid="clip-trim-long-btn"
                 onClick={() =>
                   onUpdateSession(
                     trimTimelineClip(session, selectedClip.id, 'end', TICKS_PER_BAR, TICKS_PER_QUARTER)
@@ -666,6 +1204,7 @@ export const ArrangementTimeline: React.FC<ArrangementTimelineProps> = ({
               </button>
               <button
                 type="button"
+                data-testid="clip-dup-btn"
                 onClick={() => {
                   const res = duplicateTimelineClip(session, selectedClip.id);
                   onUpdateSession(res.session);
@@ -675,6 +1214,20 @@ export const ArrangementTimeline: React.FC<ArrangementTimelineProps> = ({
               >
                 <Copy className="w-3 h-3" />
                 <span>Dup</span>
+              </button>
+              <button
+                type="button"
+                data-testid="clip-mute-btn"
+                aria-pressed={selectedClip.muted}
+                onClick={() => onUpdateSession(toggleTimelineClipMute(session, selectedClip.id))}
+                className={`px-2 py-0.5 rounded border text-[10px] font-semibold flex items-center gap-1 cursor-pointer ${
+                  selectedClip.muted
+                    ? 'bg-rose-500/25 border-rose-400 text-rose-200'
+                    : 'bg-[#151b29] border-[#283248] text-[#9aa6be]'
+                }`}
+              >
+                <VolumeX className="w-3 h-3" />
+                <span>Mute</span>
               </button>
               <button
                 type="button"
