@@ -506,7 +506,8 @@ function sanitizePianoRollNotes(raw: unknown, stepsCount: number, where: string,
       dropped++;
       continue;
     }
-    const step = int(n.step, 0, stepsCount - 1, 0);
+    const step = n.step >= stepsCount ? stepsCount - 1 : Math.max(0, n.step);
+    const gate = num(n.durationSteps, 0, stepsCount, 1);
     let id = typeof n.id === 'string' ? n.id.slice(0, 80) : '';
     for (let suffix = out.length; !id || ids.has(id); suffix++) id = `pn-${suffix}`;
     ids.add(id);
@@ -514,7 +515,7 @@ function sanitizePianoRollNotes(raw: unknown, stepsCount: number, where: string,
       id,
       midi: int(n.midi, 0, 127, 60),
       step,
-      durationSteps: int(n.durationSteps, 1, stepsCount - step, 1),
+      durationSteps: Math.min(gate || 1, stepsCount - step),
       velocity: num(n.velocity, 0.01, 1, 0.8),
     });
   }

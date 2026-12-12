@@ -7,7 +7,7 @@ import {
   type MirrorMode,
 } from './musicTheory';
 import { sanitizePatch, type SynthPatch } from './patchDesigner';
-import { buildPianoRollStepMap, computeKeygroupGateEnvelope, type KeygroupGateEnvelope } from './pianoRoll';
+import { buildPianoRollStepMap, computeKeygroupGateEnvelope, pianoRollOnsetSec, type KeygroupGateEnvelope } from './pianoRoll';
 import { getKeygroupSemitoneOffset } from './pitchDetect';
 import { synthesizePadBuffer } from './sampleFactory';
 import type { ChopSlot } from './chopArranger';
@@ -32,6 +32,9 @@ export interface ScheduledStepTime {
   stepIdx: number;
   timeSec: number;
   stepDurationSec: number;
+  // Window to the following swung step, independent of the note's gate.
+  stepWindowSec?: number;
+  spanEndSec?: number;
   sequence?: SequencePattern;
   velocityScale?: number; // layer volume, defaults to 1
 }
@@ -64,6 +67,7 @@ export function computeSequenceSchedule(
         stepIdx: getLayerStepIndex(globalStep, layer.seq),
         timeSec,
         stepDurationSec: baseStepSec,
+        stepWindowSec: baseStepSec + getSwingOffsetMs(globalStep + 1, bpm, swing) / 1000 - swingSec,
         sequence: layer.seq,
         velocityScale: layer.volume,
       });
@@ -107,6 +111,7 @@ export function computeSongSchedule(
             stepIdx: getLayerStepIndex(stepIdx, layer.seq),
             timeSec: cursorSec + stepIdx * baseStepSec + swingSec,
             stepDurationSec: baseStepSec,
+            stepWindowSec: baseStepSec + getSwingOffsetMs(stepIdx + 1, useBpm, useSwing) / 1000 - swingSec,
             sequence: layer.seq,
             velocityScale: layer.volume,
           });
@@ -142,7 +147,8 @@ export function getPianoRollEndSec(events: ScheduledStepTime[]): number {
     const notes = ev.sequence?.pianoRollNotes;
     if (!notes || (ev.velocityScale ?? 1) <= 0) continue;
     for (const note of buildPianoRollStepMap(notes).get(ev.stepIdx) ?? []) {
-      end = Math.max(end, ev.timeSec + note.durationSteps * ev.stepDurationSec);
+      const start = pianoRollOnsetSec(note.step, ev.timeSec, ev.stepWindowSec ?? ev.stepDurationSec);
+      if (start < (ev.spanEndSec ?? Infinity)) end = Math.max(end, start + note.durationSteps * ev.stepDurationSec);
     }
   }
   return end;
@@ -620,12 +626,14 @@ async function renderEventsToWavBlob(params: {
         seq.pianoRollTarget === 'keygroup' && seq.pianoRollPadId ? findPadById(seq.pianoRollPadId) : null;
       for (const note of buildPianoRollStepMap(seq.pianoRollNotes).get(stepIdx) ?? []) {
         const noteName = midiNumberToNoteName(note.midi);
+        const onset = pianoRollOnsetSec(note.step, timeSec, ev.stepWindowSec ?? stepDurationSec);
+        if (onset >= (ev.spanEndSec ?? Infinity)) continue;
         const gateSec = note.durationSteps * stepDurationSec;
         const vel = note.velocity * velScale;
         if (keygroupPad) {
-          scheduleKeygroupNote(keygroupPad, noteName, timeSec, gateSec, vel, `${seq.id}:pianoroll`);
+          scheduleKeygroupNote(keygroupPad, noteName, onset, gateSec, vel, `${seq.id}:pianoroll`);
         }
-        else scheduleSynthNote(noteName, timeSec, gateSec, vel * 0.72); // same level as synth tracks
+        else scheduleSynthNote(noteName, onset, gateSec, vel * 0.72); // same level as synth tracks
       }
     }
 

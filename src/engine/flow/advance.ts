@@ -173,12 +173,8 @@ export function requestSceneLaunch(
   }
   if (!node) return state;
 
-  // Second tap on the exact same queued node/scene cancels the queued launch
-  if (
-    state.pendingLaunch &&
-    (state.pendingLaunch.nodeId === node.id ||
-      (target.sceneId && state.pendingLaunch.sceneId === target.sceneId))
-  ) {
+  // Scene instances can have different exits. Cancel only the exact node.
+  if (state.pendingLaunch?.nodeId === node.id) {
     return { ...state, pendingLaunch: null };
   }
 
@@ -393,8 +389,8 @@ export function advanceOneFlowStep(
   if (state.ended) return null;
 
   let active = state;
-  let enteredReason: TransitionReason | undefined;
-  let sectionChanged = false;
+  let enteredReason = state.entryReason;
+  let sectionChanged = !!enteredReason;
 
   // Check if a queued manual launch takes effect right at this tick (before committing this step)
   if (active.pendingLaunch && active.globalTick >= active.pendingLaunch.targetTick) {
@@ -416,6 +412,16 @@ export function advanceOneFlowStep(
     }
   }
 
+  // If the queued override was cancelled between the final step and the
+  // downbeat, take the original exit now, including counted returns and Hold.
+  if (state.deferredExit && enteredReason !== 'manualLaunch') {
+    const boundary = evaluateNodeBoundary(active, arrangement);
+    if (boundary.nextState.ended) return null;
+    active = boundary.nextState;
+    enteredReason = boundary.reason;
+    sectionChanged = true;
+  }
+
   const scene = findScene(arrangement, active.currentSceneId);
   if (!scene) {
     return null;
@@ -431,6 +437,8 @@ export function advanceOneFlowStep(
     globalTick: nextGlobalTick,
     scheduledThroughTick: Math.max(active.scheduledThroughTick, nextGlobalTick),
     localStep: nextLocalStep,
+    entryReason: undefined,
+    deferredExit: false,
   };
 
   // If this was the final step of the scene, prepare the transition for the next tick
@@ -438,10 +446,10 @@ export function advanceOneFlowStep(
   if (nextLocalStep >= sceneSteps) {
     if (nextState.pendingLaunch && nextState.pendingLaunch.targetTick <= nextGlobalTick) {
       // Let the next call's manualLaunch check handle the jump cleanly at the downbeat
-      nextState = { ...nextState, localStep: 0 };
+      nextState = { ...nextState, localStep: 0, deferredExit: true };
     } else {
       const boundary = evaluateNodeBoundary(nextState, arrangement);
-      nextState = boundary.nextState;
+      nextState = { ...boundary.nextState, entryReason: boundary.reason };
     }
   }
 

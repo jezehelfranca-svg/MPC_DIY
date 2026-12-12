@@ -7,6 +7,7 @@ import {
   autoPickPorts,
   loadSavedControllerProfile,
   saveControllerProfile,
+  updateTransportBinding,
   type ControllerProfile,
   type MidiTransportBinding,
   type TransportActionId,
@@ -83,10 +84,7 @@ export function useMidiInputs(callbacks: Omit<MidiRouterCallbacks, 'onLearnedBin
       onChopTap: () => callbacksRef.current.onChopTap?.() ?? false,
       onLearnedBinding: (action: TransportActionId, binding: MidiTransportBinding) => {
         setLearnAction(null);
-        setProfile((prev) => ({
-          ...prev,
-          transportBindings: { ...prev.transportBindings, [action]: binding },
-        }));
+        setProfile((prev) => updateTransportBinding(prev, action, binding));
       },
       onMonitor: (entry: MidiMonitorEntry) => {
         setMonitorLog((prev) => [entry, ...prev.slice(0, 29)]);
@@ -139,23 +137,34 @@ export function useMidiInputs(callbacks: Omit<MidiRouterCallbacks, 'onLearnedBin
 
     const syncInputs = () => {
       if (!midiAccess || cancelled) return;
-      const currentIds = new Set<string>();
-      const nextPorts: MidiPortSummary[] = [];
+      const currentInputs = new Map<string, MIDIInput>();
 
       for (const input of midiAccess.inputs.values()) {
-        currentIds.add(input.id);
-        nextPorts.push({
-          id: input.id,
-          name: input.name || 'MIDI Input',
-          manufacturer: input.manufacturer || '',
-          state: input.state,
-        });
+        if (input.state === 'connected') currentInputs.set(input.id, input);
+      }
+      const nextPorts = Array.from(currentInputs.values(), (input) => ({
+        id: input.id,
+        name: input.name || 'MIDI Input',
+        manufacturer: input.manufacturer || '',
+        state: input.state,
+      }));
 
+      for (const [id, input] of attached.entries()) {
+        if (currentInputs.get(id) === input) continue;
+        input.onmidimessage = null;
+        attached.delete(id);
+        routerRef.current?.releasePort(id);
+      }
+
+      const nextResolved = autoPickPorts(nextPorts, profileRef.current);
+      routerRef.current?.setResolvedPorts(nextResolved.performancePortId, nextResolved.controlPortId);
+
+      for (const input of currentInputs.values()) {
         if (!attached.has(input.id)) {
           const portId = input.id;
           const portName = input.name || 'MIDI Input';
           input.onmidimessage = (ev: MIDIMessageEvent) => {
-            if (!ev.data) return;
+            if (!ev.data || input.state !== 'connected' || attached.get(portId) !== input) return;
             routerRef.current?.handleMessage({
               portId,
               portName,
@@ -164,15 +173,6 @@ export function useMidiInputs(callbacks: Omit<MidiRouterCallbacks, 'onLearnedBin
             });
           };
           attached.set(input.id, input);
-        }
-      }
-
-      // Release voices and listeners for disconnected ports
-      for (const [oldId, oldInput] of Array.from(attached.entries())) {
-        if (!currentIds.has(oldId) || oldInput.state === 'disconnected') {
-          oldInput.onmidimessage = null;
-          attached.delete(oldId);
-          routerRef.current?.releasePort(oldId);
         }
       }
 
@@ -185,8 +185,8 @@ export function useMidiInputs(callbacks: Omit<MidiRouterCallbacks, 'onLearnedBin
         if (cancelled) return;
         midiAccess = access;
         setPermissionState('granted');
-        syncInputs();
         access.onstatechange = syncInputs;
+        syncInputs();
       })
       .catch(() => {
         if (!cancelled) setPermissionState('denied');

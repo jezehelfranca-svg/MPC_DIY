@@ -18,6 +18,7 @@ import {
   type FlowTake,
   type TimedSectionSpan,
 } from '../flow/model';
+import { relativeTakeSpans } from '../flow/take';
 import { getSceneBlockAtStep } from '../flow/advance';
 import { DRUM_MIDI } from '../harmony/drums';
 import type {
@@ -139,7 +140,7 @@ function extractSpanNotesByPart(
     drums: [],
   };
 
-  const spanLengthTicks = Math.max(TICKS_PER_SIXTEENTH, span.endTick - span.startTick);
+  const spanLengthTicks = Math.max(1, span.endTick - span.startTick);
   let noteCounter = 1;
 
   // If the scene carries native Harmony Lab clips, expand them directly with exact fractional ticks
@@ -147,11 +148,12 @@ function extractSpanNotesByPart(
     for (const hClip of scene.harmonyClips) {
       const loopTicks = Math.max(TICKS_PER_QUARTER, Math.round(hClip.lengthBeats * TICKS_PER_QUARTER));
       const ch = hClip.part === 'chords' ? 0 : hClip.part === 'arp' ? 1 : hClip.part === 'bass' ? 2 : 9;
-      for (let repStart = 0; repStart < spanLengthTicks; repStart += loopTicks) {
+      const offset = span.sourceOffsetTicks % loopTicks;
+      for (let repStart = -offset; repStart < spanLengthTicks; repStart += loopTicks) {
         for (const n of hClip.notes) {
           const tick = repStart + Math.round(n.time * TICKS_PER_QUARTER);
-          if (tick >= spanLengthTicks) continue;
-          const dur = Math.max(30, Math.min(spanLengthTicks - tick, Math.round(n.duration * TICKS_PER_QUARTER)));
+          if (tick < 0 || tick >= spanLengthTicks) continue;
+          const dur = Math.min(spanLengthTicks - tick, Math.max(30, Math.round(n.duration * TICKS_PER_QUARTER)));
           buckets[hClip.part].push({
             id: `${span.id}-${hClip.part}-${noteCounter++}`,
             midi: n.midi,
@@ -168,11 +170,8 @@ function extractSpanNotesByPart(
   }
 
   // Otherwise extract from the scene's MPC SequencePattern blocks
-  const spanSteps = Math.max(1, Math.floor(spanLengthTicks / TICKS_PER_SIXTEENTH));
+  const spanSteps = Math.max(1, Math.ceil(spanLengthTicks / TICKS_PER_SIXTEENTH));
   const startStepOffset = Math.floor(span.sourceOffsetTicks / TICKS_PER_SIXTEENTH);
-
-  // Track which (blockIndex, localStep) we've visited to emit pianoRollNotes cleanly
-  const emittedPianoBlocks = new Set<string>();
 
   for (let stepInSpan = 0; stepInSpan < spanSteps; stepInSpan++) {
     const localStep = startStepOffset + stepInSpan;
@@ -201,7 +200,7 @@ function extractSpanNotesByPart(
             midi: gmNote,
             rawStartTick: tick,
             startTick: tick,
-            durationTicks: TICKS_PER_SIXTEENTH,
+            durationTicks: Math.min(spanLengthTicks - tick, TICKS_PER_SIXTEENTH),
             velocity: Math.min(1, vel * velScale),
             channel: 9,
             padId: trk.padId,
@@ -246,29 +245,25 @@ function extractSpanNotesByPart(
         }
       }
 
-      // Emit Piano Roll notes once per sequence occurrence inside this span
-      if (seq.pianoRollNotes && seq.pianoRollNotes.length > 0 && stepIdx === 0) {
-        const blockKey = `${seq.id}:${Math.floor(localStep / Math.max(1, seq.stepsCount))}`;
-        if (!emittedPianoBlocks.has(blockKey)) {
-          emittedPianoBlocks.add(blockKey);
-          for (const pn of seq.pianoRollNotes) {
-            const relTick = tick + Math.round(pn.step * TICKS_PER_SIXTEENTH);
-            if (relTick >= spanLengthTicks) continue;
-            const durTicks = Math.max(
-              30,
-              Math.min(spanLengthTicks - relTick, Math.round(pn.durationSteps * TICKS_PER_SIXTEENTH))
-            );
-            buckets.arp.push({
-              id: `${span.id}-arp-${noteCounter++}`,
-              midi: pn.midi,
-              rawStartTick: relTick,
-              startTick: relTick,
-              durationTicks: durTicks,
-              velocity: Math.min(1, pn.velocity * velScale),
-              channel: 1,
-            });
-          }
-        }
+      // A take may enter a sequence halfway through its loop. Emit each onset
+      // from the resolved step, without waiting for the next step zero.
+      for (const pn of seq.pianoRollNotes ?? []) {
+        if (Math.floor(pn.step) !== stepIdx) continue;
+        const relTick = tick + Math.round((pn.step - stepIdx) * TICKS_PER_SIXTEENTH);
+        if (relTick >= spanLengthTicks) continue;
+        const durationTicks = Math.min(
+          spanLengthTicks - relTick,
+          Math.max(30, Math.round(pn.durationSteps * TICKS_PER_SIXTEENTH))
+        );
+        buckets.arp.push({
+          id: `${span.id}-arp-${noteCounter++}`,
+          midi: pn.midi,
+          rawStartTick: relTick,
+          startTick: relTick,
+          durationTicks,
+          velocity: Math.min(1, pn.velocity * velScale),
+          channel: 1,
+        });
       }
     }
   }
@@ -312,7 +307,7 @@ export function createTimelineFromSpans(params: {
     const scene = sceneMap.get(span.sceneId);
     if (!scene) continue;
 
-    const lengthTicks = Math.max(TICKS_PER_SIXTEENTH, span.endTick - span.startTick);
+    const lengthTicks = Math.max(1, span.endTick - span.startTick);
     const notesByPart = extractSpanNotesByPart(span, scene, sequences);
 
     const partToTrack: { part: 'chords' | 'arp' | 'bass' | 'drums'; trackId: string }[] = [
@@ -373,7 +368,7 @@ export function createTimelineFromTake(
     sourceTakeId: take.id,
     bpm: take.bpm,
     swing: take.swing,
-    spans: take.spans,
+    spans: relativeTakeSpans(take),
     scenes,
     sequences,
     sourceRevision: take.sourceRevision,

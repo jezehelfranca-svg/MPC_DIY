@@ -213,7 +213,7 @@ export const TakeTimeline: React.FC<TakeTimelineProps> = ({
     );
   }
 
-  const totalTicks = Math.max(TICKS_PER_BAR, activeTake.endTick - activeTake.startTick);
+  const totalTicks = Math.max(1, activeTake.endTick - activeTake.startTick);
   const totalBarsFloat = totalTicks / TICKS_PER_BAR;
   const wholeBars = Math.max(1, Math.ceil(totalBarsFloat));
   const durationSec = Number(ticksToSeconds(totalTicks, activeTake.bpm).toFixed(1));

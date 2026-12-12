@@ -76,6 +76,26 @@ export function recordTakeSpanEntry(
   });
 }
 
+/** Scheduled spans can be ahead of the audible clock when the player stops. */
+export function captureStopTick(
+  anchor: { gridTime: number; tick: number; stepSec: number } | null,
+  audioTime: number,
+  scheduledThrough: number
+): number {
+  if (!anchor) return scheduledThrough;
+  const elapsed = ((audioTime - anchor.gridTime) / anchor.stepSec) * TICKS_PER_SIXTEENTH;
+  return Math.max(0, Math.min(scheduledThrough, Math.round(anchor.tick + elapsed)));
+}
+
+/** Keep the original location in the take, but start its exports at elapsed time zero. */
+export function relativeTakeSpans(take: FlowTake): TimedSectionSpan[] {
+  return take.spans.map((span) => ({
+    ...span,
+    startTick: span.startTick - take.startTick,
+    endTick: span.endTick - take.startTick,
+  }));
+}
+
 /** Finalizes a take at the exact stop or End tick (no whole-bar rounding). */
 export function finalizeTakeCapture(
   buf: LiveTakeCaptureBuffer,
@@ -84,11 +104,10 @@ export function finalizeTakeCapture(
 ): FlowTake | null {
   if (buf.spans.length === 0 || endTick <= 0) return null;
   const spans = buf.spans
-    .map((s, idx) =>
-      idx === buf.spans.length - 1
-        ? { ...s, endTick: Math.max(s.startTick, endTick) }
-        : { ...s }
-    )
+    .map((s, idx) => ({
+      ...s,
+      endTick: idx === buf.spans.length - 1 ? endTick : Math.min(s.endTick, endTick),
+    }))
     .filter((s) => s.endTick > s.startTick);
 
   if (spans.length === 0) return null;
@@ -154,7 +173,7 @@ export function convertTakeToSongBlocks(
   const sceneMap = new Map<string, FlowScene>();
   for (const s of scenes) sceneMap.set(s.id, s);
   for (const s of take.sceneSnapshots ?? []) {
-    if (!sceneMap.has(s.id)) sceneMap.set(s.id, s);
+    sceneMap.set(s.id, s);
   }
 
   const out: SongBlock[] = [];
