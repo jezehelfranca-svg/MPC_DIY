@@ -6,4 +6,7 @@ export * from './progressions';
 export * from './voicing';
 export * from './arpeggiator';
 export * from './bassline';
+export * from './magentaGrooves';
+export * from './waivopsRhythms';
+export * from './chordRhythms';
 export * from './drums';

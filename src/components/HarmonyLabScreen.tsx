@@ -4,6 +4,8 @@ import { mpcAudio } from '../engine/audioEngine';
 import {
   ARP_PATTERNS,
   BASS_STYLES,
+  CHORD_RHYTHMS,
+  CHORD_RHYTHM_CATEGORIES,
   COLOR_TOKENS,
   DRUM_CATEGORIES,
   DRUM_MIDI,
@@ -19,10 +21,14 @@ import {
   diatonicChords,
   generateArp,
   generateBass,
+  generateChordEvents,
   generateDrums,
   generateProgression,
   getArpPattern,
+  getChordRhythm,
+  getDrumStyle,
   getStyle,
+  isMagentaDrumStyle,
   keyPrefersFlats,
   pitchName,
   resolveToken,
@@ -31,6 +37,7 @@ import {
   type BassStyle,
   type Chord,
   type ChordExtension,
+  type ChordRhythmId,
   type DrumStyleId,
   type InstrumentId,
   type NoteEvent,
@@ -143,6 +150,7 @@ export const HarmonyLabScreen: React.FC<HarmonyLabScreenProps> = ({
   const [genLength, setGenLength] = useState<4 | 8>(4);
   const [followStyleKey, setFollowStyleKey] = useState(false);
   const [voicingStyle, setVoicingStyle] = useState<VoicingStyle>('close');
+  const [chordRhythmId, setChordRhythmId] = useState<ChordRhythmId>('sustain');
   const [centerMidi, setCenterMidi] = useState(60);
   const [voiceLeading, setVoiceLeading] = useState(true);
   const [arpPatternId, setArpPatternId] = useState(ARP_PATTERNS[0].id);
@@ -157,6 +165,11 @@ export const HarmonyLabScreen: React.FC<HarmonyLabScreenProps> = ({
   const [bassStyle, setBassStyle] = useState<BassStyle>('sustain');
   const [drumStyle, setDrumStyle] = useState<DrumStyleId>('boomBap');
   const [drumPerc, setDrumPerc] = useState(true);
+  const [drumFills, setDrumFills] = useState(true);
+  const selectDrumStyle = useCallback((nextStyle: DrumStyleId) => {
+    setDrumStyle(nextStyle);
+    setDrumFills(!isMagentaDrumStyle(nextStyle));
+  }, []);
   const [parts, setParts] = useState<Record<PartId, PartState>>({
     chords: { on: true, instrument: 'pad', volume: 0.7 },
     arp: { on: true, instrument: 'pluck', volume: 0.6 },
@@ -243,10 +256,11 @@ export const HarmonyLabScreen: React.FC<HarmonyLabScreenProps> = ({
     () => voiceProgression(chords, voicingStyle, centerMidi, voiceLeading),
     [chords, voicingStyle, centerMidi, voiceLeading]
   );
+  const activeChordRhythm = useMemo(() => getChordRhythm(chordRhythmId), [chordRhythmId]);
+  const activeDrumStyle = useMemo(() => getDrumStyle(drumStyle), [drumStyle]);
   const chordNotes: NoteEvent[] = useMemo(
-    () =>
-      voiced.flatMap((v, i) => v.map((midi) => ({ midi, time: starts[i], duration: beats[i], velocity: 0.6 }))),
-    [voiced, starts, beats]
+    () => generateChordEvents(voiced, beats, chordRhythmId, { swing }),
+    [voiced, beats, chordRhythmId, swing]
   );
   const arpNotes: NoteEvent[] = useMemo(
     () =>
@@ -267,8 +281,8 @@ export const HarmonyLabScreen: React.FC<HarmonyLabScreenProps> = ({
     [chords, beats, bassStyle, seed]
   );
   const drumNotes: NoteEvent[] = useMemo(
-    () => generateDrums(loopBeats, drumStyle, { swing, perc: drumPerc, seed }),
-    [loopBeats, drumStyle, swing, drumPerc, seed]
+    () => generateDrums(loopBeats, drumStyle, { swing, perc: drumPerc, fills: drumFills, seed }),
+    [loopBeats, drumStyle, swing, drumPerc, drumFills, seed]
   );
   const notesByPart: Record<PartId, NoteEvent[]> = useMemo(
     () => ({ chords: chordNotes, arp: arpNotes, bass: bassNotes, drums: drumNotes }),
@@ -852,11 +866,16 @@ export const HarmonyLabScreen: React.FC<HarmonyLabScreenProps> = ({
       {/* 5. Panels */}
       <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
         <div className={panelCls}>
-          <span className={headCls}>Voicing</span>
+          <div className="flex items-center justify-between gap-2">
+            <span className={headCls}>Voicing &amp; Comping</span>
+            <span className="font-mono text-[10px] text-[#7b879e] tabular-nums">
+              {CHORD_RHYTHMS.length} rhythms
+            </span>
+          </div>
           <label className={labelCls}>
             Style
             <select
-              className={selectCls}
+              className={`${selectCls} flex-1`}
               value={voicingStyle}
               onChange={(e) => setVoicingStyle(e.target.value as VoicingStyle)}
               aria-label="Voicing style"
@@ -868,6 +887,40 @@ export const HarmonyLabScreen: React.FC<HarmonyLabScreenProps> = ({
               ))}
             </select>
           </label>
+          <div className="flex items-center gap-1 min-w-0">
+            <label className={`${labelCls} flex-1 min-w-0`}>
+              <span>Rhythm</span>
+              <select
+                className={`${selectCls} flex-1 w-full`}
+                value={chordRhythmId}
+                onChange={(e) => setChordRhythmId(e.target.value as ChordRhythmId)}
+                aria-label="Chord comping rhythm"
+              >
+                {CHORD_RHYTHM_CATEGORIES.map((category) => (
+                  <optgroup key={category} label={category}>
+                    {CHORD_RHYTHMS.filter((r) => r.category === category).map((r) => (
+                      <option key={r.id} value={r.id} title={r.description}>
+                        {r.name}
+                      </option>
+                    ))}
+                  </optgroup>
+                ))}
+              </select>
+            </label>
+            <button
+              type="button"
+              onClick={() => {
+                const others = CHORD_RHYTHMS.filter((r) => r.id !== chordRhythmId);
+                const pick = others[Math.floor(Math.random() * others.length)];
+                if (pick) setChordRhythmId(pick.id);
+              }}
+              aria-label="Random chord rhythm"
+              title="Random chord rhythm"
+              className={`${btnCls} !px-1.5 !py-1 shrink-0`}
+            >
+              <Dices className="w-3 h-3" />
+            </button>
+          </div>
           <div className={labelCls}>
             Octave
             <button
@@ -899,6 +952,12 @@ export const HarmonyLabScreen: React.FC<HarmonyLabScreenProps> = ({
           >
             Voice leading {voiceLeading ? 'on' : 'off'}
           </button>
+          <p className="text-[11px] text-[#8e9ab0]">{activeChordRhythm.description}</p>
+          {activeChordRhythm.source && (
+            <p className="text-[10px] text-[#6d7a94]" data-testid="chord-rhythm-credit">
+              {activeChordRhythm.source.attribution} · {activeChordRhythm.source.license}
+            </p>
+          )}
         </div>
 
         <div className={`${panelCls} md:col-span-3 order-first`}>
@@ -1055,7 +1114,7 @@ export const HarmonyLabScreen: React.FC<HarmonyLabScreenProps> = ({
               <select
                 className={`${selectCls} flex-1 w-full`}
                 value={drumStyle}
-                onChange={(e) => setDrumStyle(e.target.value as DrumStyleId)}
+                onChange={(e) => selectDrumStyle(e.target.value as DrumStyleId)}
                 aria-label="Drum beat style"
               >
                 {DRUM_CATEGORIES.map((category) => (
@@ -1074,7 +1133,7 @@ export const HarmonyLabScreen: React.FC<HarmonyLabScreenProps> = ({
               onClick={() => {
                 const others = DRUM_STYLES.filter((d) => d.id !== drumStyle);
                 const pick = others[Math.floor(Math.random() * others.length)];
-                if (pick) setDrumStyle(pick.id);
+                if (pick) selectDrumStyle(pick.id);
               }}
               aria-label="Random drum beat"
               title="Random drum beat"
@@ -1083,18 +1142,33 @@ export const HarmonyLabScreen: React.FC<HarmonyLabScreenProps> = ({
               <Dices className="w-3 h-3" />
             </button>
           </div>
-          <button
-            type="button"
-            aria-pressed={drumPerc}
-            onClick={() => setDrumPerc((v) => !v)}
-            className={`${btnCls} self-start ${pressedCls(drumPerc)}`}
-          >
-            Perc
-          </button>
-          <p className="text-[11px] text-[#8e9ab0]">
-            {DRUM_STYLES.find((d) => d.id === drumStyle)?.description}
-          </p>
-          <p className="text-[10px] text-[#5d687e]">Drums follow the Swing slider in the Arpeggiator.</p>
+          <div className="flex flex-wrap items-center gap-1.5">
+            <button
+              type="button"
+              aria-pressed={drumPerc}
+              onClick={() => setDrumPerc((v) => !v)}
+              className={`${btnCls} ${pressedCls(drumPerc)}`}
+            >
+              Perc
+            </button>
+            <button
+              type="button"
+              aria-pressed={drumFills}
+              onClick={() => setDrumFills((v) => !v)}
+              aria-label={`Drum fills ${drumFills ? 'on' : 'off'}`}
+              className={`${btnCls} ${pressedCls(drumFills)}`}
+            >
+              Fills {drumFills ? 'on' : 'off'}
+            </button>
+          </div>
+          <p className="text-[11px] text-[#8e9ab0]">{activeDrumStyle.description}</p>
+          {activeDrumStyle.source ? (
+            <p className="text-[10px] text-[#6d7a94]" data-testid="drum-groove-credit">
+              {activeDrumStyle.source.attribution} · {activeDrumStyle.source.license} · Native human timing
+            </p>
+          ) : (
+            <p className="text-[10px] text-[#5d687e]">Drums follow the Swing slider in the Arpeggiator.</p>
+          )}
         </div>
       </div>
 
@@ -1225,6 +1299,42 @@ export const HarmonyLabScreen: React.FC<HarmonyLabScreenProps> = ({
                     </button>
                   )}
                 </div>
+                {id === 'chords' && (
+                  <div className="flex items-center gap-1 min-w-0">
+                    <label className={`${labelCls} flex-1 min-w-0`}>
+                      <span>Rhythm</span>
+                      <select
+                        className={`${selectCls} flex-1 w-full`}
+                        value={chordRhythmId}
+                        onChange={(e) => setChordRhythmId(e.target.value as ChordRhythmId)}
+                        aria-label="Chords rhythm pattern"
+                      >
+                        {CHORD_RHYTHM_CATEGORIES.map((category) => (
+                          <optgroup key={category} label={category}>
+                            {CHORD_RHYTHMS.filter((r) => r.category === category).map((r) => (
+                              <option key={r.id} value={r.id} title={r.description}>
+                                {r.name}
+                              </option>
+                            ))}
+                          </optgroup>
+                        ))}
+                      </select>
+                    </label>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const others = CHORD_RHYTHMS.filter((r) => r.id !== chordRhythmId);
+                        const pick = others[Math.floor(Math.random() * others.length)];
+                        if (pick) setChordRhythmId(pick.id);
+                      }}
+                      aria-label="Random Chords rhythm"
+                      title="Random Chords rhythm"
+                      className={`${btnCls} !px-1.5 !py-1 shrink-0`}
+                    >
+                      <Dices className="w-3 h-3" />
+                    </button>
+                  </div>
+                )}
                 {id === 'drums' && (
                   <div className="flex items-center gap-1 min-w-0">
                     <label className={`${labelCls} flex-1 min-w-0`}>
@@ -1232,7 +1342,7 @@ export const HarmonyLabScreen: React.FC<HarmonyLabScreenProps> = ({
                       <select
                         className={`${selectCls} flex-1 w-full`}
                         value={drumStyle}
-                        onChange={(e) => setDrumStyle(e.target.value as DrumStyleId)}
+                        onChange={(e) => selectDrumStyle(e.target.value as DrumStyleId)}
                         aria-label="Drums beat pattern"
                       >
                         {DRUM_CATEGORIES.map((category) => (
@@ -1251,7 +1361,7 @@ export const HarmonyLabScreen: React.FC<HarmonyLabScreenProps> = ({
                       onClick={() => {
                         const others = DRUM_STYLES.filter((d) => d.id !== drumStyle);
                         const pick = others[Math.floor(Math.random() * others.length)];
-                        if (pick) setDrumStyle(pick.id);
+                        if (pick) selectDrumStyle(pick.id);
                       }}
                       aria-label="Random Drums beat"
                       title="Random Drums beat"

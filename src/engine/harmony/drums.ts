@@ -1,6 +1,13 @@
 /** Harmony Lab: drum groove generator. Pure and seeded. */
 import type { NoteEvent } from './types';
 import { createRng } from './random';
+import {
+  MAGENTA_GROOVES,
+  MAGENTA_GROOVE_BY_ID,
+  MAGENTA_LANE_ORDER,
+  type MagentaDrumStyleId,
+  type PatternProvenance,
+} from './magentaGrooves';
 
 /** General MIDI drum notes used by the grooves and the drum kits. */
 export const DRUM_MIDI = { kick: 36, rim: 37, snare: 38, clap: 39, closedHat: 42, openHat: 46 } as const;
@@ -13,7 +20,8 @@ export type DrumCategory =
   | 'Bass & UK'
   | 'Afro & Latin'
   | 'Funk, Rock & Jazz'
-  | 'Retro & Experimental';
+  | 'Retro & Experimental'
+  | 'Magenta Live Grooves (CC BY)';
 
 export const DRUM_CATEGORIES: readonly DrumCategory[] = [
   'Hip-Hop & Soul',
@@ -22,9 +30,10 @@ export const DRUM_CATEGORIES: readonly DrumCategory[] = [
   'Afro & Latin',
   'Funk, Rock & Jazz',
   'Retro & Experimental',
+  'Magenta Live Grooves (CC BY)',
 ];
 
-export type DrumStyleId =
+export type StudioDrumStyleId =
   | 'boomBap'
   | 'trap'
   | 'neoSoul'
@@ -62,11 +71,16 @@ export type DrumStyleId =
   | 'electro808'
   | 'idmGlitch';
 
+export type DrumStyleId = StudioDrumStyleId | MagentaDrumStyleId;
+
 export interface DrumStyleInfo {
   id: DrumStyleId;
   name: string;
   category: DrumCategory;
   description: string;
+  /** True for live human-played grooves that already embed real microtiming offsets. */
+  expressive?: boolean;
+  source?: PatternProvenance;
 }
 
 export const DRUM_STYLES: DrumStyleInfo[] = [
@@ -117,10 +131,30 @@ export const DRUM_STYLES: DrumStyleInfo[] = [
   { id: 'synthwave', name: 'Synthwave', category: 'Retro & Experimental', description: 'Steady retro drive with a big backbeat.' },
   { id: 'electro808', name: '80s Electro', category: 'Retro & Experimental', description: 'Syncopated 808 kick, snappy clap and robotic rim pulse.' },
   { id: 'idmGlitch', name: 'IDM / Glitch', category: 'Retro & Experimental', description: 'Fractured asymmetrical kicks with skittering micro-hats.' },
+
+  // Magenta Live Grooves (CC BY 4.0)
+  ...MAGENTA_GROOVES.map((g) => ({
+    id: g.id,
+    name: g.name,
+    category: 'Magenta Live Grooves (CC BY)' as const,
+    description: g.description,
+    expressive: true,
+    source: g.source,
+  })),
 ];
 
+const DRUM_STYLE_BY_ID = new Map<DrumStyleId, DrumStyleInfo>(DRUM_STYLES.map((d) => [d.id, d]));
+
+export function getDrumStyle(id: DrumStyleId): DrumStyleInfo {
+  return DRUM_STYLE_BY_ID.get(id) ?? DRUM_STYLES[0];
+}
+
+export function isMagentaDrumStyle(id: DrumStyleId): id is MagentaDrumStyleId {
+  return id in MAGENTA_GROOVE_BY_ID;
+}
+
 /** One 4/4 bar of 16th steps per lane: 'X' accent, 'x' hit, 'o' ghost, '.' rest. */
-const PATTERNS: Record<DrumStyleId, Record<Lane, string>> = {
+const PATTERNS: Record<StudioDrumStyleId, Record<Lane, string>> = {
   boomBap: {
     kick: 'X......x.xX.....',
     snare: '....X.......X..o',
@@ -438,19 +472,86 @@ const FILLS: [number, Lane, number][][] = [
   [[1, 'kick', 0.55], [2, 'snare', 0.42], [3, 'snare', 0.84], [3, 'clap', 0.58]],
 ];
 
+export interface GenerateDrumsOptions {
+  /** Swing (0..0.5) applied to studio grid beats. Ignored for expressive live grooves to avoid double-swinging. */
+  swing?: number;
+  /** Include percussion/rim lane (default true). */
+  perc?: boolean;
+  /** Seed for turnaround fills. */
+  seed?: number;
+  /** Add a seeded turnaround fill on the final beat of loops >= 8 beats. Defaults to true for studio beats, false for faithful Magenta live grooves. */
+  fills?: boolean;
+}
+
 /**
- * Tiles a one-bar groove across [0, loopBeats). `swing` (0..0.5) delays odd 16ths by that fraction of a step,
- * matching the arpeggiator. Loops of 8 beats or more get a seeded fill in their last beat.
+ * Generates drum NoteEvents across [0, loopBeats).
+ * - Studio beats tile a 1-bar 16th grid with optional `swing` and a seeded turnaround fill on loops >= 8 beats.
+ * - Magenta live grooves tile a 2-bar human performance preserving native microtiming and velocity dynamics without double-swinging.
  */
 export function generateDrums(
   loopBeats: number,
   style: DrumStyleId,
-  options: { swing?: number; perc?: boolean; seed?: number } = {},
+  options: GenerateDrumsOptions = {},
 ): NoteEvent[] {
   if (!(loopBeats > 0) || !Number.isFinite(loopBeats)) return [];
+  const perc = options.perc !== false;
+
+  if (isMagentaDrumStyle(style)) {
+    const groove = MAGENTA_GROOVE_BY_ID[style];
+    const applyFills = options.fills === true && loopBeats >= 8;
+    const fillStartBeat = loopBeats - 1;
+    const notes: NoteEvent[] = [];
+
+    for (let cycleStart = 0; cycleStart < loopBeats - 1e-6; cycleStart += groove.loopBeats) {
+      for (const [beat, laneIndex, velocity] of groove.events) {
+        const lane = MAGENTA_LANE_ORDER[laneIndex];
+        if (!lane) continue;
+        if (lane === 'rim' && !perc) continue;
+        const time = cycleStart + beat;
+        if (time < 0 || time >= loopBeats - 1e-6) continue;
+        if (applyFills && time >= fillStartBeat - 1e-6) continue;
+        notes.push({
+          midi: DRUM_MIDI[lane],
+          time,
+          duration: Math.min(HIT_LENGTH, loopBeats - time),
+          velocity: Math.min(1, Math.max(0.05, velocity)),
+        });
+      }
+    }
+
+    if (applyFills) {
+      const rng = createRng(options.seed ?? 1);
+      const fill = FILLS[Math.floor(rng() * FILLS.length)];
+      const fillHits = new Map<string, { time: number; lane: Lane; velocity: number }>();
+      for (const [offset, lane, velocity] of fill) {
+        if (lane === 'rim' && !perc) continue;
+        const time = fillStartBeat + offset * STEP;
+        if (time >= loopBeats - 1e-6) continue;
+        fillHits.set(`${offset}:${lane}`, { time, lane, velocity: velocity * (0.9 + rng() * 0.2) });
+      }
+      if (perc) {
+        const rimOffset = Math.floor(rng() * 4);
+        const rimTime = fillStartBeat + rimOffset * STEP;
+        if (rimTime < loopBeats - 1e-6) {
+          fillHits.set(`${rimOffset}:rim`, { time: rimTime, lane: 'rim', velocity: 0.25 + rng() * 0.25 });
+        }
+      }
+      for (const { time, lane, velocity } of fillHits.values()) {
+        notes.push({
+          midi: DRUM_MIDI[lane],
+          time,
+          duration: Math.min(HIT_LENGTH, loopBeats - time),
+          velocity: Math.min(1, Math.max(0.05, velocity)),
+        });
+      }
+    }
+
+    return notes.sort((a, b) => a.time - b.time || a.midi - b.midi);
+  }
+
   const pattern = PATTERNS[style];
   const swing = Math.min(0.5, Math.max(0, options.swing ?? 0));
-  const perc = options.perc !== false;
+  const applyFills = options.fills !== false && loopBeats >= 8;
   const totalSteps = Math.ceil(loopBeats / STEP);
 
   // Keyed by step and lane so a fill replaces a groove hit instead of doubling it.
@@ -467,7 +568,7 @@ export function generateDrums(
     }
   }
 
-  if (loopBeats >= 8) {
+  if (applyFills) {
     const rng = createRng(options.seed ?? 1);
     const fill = FILLS[Math.floor(rng() * FILLS.length)];
     const fillStart = totalSteps - 4;
