@@ -66,15 +66,17 @@ const ZONE_LAYOUTS: { id: PadZoneLayout; label: string }[] = [
 const layerFieldClass =
   'w-full bg-[#141824] border border-[#2a3142] rounded px-1.5 py-1 text-xs text-[#e2e8f0] focus:outline-none focus:border-amber-400';
 
-interface LayersPanelProps {
+export interface LayersPanelProps {
   pad: PadConfig;
   /** Every pad across banks A–D (source pad / link pickers). */
   allPads: PadConfig[];
   onUpdatePad: (padId: string, patch: Partial<PadConfig>) => void;
+  /** Stack layer cards in a single column when docked inside the right sidebar. */
+  compact?: boolean;
 }
 
 /** Layers tab: multi-sample layers, touch zones, and cross-bank simultaneous play links. */
-const LayersPanel: React.FC<LayersPanelProps> = ({ pad, allPads, onUpdatePad }) => {
+export const PadLayersPanel: React.FC<LayersPanelProps> = ({ pad, allPads, onUpdatePad, compact = false }) => {
   const [linkTarget, setLinkTarget] = useState('');
   const layers = pad.layers ?? [];
   const linkedIds = pad.linkedPadIds ?? [];
@@ -192,7 +194,7 @@ const LayersPanel: React.FC<LayersPanelProps> = ({ pad, allPads, onUpdatePad }) 
         </p>
       )}
 
-      <div className="grid grid-cols-1 lg:grid-cols-2 gap-2.5">
+      <div className={compact ? 'grid grid-cols-1 gap-2' : 'grid grid-cols-1 lg:grid-cols-2 gap-2.5'}>
         {layers.map((layer, i) => (
           <div
             key={layer.id}
@@ -419,6 +421,10 @@ interface SampleEditorScreenProps {
   onExportChopFlipWav: (slices: SampleSlice[], slots: ChopSlot[]) => void;
   /** Auto-detects the pad's keynote from its trimmed buffer; the Detect button is disabled when absent. */
   onDetectRootNote?: () => void;
+  /** Dock Pad Layers in the right sidebar instead of replacing the center waveform/editor. */
+  layersDockedRight?: boolean;
+  isLayersOpen?: boolean;
+  onToggleLayers?: () => void;
 }
 
 export const SampleEditorScreen: React.FC<SampleEditorScreenProps> = ({
@@ -446,6 +452,9 @@ export const SampleEditorScreen: React.FC<SampleEditorScreenProps> = ({
   onBounceChopFlipToBankD,
   onExportChopFlipWav,
   onDetectRootNote,
+  layersDockedRight = false,
+  isLayersOpen = false,
+  onToggleLayers,
 }) => {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
@@ -742,10 +751,16 @@ export const SampleEditorScreen: React.FC<SampleEditorScreenProps> = ({
             </button>
             <button
               type="button"
-              onClick={() => setEditorMode('layers')}
-              aria-pressed={editorMode === 'layers'}
+              onClick={() => {
+                if (layersDockedRight) {
+                  onToggleLayers?.();
+                  return;
+                }
+                setEditorMode('layers');
+              }}
+              aria-pressed={layersDockedRight ? isLayersOpen : editorMode === 'layers'}
               className={`px-2 py-1 rounded font-semibold cursor-pointer transition-colors ${
-                editorMode === 'layers'
+                (layersDockedRight ? isLayersOpen : editorMode === 'layers')
                   ? 'bg-violet-500 text-slate-950'
                   : 'text-[#9aa5ba] hover:text-white'
               }`}
@@ -1007,8 +1022,8 @@ export const SampleEditorScreen: React.FC<SampleEditorScreenProps> = ({
           onBounceToBankD={() => onBounceChopFlipToBankD(computedSlices, chopSlots)}
           onExportFlipWav={() => onExportChopFlipWav(computedSlices, chopSlots)}
         />
-      ) : editorMode === 'layers' ? (
-        <LayersPanel pad={pad} allPads={pickerPads} onUpdatePad={onUpdatePad} />
+      ) : editorMode === 'layers' && !layersDockedRight ? (
+        <PadLayersPanel pad={pad} allPads={pickerPads} onUpdatePad={onUpdatePad} />
       ) : (
         /* Pad DSP Parameter Grid */
         <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5">

@@ -334,7 +334,7 @@ export const MpcPadMatrix: React.FC<MpcPadMatrixProps> = ({
   return (
     <section
       aria-label="MPC 16-Pad Sampler Matrix"
-      className="bg-[#131722] border border-[#232938] rounded-lg p-3 flex flex-col gap-2.5 h-full justify-between"
+      className="bg-[#131722] border border-[#232938] rounded-lg p-3 flex flex-col gap-2 h-full justify-start"
     >
       {/* Top Row: Pad Bank Selector + Mode Switcher */}
       <div className="flex flex-wrap items-center justify-between gap-1.5">
@@ -934,7 +934,7 @@ export const MpcPadMatrix: React.FC<MpcPadMatrixProps> = ({
       </div>
 
       {/* Footer helper line */}
-      <div className="flex items-center justify-between text-[11px] text-[#7f8ba1] pt-1 border-t border-[#1e2432] gap-2">
+      <div className="mt-auto flex items-center justify-between text-[11px] text-[#7f8ba1] pt-1 border-t border-[#1e2432] gap-2">
         <span className="truncate">
           {performMode === 'mute' ? (
             <>

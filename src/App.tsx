@@ -3,7 +3,7 @@ import { Volume2 } from 'lucide-react';
 import { TransportBar } from './components/TransportBar';
 import { MpcPadMatrix, type PadPerformMode } from './components/MpcPadMatrix';
 import { QLinkPanel, type QLinkBank, type QLinkParam } from './components/QLinkPanel';
-import { SampleEditorScreen } from './components/SampleEditorScreen';
+import { PadLayersPanel, SampleEditorScreen } from './components/SampleEditorScreen';
 import { SequencerScreen } from './components/SequencerScreen';
 import { SynthAiScreen } from './components/SynthAiScreen';
 import { TorusMatrixScreen } from './components/TorusMatrixScreen';
@@ -556,6 +556,7 @@ export default function App() {
   const [noteRepeatDiv, setNoteRepeatDiv] = useState<NoteRepeatDivision>('16n');
   const [keyFocus, setKeyFocus] = useState<'pads' | 'piano'>('pads');
   const [qLinkBank, setQLinkBank] = useState<QLinkBank>('pad');
+  const [rightSidebarTab, setRightSidebarTab] = useState<'qlinks' | 'layers'>('qlinks');
   const [performFx, setPerformFx] = useState<PerformFxValues>(EMPTY_PERFORM_FX);
   const [performHold, setPerformHold] = useState(false);
 
@@ -6978,7 +6979,9 @@ export default function App() {
           {/* Center: Multi-Mode MPC Touchscreen LCD */}
           <section
             aria-label="MPC Touchscreen Display"
-            className="lg:col-span-6 xl:col-span-6 bg-[#131722] border border-[#232938] rounded-lg p-4 flex flex-col"
+            className={`${
+              rightSidebarTab === 'layers' ? 'lg:col-span-5 xl:col-span-5' : 'lg:col-span-6 xl:col-span-6'
+            } bg-[#131722] border border-[#232938] rounded-lg p-4 flex flex-col`}
           >
             <ErrorBoundary
               key={activeScreen}
@@ -7031,6 +7034,9 @@ export default function App() {
                 onBounceChopFlipToBankD={handleBounceChopFlipToBankD}
                 onExportChopFlipWav={handleExportChopFlipWav}
                 onDetectRootNote={handleDetectRootNote}
+                layersDockedRight
+                isLayersOpen={rightSidebarTab === 'layers'}
+                onToggleLayers={() => setRightSidebarTab((t) => (t === 'layers' ? 'qlinks' : 'layers'))}
               />
             )}
 
@@ -7556,14 +7562,73 @@ export default function App() {
             </ErrorBoundary>
           </section>
 
-          {/* Right: 4 Assignable Q-Link Hardware Encoders */}
-          <div className="lg:col-span-2 xl:col-span-2 flex flex-col">
-            <QLinkPanel
-              bank={qLinkBank}
-              onBankChange={handleQLinkBankChange}
-              params={resolvedQLinkParams}
-              automationMode={automationMode}
-            />
+          {/* Right: Q-Link Encoders or Docked Pad Layers Sidebar */}
+          <div
+            className={`${
+              rightSidebarTab === 'layers' ? 'lg:col-span-3 xl:col-span-3' : 'lg:col-span-2 xl:col-span-2'
+            } flex flex-col gap-2`}
+          >
+            <div
+              role="tablist"
+              aria-label="Right Sidebar View"
+              className="grid grid-cols-2 gap-1 bg-[#131722] border border-[#232938] rounded-lg p-1 text-[11px]"
+            >
+              <button
+                type="button"
+                role="tab"
+                aria-selected={rightSidebarTab === 'qlinks'}
+                onClick={() => setRightSidebarTab('qlinks')}
+                className={`px-2 py-1 rounded font-semibold cursor-pointer transition-colors ${
+                  rightSidebarTab === 'qlinks'
+                    ? 'bg-amber-500 text-slate-950'
+                    : 'text-[#9aa5ba] hover:text-white'
+                }`}
+              >
+                Q-Links
+              </button>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={rightSidebarTab === 'layers'}
+                onClick={() => setRightSidebarTab('layers')}
+                className={`px-2 py-1 rounded font-semibold cursor-pointer transition-colors truncate ${
+                  rightSidebarTab === 'layers'
+                    ? 'bg-violet-500 text-slate-950'
+                    : 'text-[#9aa5ba] hover:text-white'
+                }`}
+              >
+                Layers{(selectedPadConfig.layers?.length ?? 0) > 0 ? ` (${selectedPadConfig.layers!.length})` : ''}
+                {(selectedPadConfig.linkedPadIds?.length ?? 0) > 0 ? ' · LNK' : ''}
+              </button>
+            </div>
+            {rightSidebarTab === 'qlinks' ? (
+              <QLinkPanel
+                bank={qLinkBank}
+                onBankChange={handleQLinkBankChange}
+                params={resolvedQLinkParams}
+                automationMode={automationMode}
+              />
+            ) : (
+              <aside
+                aria-label="Pad Layers Sidebar"
+                className="bg-[#131722] border border-[#232938] rounded-lg p-3 flex flex-col gap-2 lg:h-[540px] lg:max-h-[540px] overflow-y-auto"
+              >
+                <div className="flex items-center justify-between gap-2 pb-1.5 border-b border-[#1f2533]">
+                  <span className="font-display text-xs font-semibold text-[#f1f5f9] truncate">
+                    Pad Layers · {selectedPadConfig.id} {selectedPadConfig.name}
+                  </span>
+                  <span className="font-mono text-[10px] text-violet-300 shrink-0">
+                    {selectedPadConfig.submix === 'sub1' ? 'S1' : selectedPadConfig.submix === 'sub2' ? 'S2' : 'DRM'}
+                  </span>
+                </div>
+                <PadLayersPanel
+                  pad={selectedPadConfig}
+                  allPads={allPadsFlat}
+                  onUpdatePad={handleUpdatePad}
+                  compact
+                />
+              </aside>
+            )}
           </div>
         </div>
 
