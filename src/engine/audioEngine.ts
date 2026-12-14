@@ -1,3 +1,11 @@
+import {
+  MAX_DISCRETE_CHANNELS,
+  isRouteAvailableForChannelCount,
+  isValidAudioOutputMode,
+  parseTrackOutputRoute,
+  type AudioOutputMode,
+  type TrackOutputRoute,
+} from './audioRouting';
 import { playNote, type Voice } from './harmony/instruments';
 import type { InstrumentId } from './harmony/types';
 import { midiNumberToNoteName, noteNameToFreq, semitonesToPlaybackRate } from './musicTheory';
@@ -224,6 +232,27 @@ export class MpcAudioEngine {
     string,
     { gain: GainNode; panner: StereoPannerNode | null; target: 'drum' | 'synth' }
   >();
+  /** Per-track hardware output routing state (taps are owned per track so teardown is surgical). */
+  private trackOutputs = new Map<
+    string,
+    {
+      route: TrackOutputRoute;
+      removeFromMain: boolean;
+      splitter?: ChannelSplitterNode;
+      monoSum?: GainNode;
+      connectedChannels: number[];
+      /** Signature of the last applied graph, used to make `applyTrackOutputRoute` idempotent and cheap. */
+      appliedKey?: string;
+    }
+  >();
+  private masterSplitter: ChannelSplitterNode | null = null;
+  private outputMerger: ChannelMergerNode | null = null;
+  /** Sits AFTER the merger so `'off'` mutes Main 1-2 and every direct out. */
+  private outputGate: GainNode | null = null;
+  private outputChannelCount = 2;
+  private audioOutputMode: AudioOutputMode = 'main';
+  private outputDeviceChain: Promise<unknown> = Promise.resolve();
+  private outputDeviceToken = 0;
   private activeTimelineAudioSources = new Set<{ source: AudioBufferSourceNode; gain: GainNode }>();
   private timelineAudioBuffers = new Map<string, AudioBuffer>();
   private pendingTimelinePcm = new Map<string, { sampleRate: number; channels: Float32Array[] }>();
@@ -253,6 +282,12 @@ export class MpcAudioEngine {
   // Resampling / Mic Recording
   private resampleDest: MediaStreamAudioDestinationNode | null = null;
   private mediaRecorder: MediaRecorder | null = null;
+  private captureSourceStream: MediaStream | null = null;
+  private captureEndedHandler: (() => void) | null = null;
+  private captureEndedTrack: MediaStreamTrack | null = null;
+  private captureStarting = false;
+  /** True from stopRecordingToPad() until decoding finishes, so a new capture can't start mid-finalize. */
+  private captureFinalizing = false;
   private recordedChunks: Blob[] = [];
 
   // Mobile / Safari / iFrame audio unlock & HTML5 <audio> fallback
@@ -329,6 +364,7 @@ export class MpcAudioEngine {
     if (!this.ctx) {
       const ctx = new AudioCtx();
       this.ctx = ctx;
+      this.configureDestination(ctx);
 
       this.masterGain = ctx.createGain();
       this.masterGain.gain.value = this.masterVolume;
@@ -350,7 +386,7 @@ export class MpcAudioEngine {
       this.masterGain.connect(this.performFx.input);
       this.performFx.output.connect(this.compressor);
       this.compressor.connect(this.analyser);
-      this.analyser.connect(ctx.destination);
+      this.buildOutputStage(ctx, this.analyser);
 
       // Drum bus (direct to master)
       this.drumBus = ctx.createGain();
@@ -430,6 +466,10 @@ export class MpcAudioEngine {
       ctx.onstatechange = () => {
         this.emitState();
       };
+      try {
+        // Fires when the OS / browser switches the sink; the new device may expose a different channel count.
+        ctx.addEventListener?.('sinkchange', () => this.refreshOutputChannelCount());
+      } catch (_) {}
 
       this.applyPatch(this.patch);
       this.hydratePendingPadPcm();
@@ -440,7 +480,8 @@ export class MpcAudioEngine {
       const silentBuf = this.ctx.createBuffer(1, 1, 22050);
       const silentSrc = this.ctx.createBufferSource();
       silentSrc.buffer = silentBuf;
-      silentSrc.connect(this.ctx.destination);
+      // Route through the master chain: a mono node wired straight into the discrete destination would sound left-only.
+      silentSrc.connect(this.masterGain ?? this.ctx.destination);
       silentSrc.start(0);
     } catch (_) {}
 
@@ -1476,16 +1517,22 @@ export class MpcAudioEngine {
       }
       entry = { gain, panner, target: desiredTarget };
       this.timelineTrackBuses.set(trackId, entry);
+      this.applyTrackOutputRoute(trackId);
       return entry.gain;
     }
 
     if (entry.target !== desiredTarget) {
       const tail = entry.panner ?? entry.gain;
-      try {
-        tail.disconnect();
-      } catch (_) {}
+      const oldBus = entry.target === 'drum' ? this.drumBus : this.synthBus;
+      // Targeted disconnect only: a bare `tail.disconnect()` would also drop the direct-out taps.
+      if (oldBus) {
+        try {
+          tail.disconnect(oldBus);
+        } catch (_) {}
+      }
       tail.connect(targetBus);
       entry.target = desiredTarget;
+      this.applyTrackOutputRoute(trackId);
     }
 
     entry.gain.gain.setTargetAtTime(Math.max(0, Math.min(1.4, gainValue)), now, 0.015);
@@ -1495,16 +1542,326 @@ export class MpcAudioEngine {
     return entry.gain;
   }
 
+  private clampOutputChannels(n: number): number {
+    // A genuinely mono hardware destination keeps 1 channel; everything else is at least stereo.
+    let monoHardware = false;
+    try {
+      monoHardware = this.ctx?.destination.maxChannelCount === 1;
+    } catch (_) {}
+    const floor = monoHardware ? 1 : 2;
+    return Math.min(MAX_DISCRETE_CHANNELS, Math.max(floor, Math.floor(n) || 2));
+  }
+
+  /** Configure the destination once for discrete multi-channel output and record the usable channel count. */
+  private configureDestination(ctx: AudioContext): void {
+    try {
+      const dest = ctx.destination;
+      const target = this.clampOutputChannels(dest.maxChannelCount || 2);
+      dest.channelCountMode = 'explicit';
+      // Mono hardware must downmix stereo ('speakers'); 'discrete' would silently drop the right channel.
+      dest.channelInterpretation = target === 1 ? 'speakers' : 'discrete';
+      dest.channelCount = target;
+    } catch (_) {}
+    let count = 2;
+    try {
+      count = this.clampOutputChannels(ctx.destination.channelCount || 2);
+    } catch (_) {}
+    this.outputChannelCount = count;
+  }
+
+  /** analyser -> masterSplitter -> (ch 0,1) outputMerger -> outputGate -> destination, with a stereo fallback. */
+  private buildOutputStage(ctx: AudioContext, source: AudioNode): void {
+    const gate = ctx.createGain();
+    gate.gain.value = this.audioOutputMode === 'off' ? 0 : 1;
+    this.outputGate = gate;
+    if (this.outputChannelCount === 1) {
+      // Mono hardware: let the destination's 'speakers' downmix fold stereo to mono (keeps the right channel).
+      this.masterSplitter = null;
+      this.outputMerger = null;
+      source.connect(gate);
+      gate.connect(ctx.destination);
+      return;
+    }
+    try {
+      const splitter = ctx.createChannelSplitter(2);
+      const merger = ctx.createChannelMerger(this.outputChannelCount);
+      source.connect(splitter);
+      splitter.connect(merger, 0, 0);
+      splitter.connect(merger, 1, 1);
+      merger.connect(gate);
+      this.masterSplitter = splitter;
+      this.outputMerger = merger;
+    } catch (_) {
+      try {
+        source.disconnect();
+      } catch (_) {}
+      this.masterSplitter = null;
+      this.outputMerger = null;
+      source.connect(gate);
+    }
+    gate.connect(ctx.destination);
+  }
+
+  private applyOutputGate(): void {
+    if (!this.ctx || !this.outputGate) return;
+    const target = this.audioOutputMode === 'off' ? 0 : 1;
+    this.outputGate.gain.setTargetAtTime(target, this.ctx.currentTime, 0.01);
+  }
+
+  private teardownTrackTaps(trackId: string): void {
+    const entry = this.timelineTrackBuses.get(trackId);
+    const state = this.trackOutputs.get(trackId);
+    if (!state) return;
+    if (state.monoSum) {
+      try {
+        (entry?.panner ?? entry?.gain)?.disconnect(state.monoSum);
+      } catch (_) {}
+      try {
+        state.monoSum.disconnect();
+      } catch (_) {}
+      state.monoSum = undefined;
+    }
+    if (state.splitter) {
+      try {
+        (entry?.panner ?? entry?.gain)?.disconnect(state.splitter);
+      } catch (_) {}
+      try {
+        state.splitter.disconnect();
+      } catch (_) {}
+      state.splitter = undefined;
+    }
+    state.connectedChannels = [];
+    state.appliedKey = undefined;
+  }
+
+  /**
+   * Idempotently (re)build one track's hardware routing. Only this track's own tap nodes and its
+   * `tail -> bus` edge are touched, so other tracks and the Main mix are never disturbed.
+   */
+  private applyTrackOutputRoute(trackId: string): void {
+    const ctx = this.ctx;
+    const entry = this.timelineTrackBuses.get(trackId);
+    if (!ctx || !entry) return;
+    let state = this.trackOutputs.get(trackId);
+    if (!state) {
+      state = { route: 'main', removeFromMain: false, connectedChannels: [] };
+      this.trackOutputs.set(trackId, state);
+    }
+    const mode = this.audioOutputMode;
+    const bus = entry.target === 'drum' ? this.drumBus : this.synthBus;
+    const merger = this.outputMerger;
+    const fits =
+      mode === 'main-and-tracks' &&
+      !!merger &&
+      state.route !== 'main' &&
+      isRouteAvailableForChannelCount(state.route, this.outputChannelCount);
+    // Never drop a track from Main unless its direct out is actually reachable on this hardware.
+    const detachMain = fits && state.removeFromMain;
+    const key = `${mode}|${fits ? state.route : 'main'}|${detachMain}|${this.outputChannelCount}|${entry.target}|${!!merger}`;
+    if (state.appliedKey === key) return;
+
+    this.applyOutputGate();
+    this.teardownTrackTaps(trackId);
+
+    const tail = entry.panner ?? entry.gain;
+    if (fits && merger) {
+      const parsed = /^(mono|stereo)-(\d+)(?:-(\d+))?$/.exec(state.route);
+      if (parsed?.[1] === 'mono') {
+        const ch = Number(parsed[2]);
+        const monoSum = ctx.createGain();
+        monoSum.channelCount = 1;
+        monoSum.channelCountMode = 'explicit';
+        monoSum.channelInterpretation = 'speakers';
+        // Tap post-fader / post-pan (same as stereo outs) and fold to mono.
+        tail.connect(monoSum);
+        monoSum.connect(merger, 0, ch - 1);
+        state.monoSum = monoSum;
+        state.connectedChannels = [ch];
+      } else if (parsed?.[1] === 'stereo') {
+        const left = Number(parsed[2]);
+        const right = Number(parsed[3]);
+        const splitter = ctx.createChannelSplitter(2);
+        // Tap post-fader / post-pan.
+        tail.connect(splitter);
+        splitter.connect(merger, 0, left - 1);
+        splitter.connect(merger, 1, right - 1);
+        state.splitter = splitter;
+        state.connectedChannels = [left, right];
+      }
+    }
+
+    if (bus) {
+      if (detachMain) {
+        try {
+          tail.disconnect(bus);
+        } catch (_) {}
+      } else {
+        tail.connect(bus); // duplicate connections are a no-op, so this is safe when already connected
+      }
+    }
+    state.appliedKey = key;
+  }
+
+  private reapplyAllTrackRoutes(): void {
+    for (const trackId of this.timelineTrackBuses.keys()) this.applyTrackOutputRoute(trackId);
+  }
+
+  /** Disconnect and forget channel strips for tracks that no longer exist. */
+  public cleanupRemovedTimelineTrackBuses(activeTrackIds: Set<string>): void {
+    for (const [trackId, entry] of [...this.timelineTrackBuses]) {
+      if (activeTrackIds.has(trackId)) continue;
+      this.teardownTrackTaps(trackId);
+      try {
+        entry.gain.disconnect();
+      } catch (_) {}
+      try {
+        entry.panner?.disconnect();
+      } catch (_) {}
+      this.timelineTrackBuses.delete(trackId);
+      this.trackOutputs.delete(trackId);
+    }
+    for (const trackId of [...this.trackOutputs.keys()]) {
+      if (!activeTrackIds.has(trackId) && !this.timelineTrackBuses.has(trackId)) this.trackOutputs.delete(trackId);
+    }
+  }
+
+  public getMaxOutputChannels(): number {
+    return this.outputChannelCount;
+  }
+
+  public getAudioOutputMode(): AudioOutputMode {
+    return this.audioOutputMode;
+  }
+
+  public setAudioOutputMode(mode: AudioOutputMode): void {
+    if (!isValidAudioOutputMode(mode)) return;
+    this.audioOutputMode = mode;
+    this.applyOutputGate();
+    this.reapplyAllTrackRoutes();
+  }
+
+  public async enumerateAudioOutputs(): Promise<{ deviceId: string; label: string }[]> {
+    try {
+      if (typeof navigator === 'undefined' || !navigator.mediaDevices?.enumerateDevices) return [];
+      const devices = await navigator.mediaDevices.enumerateDevices();
+      return devices
+        .filter((d) => d.kind === 'audiooutput')
+        .map((d, i) => ({ deviceId: d.deviceId, label: d.label || `Output ${i + 1}` }));
+    } catch (_) {
+      return [];
+    }
+  }
+
+  /** Re-read the destination's channel capacity; rebuild the merger if it changed and re-apply every route. */
+  private refreshOutputChannelCount(): void {
+    const ctx = this.ctx;
+    if (!ctx) return;
+    const previous = this.outputChannelCount;
+    this.configureDestination(ctx);
+    if (this.outputChannelCount !== previous) this.rebuildOutputMerger(ctx);
+    this.reapplyAllTrackRoutes();
+  }
+
+  private rebuildOutputMerger(ctx: AudioContext): void {
+    const gate = this.outputGate;
+    const source = this.analyser;
+    if (!gate || !source) return;
+    for (const trackId of this.trackOutputs.keys()) this.teardownTrackTaps(trackId);
+    // Unhook whatever currently feeds the gate (splitter/merger path, or the direct mono/fallback path).
+    if (this.masterSplitter) {
+      try {
+        source.disconnect(this.masterSplitter);
+      } catch (_) {}
+      try {
+        this.masterSplitter.disconnect();
+      } catch (_) {}
+    } else {
+      try {
+        source.disconnect(gate);
+      } catch (_) {}
+    }
+    try {
+      this.outputMerger?.disconnect();
+    } catch (_) {}
+    this.masterSplitter = null;
+    this.outputMerger = null;
+
+    if (this.outputChannelCount === 1) {
+      source.connect(gate);
+      return;
+    }
+    try {
+      const splitter = ctx.createChannelSplitter(2);
+      const merger = ctx.createChannelMerger(this.outputChannelCount);
+      source.connect(splitter);
+      splitter.connect(merger, 0, 0);
+      splitter.connect(merger, 1, 1);
+      merger.connect(gate);
+      this.masterSplitter = splitter;
+      this.outputMerger = merger;
+    } catch (_) {
+      try {
+        source.connect(gate);
+      } catch (_) {}
+    }
+  }
+
+  /** Switch the audio sink. Concurrent calls are serialized and the last one wins. */
+  public setOutputDevice(deviceId: string): Promise<{ ok: boolean; reason?: string; maxChannels: number }> {
+    const token = ++this.outputDeviceToken;
+    const run = async (): Promise<{ ok: boolean; reason?: string; maxChannels: number }> => {
+      if (token !== this.outputDeviceToken) {
+        return { ok: false, reason: 'superseded by a newer output device request', maxChannels: this.outputChannelCount };
+      }
+      const ctx = this.ctx as (AudioContext & { setSinkId?: (id: string) => Promise<void> }) | null;
+      if (!ctx) return { ok: false, reason: 'audio engine not initialized', maxChannels: this.outputChannelCount };
+      if (typeof ctx.setSinkId !== 'function') {
+        return { ok: false, reason: 'output device selection is not supported in this browser', maxChannels: this.outputChannelCount };
+      }
+      try {
+        await ctx.setSinkId(deviceId);
+      } catch (err) {
+        return {
+          ok: false,
+          reason: err instanceof Error ? err.message : 'failed to switch output device',
+          maxChannels: this.outputChannelCount,
+        };
+      }
+      this.refreshOutputChannelCount();
+      return { ok: true, maxChannels: this.outputChannelCount };
+    };
+    const result = this.outputDeviceChain.then(run, run);
+    this.outputDeviceChain = result.catch(() => undefined);
+    return result;
+  }
+
   /**
    * Real-time update for per-track volume, pan, mute, and solo across all multitrack timeline channels.
    * Immediately updates sustaining notes without restarting playback.
    */
   public syncTimelineTrackMix(
-    tracks: Iterable<{ trackId: string; gain: number; pan: number; audible: boolean; isDrum: boolean }>
+    tracks: Iterable<{
+      trackId: string;
+      gain: number;
+      pan: number;
+      audible: boolean;
+      isDrum: boolean;
+      outputRoute?: TrackOutputRoute;
+      routeRemoveFromMain?: boolean;
+    }>
   ): void {
     if (!this.ctx) return;
     const now = this.ctx.currentTime;
     for (const t of tracks) {
+      const prev = this.trackOutputs.get(t.trackId);
+      this.trackOutputs.set(t.trackId, {
+        route: parseTrackOutputRoute(t.outputRoute),
+        removeFromMain: t.routeRemoveFromMain === true,
+        connectedChannels: prev?.connectedChannels ?? [],
+        splitter: prev?.splitter,
+        monoSum: prev?.monoSum,
+        appliedKey: prev?.appliedKey,
+      });
       const entry = this.timelineTrackBuses.get(t.trackId);
       const effectiveGain = t.audible ? Math.max(0, Math.min(1.4, t.gain)) : 0;
       const clampedPan = Math.max(-1, Math.min(1, t.pan));
@@ -1516,6 +1873,7 @@ export class MpcAudioEngine {
       } else {
         this.getOrCreateTimelineTrackBus(t.trackId, t.isDrum, effectiveGain, clampedPan);
       }
+      this.applyTrackOutputRoute(t.trackId);
     }
   }
 
@@ -2048,61 +2406,167 @@ export class MpcAudioEngine {
   // -------------------------
   // MIC RECORDING & RESAMPLING INTO A PAD
   // -------------------------
-  public async startRecordingToPad(source: 'mic' | 'resample'): Promise<void> {
+  public async startRecordingToPad(
+    source: 'mic' | 'resample' | 'system' | 'usb',
+    options?: { deviceId?: string; onUnexpectedEnd?: () => void }
+  ): Promise<void> {
+    if (this.isPadRecordingActive()) {
+      throw new Error('A pad recording is already in progress. Stop it first.');
+    }
     this.init();
     if (!this.ctx) throw new Error('Audio engine not initialized');
 
-    let stream: MediaStream;
-    if (source === 'mic') {
-      if (!navigator.mediaDevices?.getUserMedia) {
-        throw new Error('Microphone recording is not supported in this browser.');
+    this.captureStarting = true;
+    try {
+      let recordStream: MediaStream;
+      if (source === 'mic') {
+        if (!navigator.mediaDevices?.getUserMedia) {
+          throw new Error('Microphone recording is not supported in this browser.');
+        }
+        const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+        this.captureSourceStream = stream;
+        recordStream = stream;
+      } else if (source === 'usb') {
+        if (typeof navigator === 'undefined' || !navigator.mediaDevices?.getUserMedia) {
+          throw new Error('USB audio input capture is not supported in this browser.');
+        }
+        const stream = await navigator.mediaDevices.getUserMedia({
+          audio: {
+            ...(options?.deviceId ? { deviceId: { exact: options.deviceId } } : {}),
+            echoCancellation: false,
+            noiseSuppression: false,
+            autoGainControl: false,
+            channelCount: { ideal: 2 },
+          },
+        });
+        this.captureSourceStream = stream;
+        recordStream = stream;
+      } else if (source === 'system') {
+        if (typeof navigator === 'undefined' || typeof navigator.mediaDevices?.getDisplayMedia !== 'function') {
+          throw new Error('System/tab audio capture requires a Chromium browser supporting screen audio sharing.');
+        }
+        // First async call in the chain so the click's user activation is preserved.
+        const displayStream = await navigator.mediaDevices.getDisplayMedia({ audio: true, video: true });
+        this.captureSourceStream = displayStream;
+        displayStream.getVideoTracks().forEach((t) => t.stop());
+        const audioTracks = displayStream.getAudioTracks();
+        if (audioTracks.length === 0) {
+          throw new Error("No system/tab audio was shared. Enable 'Share audio' in the capture prompt.");
+        }
+        recordStream = new MediaStream(audioTracks);
+        const endedTrack = audioTracks[0];
+        const handler = () => {
+          const cb = options?.onUnexpectedEnd;
+          if (cb) cb();
+          else this.cancelRecordingToPad();
+        };
+        endedTrack.addEventListener('ended', handler);
+        this.captureEndedTrack = endedTrack;
+        this.captureEndedHandler = handler;
+      } else {
+        if (typeof this.ctx.createMediaStreamDestination !== 'function' || !this.compressor) {
+          throw new Error('Internal resampling is not supported in this browser.');
+        }
+        if (!this.resampleDest) {
+          this.resampleDest = this.ctx.createMediaStreamDestination();
+          this.compressor.connect(this.resampleDest);
+        }
+        recordStream = this.resampleDest.stream;
       }
-      stream = await navigator.mediaDevices.getUserMedia({ audio: true });
-    } else {
-      if (typeof this.ctx.createMediaStreamDestination !== 'function' || !this.compressor) {
-        throw new Error('Internal resampling is not supported in this browser.');
-      }
-      if (!this.resampleDest) {
-        this.resampleDest = this.ctx.createMediaStreamDestination();
-        this.compressor.connect(this.resampleDest);
-      }
-      stream = this.resampleDest.stream;
-    }
 
+      this.recordedChunks = [];
+      try {
+        const recorder = new MediaRecorder(recordStream);
+        this.mediaRecorder = recorder;
+        recorder.ondataavailable = (ev) => {
+          if (ev.data.size > 0) this.recordedChunks.push(ev.data);
+        };
+        recorder.start();
+      } catch (err) {
+        this.mediaRecorder = null;
+        throw err;
+      }
+    } catch (err) {
+      this.releaseCaptureSource();
+      throw err;
+    } finally {
+      this.captureStarting = false;
+    }
+  }
+
+  /** Stops every track of the capture source (never the internal resample destination stream). */
+  private releaseCaptureSource(): void {
+    if (this.captureEndedTrack && this.captureEndedHandler) {
+      this.captureEndedTrack.removeEventListener('ended', this.captureEndedHandler);
+    }
+    this.captureEndedTrack = null;
+    this.captureEndedHandler = null;
+    const src = this.captureSourceStream;
+    this.captureSourceStream = null;
+    if (src && src !== this.resampleDest?.stream) {
+      src.getTracks().forEach((t) => t.stop());
+    }
+  }
+
+  /** Aborts an in-progress pad recording without saving anything. Safe to call at any time. */
+  public cancelRecordingToPad(): void {
+    const recorder = this.mediaRecorder;
+    this.mediaRecorder = null;
+    if (recorder) {
+      recorder.ondataavailable = null;
+      recorder.onstop = null;
+      try {
+        if (recorder.state !== 'inactive') recorder.stop();
+      } catch {
+        /* recorder already stopped */
+      }
+    }
     this.recordedChunks = [];
-    this.mediaRecorder = new MediaRecorder(stream);
-    this.mediaRecorder.ondataavailable = (ev) => {
-      if (ev.data.size > 0) this.recordedChunks.push(ev.data);
-    };
-    this.mediaRecorder.start();
+    this.releaseCaptureSource();
+  }
+
+  /** True while a pad capture is starting (permission pending), recording, or finalizing/decoding. */
+  public isPadRecordingActive(): boolean {
+    return this.captureStarting || this.mediaRecorder !== null || this.captureFinalizing;
   }
 
   public async stopRecordingToPad(padId: string): Promise<AudioBuffer> {
     if (!this.mediaRecorder || !this.ctx) {
       throw new Error('No active recording session');
     }
+    const ctx = this.ctx;
     const recorder = this.mediaRecorder;
     this.mediaRecorder = null;
+    // Hold the capture lock until decoding completes so a new capture can't clobber this session's chunks.
+    this.captureFinalizing = true;
+    try {
+      const snapshot = (): Blob =>
+        new Blob(this.recordedChunks.slice(), { type: recorder.mimeType || 'audio/webm' });
+      const blob = await new Promise<Blob>((resolve, reject) => {
+        recorder.onstop = () => resolve(snapshot());
+        try {
+          if (recorder.state === 'inactive') {
+            // Recorder already finalized itself (e.g. the shared track ended).
+            recorder.onstop = null;
+            resolve(snapshot());
+            return;
+          }
+          recorder.stop();
+        } catch (err) {
+          reject(err);
+        }
+      });
+      // Release mic/USB/system capture tracks early (the resample stream is never stopped).
+      this.releaseCaptureSource();
 
-    const blob = await new Promise<Blob>((resolve) => {
-      recorder.onstop = () => {
-        const mimeType = recorder.mimeType || 'audio/webm';
-        resolve(new Blob(this.recordedChunks, { type: mimeType }));
-      };
-      recorder.stop();
-    });
-
-    // Release mic tracks if any
-    recorder.stream.getTracks().forEach((t) => {
-      if (t.kind === 'audio' && this.resampleDest?.stream !== recorder.stream) {
-        t.stop();
-      }
-    });
-
-    const arrayBuffer = await blob.arrayBuffer();
-    const decoded = await this.ctx.decodeAudioData(arrayBuffer);
-    this.padBuffers.set(padId, decoded);
-    return decoded;
+      const arrayBuffer = await blob.arrayBuffer();
+      const decoded = await ctx.decodeAudioData(arrayBuffer);
+      this.padBuffers.set(padId, decoded);
+      return decoded;
+    } finally {
+      this.releaseCaptureSource();
+      this.captureFinalizing = false;
+    }
   }
 
   // -------------------------

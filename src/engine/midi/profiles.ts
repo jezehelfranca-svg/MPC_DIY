@@ -65,6 +65,25 @@ export interface ControllerProfile {
   pickupMode: KnobPickupMode;
   /** Learned transport bindings (Software Control Port). */
   transportBindings: Partial<Record<TransportActionId, MidiTransportBinding>>;
+  /** 'specific' (default) accepts only the Performance Port; 'all' accepts every non-excluded input port. */
+  midiInPortMode?: MidiInPortMode;
+  /** 'all' (default) or 1-based channel 1..16 accepted from performance input. */
+  midiInChannelFilter?: MidiInChannelFilter;
+  /** Whether 0xC0 Program Change messages switch kits / patches (default true). */
+  programChangeEnabled?: boolean;
+}
+
+export type MidiInPortMode = 'all' | 'specific';
+export type MidiInChannelFilter = 'all' | number;
+
+/** True for obvious virtual / loopback MIDI port names that must never feed back into performance input. */
+export function isLoopbackMidiPortName(name: string): boolean {
+  return /\bloopmidi\b|\biac\s*driver\b|\bthrough\b|\bvirtual\b/i.test(name);
+}
+
+export function sanitizeMidiInChannelFilter(value: unknown): MidiInChannelFilter {
+  if (typeof value === 'number' && Number.isInteger(value) && value >= 1 && value <= 16) return value;
+  return 'all';
 }
 
 /**
@@ -130,6 +149,9 @@ export function createDefaultControllerProfile(preset: PadMapPresetId = 'legacy-
     fxCcStart: 20,
     pickupMode: 'immediate',
     transportBindings: {},
+    midiInPortMode: 'specific',
+    midiInChannelFilter: 'all',
+    programChangeEnabled: true,
   };
 }
 
@@ -220,6 +242,9 @@ export function loadSavedControllerProfile(): ControllerProfile {
       transportBindings: parsed.transportBindings && typeof parsed.transportBindings === 'object'
         ? parsed.transportBindings
         : {},
+      midiInPortMode: parsed.midiInPortMode === 'all' ? 'all' : 'specific',
+      midiInChannelFilter: sanitizeMidiInChannelFilter(parsed.midiInChannelFilter),
+      programChangeEnabled: typeof parsed.programChangeEnabled === 'boolean' ? parsed.programChangeEnabled : true,
     };
   } catch {
     return createDefaultControllerProfile('legacy-16');

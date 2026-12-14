@@ -3,7 +3,7 @@ import { Volume2 } from 'lucide-react';
 import { TransportBar } from './components/TransportBar';
 import { MpcPadMatrix, type PadPerformMode } from './components/MpcPadMatrix';
 import { QLinkPanel, type QLinkBank, type QLinkParam } from './components/QLinkPanel';
-import { PadLayersPanel, SampleEditorScreen } from './components/SampleEditorScreen';
+import { PadLayersPanel, SampleEditorScreen, type PadCaptureSource } from './components/SampleEditorScreen';
 import { SequencerScreen } from './components/SequencerScreen';
 import { SynthAiScreen } from './components/SynthAiScreen';
 import { TorusMatrixScreen } from './components/TorusMatrixScreen';
@@ -36,6 +36,7 @@ import {
 import type { ArrangeSlot } from './engine/chop/arrangement';
 import { MpcKeybed, type KeybedTarget } from './components/MpcKeybed';
 import { mpcAudio, type PadBufferSnapshot } from './engine/audioEngine';
+import { isValidAudioOutputMode, type AudioOutputMode } from './engine/audioRouting';
 import { PerformFxStrip } from './components/PerformFxStrip';
 import { EMPTY_PERFORM_FX, PERFORM_FX, type PerformFxId, type PerformFxValues } from './engine/performFx';
 import {
@@ -62,6 +63,7 @@ import {
   type SynthPatch,
 } from './engine/patchDesigner';
 import {
+  SOUND_DESIGN_CATALOG,
   findSoundDesignByName,
   getSoundDesignPatchById,
 } from './engine/soundDesignCatalog';
@@ -521,6 +523,44 @@ const PIANO_KEY_MAP_OFFSETS: Record<string, { note: string; octaveAdd: number }>
   ';': { note: 'E', octaveAdd: 1 },
 };
 
+const AUDIO_OUTPUT_MODE_STORAGE_KEY = 'mpc_audio_output_mode';
+const AUDIO_OUTPUT_DEVICE_STORAGE_KEY = 'mpc_audio_output_device_id';
+
+function readStoredAudioOutputMode(): AudioOutputMode {
+  try {
+    const raw = window.localStorage.getItem(AUDIO_OUTPUT_MODE_STORAGE_KEY);
+    return isValidAudioOutputMode(raw) ? raw : 'main-and-tracks';
+  } catch (_) {
+    return 'main-and-tracks';
+  }
+}
+
+function readStoredAudioOutputDeviceId(): string {
+  try {
+    return window.localStorage.getItem(AUDIO_OUTPUT_DEVICE_STORAGE_KEY) ?? '';
+  } catch (_) {
+    return '';
+  }
+}
+
+/** Push the effective per-track mix (plus each track's output route) to the audio engine. */
+function syncTrackMixToAudio(
+  session: TimelineSession,
+  mixMap: ReturnType<typeof resolveEffectiveTrackMixMap>
+): void {
+  const trackById = new Map(session.tracks.map((t) => [t.id, t]));
+  mpcAudio.syncTimelineTrackMix(
+    Array.from(mixMap.values(), (m) => {
+      const t = trackById.get(m.trackId);
+      return {
+        ...m,
+        outputRoute: t?.outputRoute,
+        routeRemoveFromMain: t?.routeRemoveFromMain,
+      };
+    })
+  );
+}
+
 export default function App() {
   // Navigation & Audio State
   const [activeScreen, setActiveScreen] = useState<ActiveScreen>('sampler');
@@ -701,6 +741,14 @@ export default function App() {
   // Sampling Recording & Chop Flip State
   const [isMicRecording, setIsMicRecording] = useState(false);
   const [isResampling, setIsResampling] = useState(false);
+  const [recordSource, setRecordSource] = useState<PadCaptureSource>('mic');
+  const [extCaptureSource, setExtCaptureSource] = useState<'system' | 'usb' | null>(null);
+  const extCaptureSourceRef = useRef<'system' | 'usb' | null>(null);
+  const extCapturePadRef = useRef<string>('');
+  /** True while startRecordingToPad() is awaiting capture permission (guards against a second click). */
+  const extCapturePendingRef = useRef(false);
+  const [usbAudioInputs, setUsbAudioInputs] = useState<{ deviceId: string; label: string }[]>([]);
+  const [selectedUsbInputId, setSelectedUsbInputId] = useState('');
   const [isFlipPlaying, setIsFlipPlaying] = useState(false);
   const [playingFlipSlotIndex, setPlayingFlipSlotIndex] = useState(-1);
   const [isBouncingFlip, setIsBouncingFlip] = useState(false);
@@ -1530,7 +1578,7 @@ export default function App() {
         automationLanesRef.current,
         automationModeRef.current !== 'off'
       );
-      mpcAudio.syncTimelineTrackMix(mixMap.values());
+      syncTrackMixToAudio(next, mixMap);
 
       // If clips, instruments, or loop settings changed while playing Timeline, immediately resync lookahead
       if (
@@ -1565,7 +1613,7 @@ export default function App() {
         automationLanesRef.current,
         automationModeRef.current !== 'off'
       );
-      mpcAudio.syncTimelineTrackMix(mixMap.values());
+      syncTrackMixToAudio(next, mixMap);
 
       if (patchTrack.monitor !== undefined && isAudioRecordingRef.current && audioRecordingTrackIdRef.current === trackId) {
         mpcAudio.setTimelineAudioMonitor(Boolean(patchTrack.monitor));
@@ -1657,6 +1705,96 @@ export default function App() {
   const [isAudioRecording, setIsAudioRecording] = useState<boolean>(false);
   const [audioRecordingTrackId, setAudioRecordingTrackId] = useState<string | null>(null);
   const [audioInputLevel, setAudioInputLevel] = useState<number>(0);
+
+  // Machine-local multichannel output settings (not part of the project file).
+  const [audioOutputMode, setAudioOutputMode] = useState<AudioOutputMode>(readStoredAudioOutputMode);
+  const [audioOutputDeviceId, setAudioOutputDeviceId] = useState<string>(readStoredAudioOutputDeviceId);
+  const [audioOutputDevices, setAudioOutputDevices] = useState<{ deviceId: string; label: string }[]>([]);
+  const [maxOutputChannels, setMaxOutputChannels] = useState<number>(() => mpcAudio.getMaxOutputChannels());
+  const [outputStatusMessage, setOutputStatusMessage] = useState<string | null>(null);
+  // Last device the engine actually switched to ('' = system default), and a requested-but-not-yet-applied id.
+  const appliedOutputDeviceRef = useRef<string>('');
+  const pendingOutputDeviceIdRef = useRef<string | null>(audioOutputDeviceId !== '' ? audioOutputDeviceId : null);
+
+  const refreshAudioOutputs = useCallback(async () => {
+    const devices = await mpcAudio.enumerateAudioOutputs();
+    setAudioOutputDevices(devices);
+    setMaxOutputChannels(mpcAudio.getMaxOutputChannels());
+  }, []);
+
+  // Persist the device id only after the engine confirms the switch (ok === true).
+  const applyAudioOutputDevice = useCallback(async (deviceId: string) => {
+    const result = await mpcAudio.setOutputDevice(deviceId);
+    setMaxOutputChannels(result.maxChannels);
+    if (result.ok) {
+      appliedOutputDeviceRef.current = deviceId;
+      if (pendingOutputDeviceIdRef.current === deviceId) pendingOutputDeviceIdRef.current = null;
+      try {
+        window.localStorage.setItem(AUDIO_OUTPUT_DEVICE_STORAGE_KEY, deviceId);
+      } catch (_) {
+        // storage unavailable: setting stays session-only
+      }
+      setOutputStatusMessage(null);
+    } else if (!result.reason?.startsWith('superseded')) {
+      // Real failure: show the device that is actually in use again and drop the stale request.
+      if (pendingOutputDeviceIdRef.current === deviceId) pendingOutputDeviceIdRef.current = null;
+      setAudioOutputDeviceId(appliedOutputDeviceRef.current);
+      setOutputStatusMessage(result.reason ?? 'Could not switch output device.');
+    }
+  }, []);
+
+  const handleAudioOutputDeviceChange = useCallback(
+    (deviceId: string) => {
+      setAudioOutputDeviceId(deviceId);
+      pendingOutputDeviceIdRef.current = deviceId;
+      // Without a running AudioContext there is nothing to switch yet: the effect below retries once running.
+      if (audioState === 'running') void applyAudioOutputDevice(deviceId);
+    },
+    [applyAudioOutputDevice, audioState]
+  );
+
+  useEffect(() => {
+    try {
+      window.localStorage.setItem(AUDIO_OUTPUT_MODE_STORAGE_KEY, audioOutputMode);
+    } catch (_) {
+      // storage unavailable: setting stays session-only
+    }
+    mpcAudio.setAudioOutputMode(audioOutputMode);
+    setMaxOutputChannels(mpcAudio.getMaxOutputChannels());
+  }, [audioOutputMode, audioState]);
+
+  // Apply the remembered / requested output device as soon as the AudioContext is running.
+  useEffect(() => {
+    if (audioState !== 'running') return;
+    const pending = pendingOutputDeviceIdRef.current;
+    if (pending === null || pending === appliedOutputDeviceRef.current) {
+      pendingOutputDeviceIdRef.current = null;
+      return;
+    }
+    void applyAudioOutputDevice(pending);
+  }, [audioState, applyAudioOutputDevice]);
+
+  useEffect(() => {
+    if (activeScreen === 'mixer') void refreshAudioOutputs();
+  }, [activeScreen, refreshAudioOutputs]);
+
+  // Drop channel strips for removed tracks (delete / project load / new project) and re-apply routes.
+  const timelineTracksForRouting = timelineSession?.tracks;
+  useEffect(() => {
+    mpcAudio.cleanupRemovedTimelineTrackBuses(new Set((timelineTracksForRouting ?? []).map((t) => t.id)));
+    const session = timelineSessionRef.current;
+    if (session && session.tracks.length > 0) {
+      syncTrackMixToAudio(
+        session,
+        resolveEffectiveTrackMixMap(
+          session,
+          timelinePlayheadTickRef.current,
+          automationLanesRef.current,
+          automationModeRef.current !== 'off'
+        )
+      );
+    }
+  }, [timelineTracksForRouting]);
 
   const isAudioRecordingRef = useRef<boolean>(false);
   const audioRecordingTrackIdRef = useRef<string | null>(null);
@@ -3594,7 +3732,7 @@ export default function App() {
               automationLanesRef.current,
               autoEnabled
             );
-            mpcAudio.syncTimelineTrackMix(mixMap.values());
+            syncTrackMixToAudio(liveSession, mixMap);
 
             const fxValues = resolveTimelineFxAutomationAtTick(
               seg.fromTick,
@@ -5455,6 +5593,144 @@ export default function App() {
     }
   }, [ensureAudioReady, handleUpdatePad, isResampling, notify]);
 
+  const refreshUsbAudioInputs = useCallback(async () => {
+    const info = await mpcAudio.enumerateAudioInputs();
+    setUsbAudioInputs(info.devices);
+    setSelectedUsbInputId((prev) => (prev && !info.devices.some((d) => d.deviceId === prev) ? '' : prev));
+    if (info.permission === 'unsupported') {
+      notify('Audio input enumeration is not supported in this browser.', 'error');
+    }
+  }, [notify]);
+
+  useEffect(() => {
+    if (recordSource === 'usb') void refreshUsbAudioInputs();
+  }, [recordSource, refreshUsbAudioInputs]);
+
+  const describeCaptureError = (err: any, source: 'system' | 'usb'): string => {
+    const name = err?.name as string | undefined;
+    if (name === 'NotAllowedError' || name === 'SecurityError') {
+      return source === 'system'
+        ? 'System/tab audio capture was cancelled or permission was denied.'
+        : 'USB audio input permission was denied.';
+    }
+    if (name === 'NotFoundError' || name === 'OverconstrainedError') {
+      return 'Selected USB audio input was not found. Press Refresh and pick another input.';
+    }
+    if (name === 'NotReadableError') {
+      return 'Audio input is busy or unavailable (in use by another application?).';
+    }
+    return err?.message || 'Audio capture failed.';
+  };
+
+  const finalizeExtCapture = useCallback(
+    async (source: 'system' | 'usb', unexpected: boolean) => {
+      if (extCaptureSourceRef.current !== source) return;
+      extCaptureSourceRef.current = null;
+      const padId = extCapturePadRef.current;
+      const label = source === 'system' ? 'System Audio' : 'USB Audio';
+      try {
+        await mpcAudio.stopRecordingToPad(padId);
+        handleUpdatePad(padId, {
+          name: `${label} ${padId}`,
+          shortLabel: source === 'system' ? 'SYS REC' : 'USB REC',
+          recipeId: 'custom',
+          startNorm: 0,
+          endNorm: 1,
+          hasCustomSample: true,
+        });
+        setBufferRevision((r) => r + 1);
+        notify(
+          unexpected
+            ? `Sharing stopped. Captured ${label.toLowerCase()} into ${padId}.`
+            : `Captured ${label.toLowerCase()} into ${padId}.`,
+          'success'
+        );
+      } catch (err: any) {
+        mpcAudio.cancelRecordingToPad();
+        notify(
+          unexpected
+            ? 'Sharing stopped before any audio was captured; the pad was left unchanged.'
+            : err?.message || `Could not save ${label.toLowerCase()} recording.`,
+          unexpected ? 'info' : 'error'
+        );
+      } finally {
+        setExtCaptureSource(null);
+      }
+    },
+    [handleUpdatePad, notify]
+  );
+
+  const handleTogglePadCapture = useCallback(() => {
+    const active: PadCaptureSource | null = isMicRecording
+      ? 'mic'
+      : isResampling
+        ? 'resample'
+        : extCaptureSource;
+    const source = active ?? recordSource;
+    if (source === 'mic') {
+      void handleToggleMicRecord();
+      return;
+    }
+    if (source === 'resample') {
+      void handleToggleResample();
+      return;
+    }
+    if (active) {
+      void finalizeExtCapture(source, false);
+      return;
+    }
+
+    // Start: no `await` before getDisplayMedia so the click's user activation is preserved.
+    const padId = selectedPadIdRef.current;
+    try {
+      ensureAudioReady();
+    } catch (err: any) {
+      notify(err?.message || 'Audio engine unavailable.', 'error');
+      return;
+    }
+    // Capture lock: a second click while permission is pending, recording or finalizing must not
+    // overwrite extCapturePadRef before the engine would reject it.
+    if (extCapturePendingRef.current || mpcAudio.isPadRecordingActive()) {
+      notify('A pad capture is already starting or finishing. Wait a moment and try again.', 'info');
+      return;
+    }
+    extCapturePendingRef.current = true;
+    extCapturePadRef.current = padId;
+    mpcAudio
+      .startRecordingToPad(source, {
+        deviceId: source === 'usb' && selectedUsbInputId ? selectedUsbInputId : undefined,
+        onUnexpectedEnd: () => void finalizeExtCapture(source, true),
+      })
+      .then(() => {
+        extCapturePendingRef.current = false;
+        extCaptureSourceRef.current = source;
+        setExtCaptureSource(source);
+        notify(
+          source === 'system'
+            ? `Capturing system/tab audio to ${padId}... Click Stop System when done.`
+            : `Capturing USB audio input to ${padId}... Click Stop USB when done.`,
+          'info'
+        );
+        if (source === 'usb') void refreshUsbAudioInputs();
+      })
+      .catch((err: any) => {
+        extCapturePendingRef.current = false;
+        notify(describeCaptureError(err, source), 'error');
+      });
+  }, [
+    ensureAudioReady,
+    extCaptureSource,
+    finalizeExtCapture,
+    handleToggleMicRecord,
+    handleToggleResample,
+    isMicRecording,
+    isResampling,
+    notify,
+    recordSource,
+    refreshUsbAudioInputs,
+    selectedUsbInputId,
+  ]);
+
   const handleSliceToBankC = useCallback(
     (slices: SampleSlice[], modeLabel: string) => {
       ensureAudioReady();
@@ -5910,6 +6186,24 @@ export default function App() {
   // -------------------------
   // WEB MIDI HARDWARE ROUTER & EXTERNAL SYNC (PR 02 + PR 13)
   // -------------------------
+  // Program Change bursts (e.g. knob sweeps) coalesce: only the newest request is applied ("last one wins")
+  // so a slow kit/buffer swap can never leave stale audio from an earlier program behind.
+  // Drum (padChannel) and Synth (keyChannel) Program Changes use independent counters so a
+  // simultaneous pair in the same event-loop turn never suppresses each other.
+  const drumProgramChangeSeqRef = useRef(0);
+  const synthProgramChangeSeqRef = useRef(0);
+  const padChannelForProgramChangeRef = useRef(10);
+  const applyProgramChangeRef = useRef<(program: number, channel: number) => void>(() => {});
+  const handleMidiProgramChange = useCallback((program: number, channel: number) => {
+    const isDrum = channel === padChannelForProgramChangeRef.current;
+    const seqRef = isDrum ? drumProgramChangeSeqRef : synthProgramChangeSeqRef;
+    const seq = ++seqRef.current;
+    window.setTimeout(() => {
+      if (seq !== seqRef.current) return;
+      applyProgramChangeRef.current(program, channel);
+    }, 0);
+  }, []);
+
   const midi = useMidiInputs({
     bpm,
     onNoteOn: (noteName, velocity) => {
@@ -6035,8 +6329,28 @@ export default function App() {
       }
       notify(reason, 'error');
     },
+    onProgramChange: handleMidiProgramChange,
   });
   midiPanicRef.current = midi.panicMidi;
+  // Always applies with the latest render's closures (the debounce below fires after a tick)
+  padChannelForProgramChangeRef.current = midi.profile.padChannel;
+  applyProgramChangeRef.current = (program, channel) => {
+    if (channel === midi.profile.padChannel) {
+      const programs = getSyncedPrograms();
+      if (programs.length === 0) return;
+      const target = programs[program % programs.length];
+      ensureAudioReady();
+      handleSelectProgram(target.id);
+      notify(`PC ${program} → Kit "${target.name}"`, 'info');
+      return;
+    }
+    const entry = SOUND_DESIGN_CATALOG[program % SOUND_DESIGN_CATALOG.length];
+    const preset = entry ? getSoundDesignPatchById(entry.id) : null;
+    if (!entry || !preset) return;
+    ensureAudioReady();
+    applyNewPatch(JSON.parse(JSON.stringify(preset)));
+    notify(`PC ${program} → Patch "${entry.name}"`, 'info');
+  };
 
   // Transmit MIDI Start (0xFA) / Continue (0xFB) / Stop (0xFC) when role === 'send'
   const prevSyncPlayingRef = useRef(false);
@@ -7010,6 +7324,16 @@ export default function App() {
                 onUploadFile={handleUploadFile}
                 onToggleMicRecord={handleToggleMicRecord}
                 onToggleResample={handleToggleResample}
+                recordSource={recordSource}
+                onRecordSourceChange={setRecordSource}
+                activeCaptureSource={
+                  isMicRecording ? 'mic' : isResampling ? 'resample' : extCaptureSource
+                }
+                onTogglePadCapture={handleTogglePadCapture}
+                usbAudioInputs={usbAudioInputs}
+                selectedUsbInputId={selectedUsbInputId}
+                onSelectUsbInput={setSelectedUsbInputId}
+                onRefreshUsbInputs={() => void refreshUsbAudioInputs()}
                 onNormalize={() => {
                   ensureAudioReady();
                   mpcAudio.ensurePadBuffer(selectedPadConfig);
@@ -7547,6 +7871,14 @@ export default function App() {
                 onAutomationModeChange={setAutomationMode}
                 automationLanes={automationLanes}
                 onClearAutomationLane={handleClearAutomationLane}
+                audioOutputMode={audioOutputMode}
+                onAudioOutputModeChange={setAudioOutputMode}
+                audioOutputDevices={audioOutputDevices}
+                audioOutputDeviceId={audioOutputDeviceId}
+                onAudioOutputDeviceChange={handleAudioOutputDeviceChange}
+                onRefreshAudioOutputs={() => void refreshAudioOutputs()}
+                outputStatusMessage={outputStatusMessage}
+                maxOutputChannels={maxOutputChannels}
               />
             )}
 

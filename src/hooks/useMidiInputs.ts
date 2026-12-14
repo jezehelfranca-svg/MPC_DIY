@@ -173,6 +173,7 @@ export function useMidiInputs(
       onPitchBend: (...args) => callbacksRef.current.onPitchBend(...args),
       onTransportAction: (...args) => callbacksRef.current.onTransportAction(...args),
       onChopTap: () => callbacksRef.current.onChopTap?.() ?? false,
+      onProgramChange: (...args) => callbacksRef.current.onProgramChange?.(...args),
       onLearnedBinding: (action: TransportActionId, binding: MidiTransportBinding) => {
         setLearnAction(null);
         setProfile((prev) => updateTransportBinding(prev, action, binding));
@@ -273,6 +274,17 @@ export function useMidiInputs(
     r.setProfile(profile);
     r.setResolvedPorts(resolved.performancePortId, resolved.controlPortId);
   }, [profile, resolved.performancePortId, resolved.controlPortId]);
+
+  // In 'all ports' mode never accept the input that mirrors the active MIDI clock-out device
+  // (Web MIDI gives inputs and outputs separate ids, so match by port name).
+  const clockOutPortName = outputPorts.find((p) => p.id === resolvedClockOutPortId)?.name ?? '';
+  const excludedInputKey = useMemo(() => {
+    if (syncConfig.role !== 'send' || !clockOutPortName) return '';
+    return ports.filter((p) => p.name === clockOutPortName).map((p) => p.id).join('\n');
+  }, [syncConfig.role, clockOutPortName, ports]);
+  useEffect(() => {
+    routerRef.current?.setExcludedPortIds(excludedInputKey ? excludedInputKey.split('\n') : []);
+  }, [excludedInputKey]);
 
   // Keep sender BPM up to date without re-running receiver configuration
   useEffect(() => {

@@ -585,6 +585,63 @@ test('Release 2: V2 projects round-trip timelineSession and automationLanes with
   assert.equal(restored.project.automationLanes?.[0].points[0].value, 0.72);
 });
 
+function makeRoutedTimelineSnapshot() {
+  const nlSnap = createNightLineProjectSnapshot({ includeFlow: true });
+  const arr = createNightLineFlowArrangement();
+  const compiled = compileFlowPlan(arr, nlSnap.sequences);
+  assert.ok(compiled.ok);
+  if (!compiled.ok) throw new Error('compile failed');
+  const session = createTimelineFromSpans({
+    name: 'Routed',
+    sourceType: 'plan',
+    bpm: 96,
+    swing: 54,
+    spans: compiled.spans,
+    scenes: arr.scenes,
+    sequences: nlSnap.sequences,
+  });
+  return { nlSnap, session };
+}
+
+test('Milestone 1: TimelineTrack outputRoute and routeRemoveFromMain round-trip cleanly', () => {
+  const { nlSnap, session } = makeRoutedTimelineSnapshot();
+  session.tracks[0].outputRoute = 'mono-5';
+  session.tracks[0].routeRemoveFromMain = true;
+  session.tracks[1].outputRoute = 'stereo-3-4';
+  session.tracks[1].routeRemoveFromMain = false;
+  const v2 = serializeProject({ ...nlSnap, timelineSession: session }, { includeAudio: false });
+  const restored = roundTrip(v2);
+  assert.deepEqual(restored.warnings, []);
+  const tracks = restored.project.timelineSession!.tracks;
+  assert.equal(tracks[0].outputRoute, 'mono-5');
+  assert.equal(tracks[0].routeRemoveFromMain, true);
+  assert.equal(tracks[1].outputRoute, 'stereo-3-4');
+  assert.equal(tracks[1].routeRemoveFromMain, false);
+  assert.equal(tracks[2].outputRoute, undefined);
+  // Machine-local device settings never leak into the project file.
+  assert.equal('audioOutputMode' in restored.project, false);
+  assert.equal('outputDeviceId' in restored.project, false);
+});
+
+test('Milestone 1: invalid timeline outputRoute is reset to main with a warning', () => {
+  const { nlSnap, session } = makeRoutedTimelineSnapshot();
+  const v2 = serializeProject({ ...nlSnap, timelineSession: session }, { includeAudio: false });
+  const raw = JSON.parse(projectToJsonString(v2));
+  raw.timelineSession.tracks[0].outputRoute = 'stereo-4-5'; // even-starting pair is invalid
+  raw.timelineSession.tracks[1].outputRoute = 'mono-99';
+  raw.timelineSession.tracks[2].outputRoute = 'mono-7';
+  raw.timelineSession.tracks[2].routeRemoveFromMain = 'yes'; // non-boolean coerces to false
+  const result = deserializeProject(raw);
+  assert.ok(result.ok);
+  if (!result.ok) return;
+  const tracks = result.project.timelineSession!.tracks;
+  assert.equal(tracks[0].outputRoute, 'main');
+  assert.equal(tracks[1].outputRoute, 'main');
+  assert.equal(tracks[2].outputRoute, 'mono-7');
+  assert.equal(tracks[2].routeRemoveFromMain, false);
+  assert.equal(result.warnings.filter((w) => w.includes('invalid output route')).length, 2);
+});
+
 
 
 test('New Project commits the replacement in the same transaction that clears old audio and sequences', async () => {

@@ -17,6 +17,7 @@
 import { midiNumberToNoteName } from '../musicTheory';
 import { PERFORM_FX, type PerformFxId } from '../performFx';
 import {
+  isLoopbackMidiPortName,
   resolvePadIndexForNote,
   updateTransportBinding,
   type ControllerProfile,
@@ -54,6 +55,8 @@ export interface MidiRouterCallbacks {
   onTransportAction: (action: TransportActionId) => void;
   onChopTap?: () => boolean;
   onLearnedBinding?: (action: TransportActionId, binding: MidiTransportBinding) => void;
+  /** 0xC0 Program Change (program 0..127, 1-based channel). */
+  onProgramChange?: (program: number, channel: number) => void;
   onMonitor?: (entry: MidiMonitorEntry) => void;
 }
 
@@ -65,8 +68,10 @@ export class MidiRouter {
   private profile: ControllerProfile;
   private perfPortId: string | null = null;
   private ctrlPortId: string | null = null;
+  private excludedPortIds = new Set<string>();
   private heldVoices = new Map<string, HeldVoice>();
-  private sustainDown = false;
+  /** Sustain pedal state per input port, so one port's pedal never holds or releases another port's notes. */
+  private sustainByPort = new Map<string, boolean>();
   private pitchBend = 0;
   private pressedControlCcs = new Set<string>();
   private learnTarget: TransportActionId | null = null;
@@ -79,12 +84,34 @@ export class MidiRouter {
   }
 
   public setProfile(profile: ControllerProfile): void {
-    const keyChannelChanged = this.profile.keyChannel !== profile.keyChannel;
+    const prev = this.profile;
+    const routingChanged =
+      (prev.midiInPortMode ?? 'specific') !== (profile.midiInPortMode ?? 'specific') ||
+      (prev.midiInChannelFilter ?? 'all') !== (profile.midiInChannelFilter ?? 'all') ||
+      prev.keyChannel !== profile.keyChannel ||
+      prev.padChannel !== profile.padChannel;
     this.profile = profile;
-    if (keyChannelChanged) {
-      this.handleSustainChange(false);
-      this.resetPitchBend();
+    // A routing change may orphan a held key's Note-Off: release everything so notes never stick.
+    if (routingChanged) this.releaseAllHeld();
+  }
+
+  /** Ports (e.g. the MIDI clock-out device) that 'all ports' mode must never accept. */
+  public setExcludedPortIds(ids: readonly string[]): void {
+    const next = new Set(ids);
+    for (const id of next) {
+      if (!this.excludedPortIds.has(id)) this.releasePort(id);
     }
+    this.excludedPortIds = next;
+  }
+
+  private releaseAllHeld(): void {
+    for (const key of Array.from(this.heldVoices.keys())) this.releaseKey(key, true);
+    this.sustainByPort.clear();
+    this.resetPitchBend();
+  }
+
+  private isAllPortsMode(): boolean {
+    return this.profile.midiInPortMode === 'all';
   }
 
   public setResolvedPorts(perfPortId: string | null, ctrlPortId: string | null): void {
@@ -134,8 +161,10 @@ export class MidiRouter {
     for (const [key, voice] of Array.from(this.heldVoices.entries())) {
       if (voice.portId === portId) this.releaseKey(key, true);
     }
-    if (this.perfPortId === portId) {
-      this.sustainDown = false;
+    // Sustain is tracked per port: only the released port's pedal state is dropped.
+    this.sustainByPort.delete(portId);
+    // Pitch bend is shared across ports, so any released input port recenters it.
+    if (this.perfPortId === portId || (this.isAllPortsMode() && portId !== this.ctrlPortId)) {
       this.resetPitchBend();
     }
     if (this.ctrlPortId === portId) this.pressedControlCcs.clear();
@@ -143,8 +172,8 @@ export class MidiRouter {
 
   /** Panic: releases all held voices, clears sustain, and recenters pitch bend. */
   public panic(): void {
-    for (const key of this.heldVoices.keys()) this.releaseKey(key, true);
-    this.sustainDown = false;
+    for (const key of Array.from(this.heldVoices.keys())) this.releaseKey(key, true);
+    this.sustainByPort.clear();
     this.pitchBend = 0;
     this.callbacks.onPitchBend(0);
   }
@@ -157,31 +186,68 @@ export class MidiRouter {
 
   public handleMessage(packet: MidiPacket): void {
     const { portId, portName, data } = packet;
-    if (data.length < 3) return;
+    if (data.length < 2) return;
 
-    const [status, data1, data2] = data;
+    const status = data[0];
     const command = status & 0xf0;
     const channel = (status & 0x0f) + 1; // 1..16
+
+    // Channel Pressure (0xD0, 2 bytes) is not supported
+    if (command === 0xd0) return;
+    // Program Change (0xC0) is a 2-byte message; every other supported message needs 3 bytes
+    const isProgramChange = command === 0xc0;
+    if (!isProgramChange && data.length < 3) return;
+
+    const data1 = data[1];
+    const data2 = data[2] ?? 0;
 
     // Normalize Note-On velocity 0 to Note-Off
     const isNoteOn = command === 0x90 && data2 > 0;
     const isNoteOff = command === 0x80 || (command === 0x90 && data2 === 0);
     const isCC = command === 0xb0;
     const isPitchBend = command === 0xe0;
-    if (!isNoteOn && !isNoteOff && !isCC && !isPitchBend) return;
+    if (!isNoteOn && !isNoteOff && !isCC && !isPitchBend && !isProgramChange) return;
 
-    const summary = isCC ? `CC ${data1} val ${data2}`
-      : isPitchBend ? `Pitch Bend ${data2 * 128 + data1}`
-        : isNoteOn ? `Note ${data1} vel ${data2}` : `Note Off ${data1}`;
+    const summary = isProgramChange ? `PC ${data1}`
+      : isCC ? `CC ${data1} val ${data2}`
+        : isPitchBend ? `Pitch Bend ${data2 * 128 + data1}`
+          : isNoteOn ? `Note ${data1} vel ${data2}` : `Note Off ${data1}`;
 
+    // 1. Software Control Port first (learned transport); Program Change is ignored there
     if (portId === this.ctrlPortId) {
-      if (!isPitchBend) {
+      if (!isPitchBend && !isProgramChange) {
         this.handleControl(portName, isCC ? 'cc' : 'note', channel, data1, isNoteOn || (isCC && data2 > 0), summary);
       }
       return;
     }
-    if (portId !== this.perfPortId) {
+
+    // 2. Port acceptance
+    const portAccepted = this.isAllPortsMode()
+      ? !this.excludedPortIds.has(portId) && !isLoopbackMidiPortName(portName)
+      : portId === this.perfPortId;
+    if (!portAccepted) {
       this.emitMonitor(portName, 'unassigned', channel, summary, 'Ignored');
+      return;
+    }
+
+    // 3. Channel filter. A Note-Off for a key that is still held always passes, even if the
+    // filter changed mid-hold, so notes can never stick.
+    const voiceKey = `${portId}:${channel}:${data1}`;
+    const filter = this.profile.midiInChannelFilter;
+    const isHeldRelease = isNoteOff && this.heldVoices.has(voiceKey);
+    if (!isHeldRelease && typeof filter === 'number' && filter >= 1 && filter <= 16 && channel !== filter) {
+      this.emitMonitor(portName, 'performance', channel, summary, `Filtered (Ch ${channel})`);
+      return;
+    }
+
+    if (isProgramChange) {
+      if (this.profile.programChangeEnabled === false) {
+        this.emitMonitor(portName, 'performance', channel, summary, 'PC ignored (disabled)');
+        return;
+      }
+      if (data1 < 0 || data1 > 127) return;
+      this.callbacks.onProgramChange?.(data1, channel);
+      this.emitMonitor(portName, 'performance', channel, summary, `PC ${data1}`);
       return;
     }
 
@@ -206,7 +272,7 @@ export class MidiRouter {
       }
       if (data1 === 64) {
         const down = data2 >= 64;
-        this.handleSustainChange(down);
+        this.handleSustainChange(portId, down);
         this.emitMonitor(portName, 'performance', channel, `CC64 Sustain ${data2}`, down ? 'Sustain ON' : 'Sustain OFF');
         return;
       }
@@ -221,7 +287,6 @@ export class MidiRouter {
     }
 
     // 5. Performance Port: Note-On
-    const voiceKey = `${portId}:${channel}:${data1}`;
     if (isNoteOn) {
       const isPad = channel === this.profile.padChannel && data1 >= 36 && data1 <= 51;
       if (!isPad && channel !== this.profile.keyChannel) return;
@@ -306,7 +371,7 @@ export class MidiRouter {
       if (!stillHeld) this.callbacks.onPadUp(voice.padIndex);
       return;
     }
-    if (this.sustainDown && voice.channel === this.profile.keyChannel && !forceImmediate) {
+    if (this.sustainByPort.get(voice.portId) && voice.channel === this.profile.keyChannel && !forceImmediate) {
       voice.sustained = true;
       return;
     }
@@ -314,11 +379,12 @@ export class MidiRouter {
     this.callbacks.onNoteOff(voice.noteName, voice.midi);
   }
 
-  private handleSustainChange(down: boolean): void {
-    this.sustainDown = down;
+  private handleSustainChange(portId: string, down: boolean): void {
+    if (down) this.sustainByPort.set(portId, true);
+    else this.sustainByPort.delete(portId);
     if (!down) {
       for (const [key, voice] of Array.from(this.heldVoices.entries())) {
-        if (voice.kind === 'note' && voice.sustained) {
+        if (voice.kind === 'note' && voice.sustained && voice.portId === portId) {
           this.releaseKey(key, true);
         }
       }

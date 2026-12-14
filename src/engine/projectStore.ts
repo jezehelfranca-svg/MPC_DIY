@@ -48,6 +48,7 @@ import {
   VALID_ZONE_LAYOUTS,
 } from './padLayers';
 import type { TimelineSession } from './timeline/model';
+import { sanitizeTrackOutputRoute } from './audioRouting';
 import { collectReferencedTimelineAudioIds } from './timeline/audioTracks';
 import {
   normalizeTempoMap,
@@ -1142,6 +1143,18 @@ export function deserializeProject(raw: unknown, options: DeserializeOptions = {
     }
     // Validate audio track take lanes & clamp latency offsets cleanly
     for (const trk of cloned.tracks) {
+      if (trk.outputRoute !== undefined) {
+        const route = sanitizeTrackOutputRoute(trk.outputRoute);
+        if (!route) {
+          warnings.push(`track "${str(trk.name, trk.id, 60)}": invalid output route; reset to Main.`);
+          trk.outputRoute = 'main';
+        } else {
+          trk.outputRoute = route;
+        }
+      }
+      if (trk.routeRemoveFromMain !== undefined) {
+        trk.routeRemoveFromMain = trk.routeRemoveFromMain === true;
+      }
       if (typeof trk.latencyOffsetMs === 'number') {
         trk.latencyOffsetMs = Math.max(0, Math.min(250, Math.round(trk.latencyOffsetMs)));
       }
