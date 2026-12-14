@@ -1,6 +1,6 @@
 # MPC Key Studio — Operator Manual
 
-**Version:** Commit `9ad5a77` (`feat/epic5-finger-drumming`)
+**Version:** Commit `9ad5a77` (`feat/epic5-finger-drumming`) + Epic 1 multi-channel I/O, computer-audio sampling, USB sample browser & MIDI filtering (`feat/epic1-multichannel-io`)
 
 **MPC Key Studio** is a browser-based hardware-style sampler, drum machine, chop workstation, multitrack sequencer, synthesizer, and harmony generator inspired by Akai MPC and LoopCraft workflows. It runs both as a standard web app and as a portable single-file offline HTML application (`dist-single/index.html`).
 
@@ -135,6 +135,17 @@ Open **`Sampler` (`Alt+1`)** to inspect and shape the selected pad.
 
 ### `Edit` Tab Controls
 - **Sample Loading & Capture:** `Audition`, `Load Audio` (WAV/MP3/OGG/etc.), `Mic Sample` (live input), and `Resample`.
+- **Sample Capture Sources (`Mic`, `Resample`, `System`, `USB`):** Pick the capture source in the Sampler recording UI, then record onto the selected pad.
+  - **`Mic`:** Live microphone/default input.
+  - **`Resample`:** Records the app's own output.
+  - **`System`:** Captures computer audio via Chromium's tab/screen sharing prompt. In the share dialog, choose a tab, window, or screen and **enable *Share audio*** (the video track is discarded). If audio sharing is not enabled, no sound is captured.
+  - **`USB`:** Raw stereo capture from an audio interface chosen in the **USB device picker**, with echo cancellation, noise suppression, and auto-gain control all disabled so the signal stays clean.
+- **`USB / Folder` Sample Browser:** Browse samples from a local or USB drive folder and load them straight onto the selected pad.
+  1. Click **`USB / Folder`** and pick a folder. Chromium uses `showDirectoryPicker()`; browsers without it fall back to a folder-input picker.
+  2. **Search/filter** by name or narrow by subfolder.
+  3. **Preview** any file before committing.
+  4. Click **`Load to Pad`** to decode it onto the selected pad.
+  - Limits: up to **500 audio files** are listed per folder, and files larger than **50 MB** are skipped.
 - **Destructive Waveform Edits:** `Reverse`, `Normalize`.
 - **Playback & DSP Parameters:** `Tune`, `LP Filter`, `Pad Gain`, `Decay`, `Pan`, `Start Trim`.
 - **Routing & Triggering:**
@@ -279,6 +290,15 @@ Open **`Mixer` (`Alt+7` or `F9`)** for gain staging, submix routing, and automat
   - **`Master Out`**
 - **Per-Pad Bank Strips & Timeline Strips:** Adjust gain, pan, mute, and click the **`DRM` / `S1` / `S2`** pills to route any pad to `Sampler Bus`, `Submix 1`, or `Submix 2`.
 
+### Mixer `I/O` View (Multi-Channel Routing)
+Use the **`Mix | I/O`** toggle at the top of the Mixer to switch to the routing view for sending tracks to separate outputs of a multi-channel interface or virtual loopback driver (e.g. BlackHole, VB-Matrix, PipeWire):
+
+- **Output Mode:** `Off` (no multi-channel routing), `Main mix (1-2)` (stereo master on channels 1–2), or `Main + tracks` (master on 1–2 plus routed tracks on their assigned channels).
+- **Output Device:** Choose the output device from the list (applied with `setSinkId`; Chromium-based browsers).
+- **Active Channels:** A summary shows the active output channel assignments and the total number of active output channels.
+- **Per-track `AUDIO OUT`:** Each track strip can send to `Main 1-2`, a mono output (`USB 3`–`USB 26`), or a stereo pair (`USB 3-4`, `USB 5-6` … `USB 25-26`). Sends are post-fader and post-pan.
+- **`Direct (skip Main 1-2)`:** Removes the track from the main mix so it appears only on its assigned output. Direct outs bypass Master Volume, Master FX, and Resample. On 2-channel devices, Direct outs fall back safely to `1-2`.
+
 ---
 
 ## 10. Hardware MIDI Controllers (Akai MPK mini IV) & MIDI Sync
@@ -289,7 +309,10 @@ Click **`MIDI`** in the Transport Bar to open MIDI Settings:
 2. **Default Hardware Mapping:**
    - **MIDI Notes `36–51`:** Trigger pads `01–16` of the currently active Bank (`A`–`D`).
    - **MIDI `CC 20–27`:** Control the 8 **Perform FX** strip macros.
-3. **MIDI Clock Sync:** Enable MIDI Sync when locking tempo/transport to external hardware or a host DAW.
+3. **`MIDI In Port Mode`:** `Specific port` listens to only the selected input port; `All ports` merges every connected MIDI input.
+4. **`MIDI In Channel`:** `All` accepts every channel, or choose `Ch 1–16` to accept messages on that channel only.
+5. **`Program Change (0xC0)`:** When enabled with the toggle in MIDI Settings, Program Change messages switch **Drum Programs** when received on the pad channel, or **Synth presets** when received on keyboard channels.
+6. **MIDI Clock Sync:** Enable MIDI Sync when locking tempo/transport to external hardware or a host DAW.
 
 ---
 

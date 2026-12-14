@@ -9,6 +9,7 @@
 import type { PadAccentColor } from '../sequencerLogic';
 import type { InstrumentId } from '../harmony/types';
 import type { TempoChangeEvent, TimeSignatureEvent } from './musicalTiming';
+import type { TrackOutputRoute } from '../audioRouting';
 
 export type TrackKind = 'chords' | 'arp' | 'bass' | 'drums' | 'keys' | 'pads' | 'audio';
 
@@ -127,6 +128,10 @@ export interface TimelineTrack {
   compRegions?: AudioCompRegion[];
   /** UI hint: whether the track's take lanes & comping drawer is expanded. */
   takeLanesExpanded?: boolean;
+  /** Hardware output route (default `'main'`). Direct routes only sound in `main-and-tracks` output mode. */
+  outputRoute?: TrackOutputRoute;
+  /** When true (and the route is a direct out that fits the device), the track is removed from the Main 1-2 mix. */
+  routeRemoveFromMain?: boolean;
 }
 
 export interface RecordedMidiNote {
