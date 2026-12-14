@@ -122,6 +122,8 @@ export interface ArrangementTimelineProps {
   onLoadDemoLoop?: (trackId: string) => void;
   onFreezeTakeLoop?: (trackId: string, takeId: string) => void;
   onRedetectTakeTransients?: (trackId: string, takeId: string, sensitivity: number) => void;
+  /** Epic 5: render one track to a stereo sample and send it to Chop Studio. */
+  onBounceTrackToChop?: (trackId: string) => void;
 }
 
 export const ArrangementTimeline: React.FC<ArrangementTimelineProps> = ({
@@ -155,6 +157,7 @@ export const ArrangementTimeline: React.FC<ArrangementTimelineProps> = ({
   onLoadDemoLoop,
   onFreezeTakeLoop,
   onRedetectTakeTransients,
+  onBounceTrackToChop,
 }) => {
   const [selectedClipId, setSelectedClipId] = useState<string | null>(null);
   const [selectedAudioTrackId, setSelectedAudioTrackId] = useState<string | null>(null);
@@ -792,6 +795,7 @@ export const ArrangementTimeline: React.FC<ArrangementTimelineProps> = ({
                       <>
                         <select
                           aria-label={`${track.name} Input Source`}
+                          title={`MIDI channel ${track.midiChannel + 1}`}
                           value={track.inputSource}
                           onChange={(e) =>
                             patchTrack(track.id, {
@@ -805,8 +809,22 @@ export const ArrangementTimeline: React.FC<ArrangementTimelineProps> = ({
                           <option value="both">Both</option>
                           <option value="none">Off</option>
                         </select>
-                        <span className="font-mono text-[9px] text-[#6d7990]">Ch {track.midiChannel + 1}</span>
+                        {!onBounceTrackToChop && (
+                          <span className="font-mono text-[9px] text-[#6d7990]">Ch {track.midiChannel + 1}</span>
+                        )}
                       </>
+                    )}
+                    {onBounceTrackToChop && (
+                      <button
+                        type="button"
+                        aria-label={`Bounce → Chop ${track.name}`}
+                        data-testid={`track-bounce-chop-${track.id}`}
+                        title="Render this track to a sample and open it in Chop Studio"
+                        onClick={() => onBounceTrackToChop(track.id)}
+                        className="px-1 py-0.5 rounded bg-emerald-500/15 hover:bg-emerald-500/30 border border-emerald-400/40 text-[8px] font-mono text-emerald-200 whitespace-nowrap shrink-0 cursor-pointer"
+                      >
+                        Bounce → Chop
+                      </button>
                     )}
                   </div>
 

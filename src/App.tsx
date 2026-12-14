@@ -3,7 +3,7 @@ import { Volume2 } from 'lucide-react';
 import { TransportBar } from './components/TransportBar';
 import { MpcPadMatrix, type PadPerformMode } from './components/MpcPadMatrix';
 import { QLinkPanel, type QLinkBank, type QLinkParam } from './components/QLinkPanel';
-import { SampleEditorScreen } from './components/SampleEditorScreen';
+import { PadLayersPanel, SampleEditorScreen } from './components/SampleEditorScreen';
 import { SequencerScreen } from './components/SequencerScreen';
 import { SynthAiScreen } from './components/SynthAiScreen';
 import { TorusMatrixScreen } from './components/TorusMatrixScreen';
@@ -90,6 +90,7 @@ import {
   toggleChordProgStep,
   toggleTrackStep,
   type ChordStepEvent,
+  type DrumProgramSlot,
   type LayerSlot,
   type NoteRepeatDivision,
   type PadBankId,
@@ -116,7 +117,16 @@ import {
   encodeStereoPcmToWav,
   buildLiveRecordingFilename,
   renderSynthNoteToBuffer,
+  renderTimelineTrackToAudioSample,
 } from './engine/wavExporter';
+import {
+  bulkUpdatePads,
+  createDefaultProgramSlot,
+  deleteProgramSlot,
+  duplicateProgramSlot,
+  renameProgramSlot,
+} from './engine/padLayers';
+import { addSamples } from './engine/chop/chopStore';
 import { buildPadScaleNotes, buildSynthPadPatch, type SynthPadScaleId } from './engine/synthToPads';
 import { applyChopArrangementToSequence, type ChopSlot } from './engine/chopArranger';
 import { reorderSongBlocks } from './engine/flowLayout';
@@ -303,14 +313,62 @@ function collectTimelineAudioSources(
   return out;
 }
 
+/** Live project state without any audio (audio is read from the engine / program snapshots on demand). */
+type ProjectStateWithoutAudio = Omit<ProjectSnapshot, 'padAudio' | 'timelineAudio' | 'programAudio' | 'savedAt'>;
+
+/**
+ * Custom-sample audio of the programs that are not currently live, read from their stored
+ * buffer snapshots. Returns the program list with each inactive slot's `padAudioRefs`
+ * rebuilt from those snapshots, plus the decoded audio they reference.
+ */
+function collectInactiveProgramAudio(
+  state: Pick<ProjectStateWithoutAudio, 'drumPrograms' | 'activeProgramId'>,
+  snapshots: Map<string, PadBufferSnapshot> | null
+): Pick<ProjectSnapshot, 'drumPrograms' | 'programAudio'> {
+  if (!state.drumPrograms) return {};
+  const programAudio: Record<string, DecodedAudio> = {};
+  const drumPrograms = state.drumPrograms.map((slot) => {
+    const { padAudioRefs: _stale, ...rest } = slot;
+    // The live program's audio is stored through the top-level padAudio / padAudioRefs
+    if (slot.id === state.activeProgramId) return rest;
+    const snapshot = snapshots?.get(slot.id);
+    if (!snapshot) return rest;
+    const refs: Record<string, string> = {};
+    for (const bank of PAD_BANK_IDS) {
+      for (const pad of slot.padBanks[bank] ?? []) {
+        if (!padNeedsStoredAudio(pad)) continue;
+        const buffer = snapshot.buffers.get(pad.id);
+        let data: DecodedAudio | undefined;
+        if (buffer && buffer.length > 0) {
+          const channels: Float32Array[] = [];
+          for (let ch = 0; ch < buffer.numberOfChannels; ch++) channels.push(buffer.getChannelData(ch));
+          data = { sampleRate: buffer.sampleRate, channels };
+        } else {
+          const pending = snapshot.pendingPcm.get(pad.id);
+          if (pending && pending.channels.length > 0 && pending.sampleRate > 0) data = pending;
+        }
+        if (!data) continue;
+        const audioId = audioIdForBuffer(buffer && buffer.length > 0 ? buffer : data);
+        refs[pad.id] = audioId;
+        programAudio[audioId] = data;
+      }
+    }
+    return Object.keys(refs).length > 0 ? { ...rest, padAudioRefs: refs } : rest;
+  });
+  return { drumPrograms, programAudio };
+}
+
 /** Latest live project state (without audio, which is read from the engine on demand). */
-let latestProjectState: Omit<ProjectSnapshot, 'padAudio' | 'timelineAudio' | 'savedAt'> | null = null;
+let latestProjectState: ProjectStateWithoutAudio | null = null;
+/** The App's per-program pad buffer snapshots, kept for the emergency backup. */
+let latestProgramBufferSnapshots: Map<string, PadBufferSnapshot> | null = null;
 
 /** Latest serializable project, with embedded audio, or null before the first render committed. */
 export function getLatestProjectSnapshot(): MpcProjectV1 | null {
   if (!latestProjectState) return null;
   return serializeProject({
     ...latestProjectState,
+    ...collectInactiveProgramAudio(latestProjectState, latestProgramBufferSnapshots),
     padAudio: collectPadAudioSources(latestProjectState.padBanks),
     timelineAudio: collectTimelineAudioSources(latestProjectState.timelineSession),
     savedAt: new Date(),
@@ -498,6 +556,7 @@ export default function App() {
   const [noteRepeatDiv, setNoteRepeatDiv] = useState<NoteRepeatDivision>('16n');
   const [keyFocus, setKeyFocus] = useState<'pads' | 'piano'>('pads');
   const [qLinkBank, setQLinkBank] = useState<QLinkBank>('pad');
+  const [rightSidebarTab, setRightSidebarTab] = useState<'qlinks' | 'layers'>('qlinks');
   const [performFx, setPerformFx] = useState<PerformFxValues>(EMPTY_PERFORM_FX);
   const [performHold, setPerformHold] = useState(false);
 
@@ -577,6 +636,25 @@ export default function App() {
   const [masterVolume, setMasterVolume] = useState(0.92);
   const [drumMuted, setDrumMuted] = useState(false);
   const [synthMuted, setSynthMuted] = useState(false);
+  // Epic 5: drum submix buses (feed master directly, bypassing the Sampler Bus)
+  const [sub1Volume, setSub1Volume] = useState(1);
+  const [sub2Volume, setSub2Volume] = useState(1);
+  const [sub1Muted, setSub1Muted] = useState(false);
+  const [sub2Muted, setSub2Muted] = useState(false);
+  const submixMixRef = useRef({ sub1Volume: 1, sub2Volume: 1, sub1Muted: false, sub2Muted: false });
+  submixMixRef.current = { sub1Volume, sub2Volume, sub1Muted, sub2Muted };
+  useEffect(() => {
+    mpcAudio.setSubmixVolume('sub1', sub1Volume);
+  }, [sub1Volume]);
+  useEffect(() => {
+    mpcAudio.setSubmixVolume('sub2', sub2Volume);
+  }, [sub2Volume]);
+  useEffect(() => {
+    mpcAudio.setSubmixMuted('sub1', sub1Muted);
+  }, [sub1Muted]);
+  useEffect(() => {
+    mpcAudio.setSubmixMuted('sub2', sub2Muted);
+  }, [sub2Muted]);
 
   // Project, persistence, history & classic MPC workflow state
   const [projectName, setProjectName] = useState(DEFAULT_PROJECT_NAME);
@@ -638,6 +716,17 @@ export default function App() {
     chopTapRef.current = handler;
   }, []);
   padBanksRef.current = padBanks;
+  // Epic 5: multi-program drum kits. The active slot mirrors `padBanks`; the others hold their own banks,
+  // and `programBufferSnapshotsRef` keeps each program's sample buffers so switching is instant.
+  const [drumPrograms, setDrumPrograms] = useState<DrumProgramSlot[]>(() => [
+    createDefaultProgramSlot(padBanks, 'Program 1'),
+  ]);
+  const [activeProgramId, setActiveProgramId] = useState<string>(() => drumPrograms[0].id);
+  const drumProgramsRef = useRef(drumPrograms);
+  drumProgramsRef.current = drumPrograms;
+  const activeProgramIdRef = useRef(activeProgramId);
+  activeProgramIdRef.current = activeProgramId;
+  const programBufferSnapshotsRef = useRef<Map<string, PadBufferSnapshot>>(new Map());
   const sequencesRef = useRef(sequences);
   sequencesRef.current = sequences;
   const activeSeqIndexRef = useRef(activeSeqIndex);
@@ -820,6 +909,16 @@ export default function App() {
       if (found) return found;
     }
     return banks.A[0];
+  }, []);
+
+  /** Strict pad lookup for layers / linked pads: unknown ids resolve to undefined (never a fallback pad). */
+  const lookupPadById = useCallback((padId: string): PadConfig | undefined => {
+    const banks = padBanksRef.current;
+    for (const b of PAD_BANK_IDS) {
+      const found = banks[b].find((p) => p.id === padId);
+      if (found) return found;
+    }
+    return undefined;
   }, []);
 
   const selectedPadConfig = useMemo(() => {
@@ -1030,6 +1129,166 @@ export default function App() {
     setPadBanks(next);
   }, []);
 
+  // Paint Color / Bulk Select edits (color, choke group, submix) across any banks
+  const handleBulkUpdatePads = useCallback(
+    (padIds: string[], patch: Partial<Pick<PadConfig, 'color' | 'chokeGroup' | 'submix'>>) => {
+      if (padIds.length === 0) return;
+      const next = bulkUpdatePads(padBanksRef.current, padIds, patch);
+      replacePadBanks(next);
+      commitHistory(patch.color !== undefined ? 'bulk-pad-color' : null, 600);
+    },
+    [commitHistory, replacePadBanks]
+  );
+
+  // -------------------------
+  // MULTI-PROGRAM DRUM KITS (instant song switching)
+  // -------------------------
+  // Keep the active slot in step with the live pad banks
+  useEffect(() => {
+    setDrumPrograms((prev) => {
+      const idx = prev.findIndex((p) => p.id === activeProgramId);
+      if (idx < 0 || prev[idx].padBanks === padBanks) return prev;
+      const next = prev.slice();
+      next[idx] = { ...prev[idx], padBanks };
+      return next;
+    });
+  }, [padBanks, activeProgramId]);
+
+  /** Program list with the active slot's banks taken from the live pads. */
+  const getSyncedPrograms = useCallback((): DrumProgramSlot[] => {
+    const activeId = activeProgramIdRef.current;
+    return drumProgramsRef.current.map((p) =>
+      p.id === activeId && p.padBanks !== padBanksRef.current ? { ...p, padBanks: padBanksRef.current } : p
+    );
+  }, []);
+
+  /** Makes `target` the live kit. Undo history restarts: pad edits never cross a program switch. */
+  const activateProgram = useCallback(
+    (programs: DrumProgramSlot[], target: DrumProgramSlot) => {
+      // Silence the previous program's voices before its buffers are swapped out
+      mpcAudio.stopAll();
+      const snapshot = programBufferSnapshotsRef.current.get(target.id);
+      // Programs without a stored snapshot (loaded from a project) start from factory sounds
+      mpcAudio.restorePadBuffers(snapshot ?? { buffers: new Map(), pendingPcm: new Map() });
+      mpcAudio.resetLayerCycles();
+      drumProgramsRef.current = programs;
+      activeProgramIdRef.current = target.id;
+      setDrumPrograms(programs);
+      setActiveProgramId(target.id);
+      replacePadBanks(target.padBanks);
+      setBufferRevision((r) => r + 1);
+      setProjectAudioRev((r) => r + 1);
+      projectEpochRef.current += 1;
+      // Pending async renders (Synth → Pads, bounces) were aimed at the previous program
+      projectGenerationRef.current += 1;
+      resetHistory();
+    },
+    [replacePadBanks, resetHistory]
+  );
+
+  const handleSelectProgram = useCallback(
+    (id: string) => {
+      if (id === activeProgramIdRef.current) return;
+      const programs = getSyncedPrograms();
+      const target = programs.find((p) => p.id === id);
+      if (!target) return;
+      programBufferSnapshotsRef.current.set(activeProgramIdRef.current, mpcAudio.snapshotPadBuffers());
+      activateProgram(programs, target);
+      notify(`Program: ${target.name}`, 'info');
+    },
+    [activateProgram, getSyncedPrograms, notify]
+  );
+
+  const handleCreateProgram = useCallback(() => {
+    const programs = getSyncedPrograms();
+    programBufferSnapshotsRef.current.set(activeProgramIdRef.current, mpcAudio.snapshotPadBuffers());
+    const slot = createDefaultProgramSlot(createDefaultPadConfigs(), `Program ${programs.length + 1}`);
+    activateProgram([...programs, slot], slot);
+    notify(`Created ${slot.name} (factory kit).`, 'success');
+  }, [activateProgram, getSyncedPrograms, notify]);
+
+  const handleDuplicateProgram = useCallback(() => {
+    const programs = getSyncedPrograms();
+    const current = programs.find((p) => p.id === activeProgramIdRef.current);
+    if (!current) return;
+    const snapshot = mpcAudio.snapshotPadBuffers();
+    programBufferSnapshotsRef.current.set(current.id, snapshot);
+    const copy = duplicateProgramSlot(current);
+    // Buffers are immutable and shared, so the copy starts with the very same samples
+    programBufferSnapshotsRef.current.set(copy.id, {
+      buffers: new Map(snapshot.buffers),
+      pendingPcm: new Map(snapshot.pendingPcm),
+    });
+    activateProgram([...programs, copy], copy);
+    notify(`Duplicated as ${copy.name}.`, 'success');
+  }, [activateProgram, getSyncedPrograms, notify]);
+
+  const handleRenameProgram = useCallback(
+    (id: string, name: string) => {
+      const renamed = renameProgramSlot(getSyncedPrograms(), id, name);
+      drumProgramsRef.current = renamed;
+      setDrumPrograms(renamed);
+      projectEpochRef.current += 1;
+    },
+    [getSyncedPrograms]
+  );
+
+  const handleDeleteProgram = useCallback(
+    (id: string) => {
+      const programs = getSyncedPrograms();
+      const remaining = deleteProgramSlot(programs, id);
+      if (remaining === programs) {
+        notify('A project needs at least one drum program.', 'info');
+        return;
+      }
+      const removedIdx = programs.findIndex((p) => p.id === id);
+      programBufferSnapshotsRef.current.delete(id);
+      if (id === activeProgramIdRef.current) {
+        activateProgram(remaining, remaining[Math.max(0, removedIdx - 1)]);
+      } else {
+        drumProgramsRef.current = remaining;
+        setDrumPrograms(remaining);
+        projectEpochRef.current += 1;
+        projectGenerationRef.current += 1;
+      }
+      notify('Program deleted.', 'info');
+    },
+    [activateProgram, getSyncedPrograms, notify]
+  );
+
+  // Bounce → Chop: render one timeline track to a stereo sample and open it in Chop Studio
+  const handleBounceTrackToChop = useCallback(
+    async (trackId: string) => {
+      const session = timelineSessionRef.current;
+      if (!session) {
+        notify('Build or load an arrangement timeline before bouncing a track.', 'info');
+        return;
+      }
+      const trackName = session.tracks.find((t) => t.id === trackId)?.name ?? 'track';
+      const generation = projectGenerationRef.current;
+      ensureAudioReady();
+      notify(`Bouncing ${trackName} to Chop Studio…`, 'info');
+      try {
+        const sample = await renderTimelineTrackToAudioSample({
+          session,
+          trackId,
+          padBanks: padBanksRef.current,
+          getPadBuffer: (p) => mpcAudio.ensurePadBuffer(p),
+          getAudioAssetBuffer: (id) => mpcAudio.getTimelineAudioBuffer(id),
+          synthPatch: patchRef.current,
+        });
+        // A project swap while rendering must not drop a stale sample into the new project
+        if (projectGenerationRef.current !== generation) return;
+        addSamples([sample]);
+        setActiveScreen('chop');
+        notify(`Bounced ${trackName} → Chop Studio (${sample.name}).`, 'success');
+      } catch (err) {
+        notify(err instanceof Error ? err.message : `Could not bounce ${trackName}.`, 'error');
+      }
+    },
+    [ensureAudioReady, notify]
+  );
+
   const handleTogglePadMute = useCallback(
     (padId: string) => {
       const pad = findPadById(padId);
@@ -1139,7 +1398,7 @@ export default function App() {
       pianoAuditionRef.current.set(midi, target);
       if (target === 'keygroup') {
         const targetPad = findPadById(seq?.pianoRollPadId ?? selectedPadIdRef.current);
-        mpcAudio.triggerKeygroupNote(targetPad, noteName, velocity, PIANO_ROLL_AUDITION_VOICE);
+        mpcAudio.triggerKeygroupNote(targetPad, noteName, velocity, PIANO_ROLL_AUDITION_VOICE, lookupPadById);
       } else {
         mpcAudio.triggerSynthNoteOn(noteName, velocity, PIANO_ROLL_AUDITION_VOICE);
       }
@@ -2072,7 +2331,7 @@ export default function App() {
       ensureAudioReady();
       if (keybedTargetRef.current === 'keygroup' && !bypassMirror) {
         const pad = findPadById(selectedPadIdRef.current);
-        mpcAudio.triggerKeygroupNote(pad, noteName, velocity);
+        mpcAudio.triggerKeygroupNote(pad, noteName, velocity, undefined, lookupPadById);
         sourceNoteMapRef.current.set(inputId, [noteName]);
         setActiveNotes((prev) => {
           const next = new Set(prev);
@@ -2227,6 +2486,7 @@ export default function App() {
         findPadById,
         getLivePadBuffer: (padId) => mpcAudio.getPadBuffer(padId),
         performFx: mpcAudio.getPerformFx(),
+        submixMix: submixMixRef.current,
       });
 
       const url = URL.createObjectURL(result.blob);
@@ -2377,6 +2637,7 @@ export default function App() {
         findPadById,
         getLivePadBuffer: (padId) => mpcAudio.getPadBuffer(padId),
         performFx: mpcAudio.getPerformFx(),
+        submixMix: submixMixRef.current,
       });
 
       const url = URL.createObjectURL(result.blob);
@@ -2409,7 +2670,7 @@ export default function App() {
   ]);
 
   const firePadOnce = useCallback(
-    (padIndex: number, velocity: number) => {
+    (padIndex: number, velocity: number, zoneIndex?: number) => {
       ensureAudioReady();
 
       if (performMode === 'chords') {
@@ -2458,6 +2719,7 @@ export default function App() {
         mpcAudio.triggerPad(basePad, ov.velocity, {
           tuneSemitones: ov.tuneSemitones,
           filterCutoff: ov.filterCutoff,
+          padLookup: lookupPadById,
         });
         recordPadHitToSequence(basePad, ov.velocity, {
           tuneSemitones: ov.tuneSemitones,
@@ -2491,7 +2753,7 @@ export default function App() {
       }
 
       flashPadVisual(pad.id);
-      mpcAudio.triggerPad(pad, velocity);
+      mpcAudio.triggerPad(pad, velocity, { zoneIndex, padLookup: lookupPadById });
       setBufferRevision((r) => r + 1);
       recordPadHitToSequence(pad, velocity);
       if (isOverdubRecordingRef.current && overdubBufferRef.current && timelineSessionRef.current) {
@@ -2528,6 +2790,7 @@ export default function App() {
       getLiveRecordStep,
       getRecordStep,
       handleTogglePadMute,
+      lookupPadById,
       notify,
       performMode,
       recordChordHitToSequence,
@@ -2538,12 +2801,12 @@ export default function App() {
   );
 
   const handlePadDown = useCallback(
-    (padIndex: number, velocity: number) => {
+    (padIndex: number, velocity: number, zoneIndex?: number) => {
       if (chopTapRef.current) {
         chopTapRef.current();
         return;
       }
-      firePadOnce(padIndex, velocity);
+      firePadOnce(padIndex, velocity, zoneIndex);
       // Mute toggles and erase holds must not retrigger: the scheduler erases a held pad's hits.
       const erasing = eraseActiveRef.current && isPlayingRef.current;
       if (noteRepeatOn && performMode !== 'chords' && performMode !== 'mute' && !erasing) {
@@ -2551,7 +2814,7 @@ export default function App() {
         if (existing) window.clearInterval(existing);
         const intervalMs = Math.max(45, Math.round(getNoteRepeatIntervalMs(bpmRef.current, noteRepeatDiv)));
         const id = window.setInterval(() => {
-          firePadOnce(padIndex, velocity);
+          firePadOnce(padIndex, velocity, zoneIndex);
         }, intervalMs);
         noteRepeatTimersRef.current.set(padIndex, id);
       }
@@ -3075,6 +3338,7 @@ export default function App() {
         findPadById,
         getLivePadBuffer: (padId) => mpcAudio.getPadBuffer(padId),
         performFx: mpcAudio.getPerformFx(),
+        submixMix: submixMixRef.current,
       });
       downloadBlob(result.blob, result.filename);
       notify(
@@ -3113,6 +3377,7 @@ export default function App() {
           findPadById,
           getLivePadBuffer: (padId) => mpcAudio.getPadBuffer(padId),
           performFx: mpcAudio.getPerformFx(),
+          submixMix: submixMixRef.current,
         });
         downloadBlob(result.blob, result.filename);
         notify(
@@ -3372,6 +3637,7 @@ export default function App() {
                 trackPan: ev.trackPan,
                 pad,
                 voiceId: `tl:${ev.trackId}:${ev.clipId}`,
+                padLookup: lookupPadById,
               });
               if (ev.padId) {
                 const flashId = ev.padId;
@@ -3613,6 +3879,7 @@ export default function App() {
               tuneSemitones: typeof stepTune === 'number' ? stepTune : undefined,
               filterCutoff: typeof stepCutoff === 'number' ? stepCutoff : undefined,
               when: time,
+              padLookup: lookupPadById,
             });
             flashes.push(pad.id);
           } else if (track.type === 'chordProg') {
@@ -3654,7 +3921,15 @@ export default function App() {
             const noteName = midiNumberToNoteName(note.midi);
             const gateSec = note.durationSteps * stepSec;
             if (keygroupPad) {
-              mpcAudio.scheduleKeygroupNote(keygroupPad, noteName, note.velocity * layerVol, onset, gateSec, voiceId);
+              mpcAudio.scheduleKeygroupNote(
+                keygroupPad,
+                noteName,
+                note.velocity * layerVol,
+                onset,
+                gateSec,
+                voiceId,
+                lookupPadById
+              );
             } else if (note.harmonyInstrument) {
               mpcAudio.scheduleHarmonyNote(note.harmonyInstrument, note.midi, onset, gateSec, note.velocity * layerVol);
             } else {
@@ -3947,7 +4222,7 @@ export default function App() {
         setCountInBeat(null);
       }
     };
-  }, [isPlaying, transportRun, ensureAudioReady, finalizeActiveTakeCapture, findPadById, flashPadVisual, releaseActiveSeqChord]);
+  }, [isPlaying, transportRun, ensureAudioReady, finalizeActiveTakeCapture, findPadById, lookupPadById, flashPadVisual, releaseActiveSeqChord]);
 
   // Stopping the transport ends the recording pass
   useEffect(() => {
@@ -4016,6 +4291,7 @@ export default function App() {
             tuneSemitones: pad.tune + slot.pitch,
             chokeGroupOverride: 9,
             when: playAt,
+            padLookup: lookupPadById,
           });
           flashId = pad.id;
         }
@@ -4349,7 +4625,7 @@ export default function App() {
     setSequences(nextSeqs);
   }, [bpm, swing]);
 
-  const buildProjectState = useCallback((): Omit<ProjectSnapshot, 'padAudio' | 'timelineAudio' | 'savedAt'> => {
+  const buildProjectState = useCallback((): ProjectStateWithoutAudio => {
     const activeIdx = activeSeqIndexRef.current;
     const seqs = sequencesRef.current.map((s, i) =>
       i === activeIdx && (s.bpm !== bpmRef.current || s.swing !== swingRef.current)
@@ -4369,6 +4645,16 @@ export default function App() {
       takes: takesRef.current.length > 0 ? takesRef.current : undefined,
       timelineSession: timelineSessionRef.current ?? undefined,
       automationLanes: automationLanesRef.current.length > 0 ? automationLanesRef.current : undefined,
+      submixMix: { ...submixMixRef.current },
+      // A lone, unrenamed program is just the pad banks: only store programs once they carry information
+      ...(drumProgramsRef.current.length > 1 || drumProgramsRef.current[0]?.name !== 'Program 1'
+        ? {
+            drumPrograms: drumProgramsRef.current.map((p) =>
+              p.id === activeProgramIdRef.current ? { ...p, padBanks: padBanksRef.current } : p
+            ),
+            activeProgramId: activeProgramIdRef.current,
+          }
+        : {}),
     };
   }, []);
 
@@ -4390,6 +4676,7 @@ export default function App() {
         const state = buildProjectState();
         const result = await saveProjectToStorage({
           ...state,
+          ...collectInactiveProgramAudio(state, programBufferSnapshotsRef.current),
           padAudio: collectPadAudioSources(state.padBanks),
           timelineAudio: collectTimelineAudioSources(state.timelineSession),
         });
@@ -4452,6 +4739,39 @@ export default function App() {
       const found = seqs.findIndex((s) => s.id === project.activeSequenceId);
       const seqIdx = found >= 0 ? found : 0;
       padBanksRef.current = project.padBanks;
+      // Drum programs: the active slot always mirrors the project's live pad banks.
+      // Inactive programs get buffer snapshots from their own stored sample refs (PCM stays pending
+      // until an AudioContext exists; `restorePadBuffers` hydrates it when the program is selected).
+      programBufferSnapshotsRef.current.clear();
+      const loadedPrograms = project.drumPrograms ?? [];
+      const loadedActiveId = loadedPrograms.some((p) => p.id === project.activeProgramId)
+        ? (project.activeProgramId as string)
+        : loadedPrograms[0]?.id;
+      for (const slot of loadedPrograms) {
+        if (slot.id === loadedActiveId || !slot.padAudioRefs) continue;
+        const pendingPcm = new Map<string, DecodedAudio>();
+        for (const [padId, audioId] of Object.entries(slot.padAudioRefs)) {
+          const decoded = audio[audioId];
+          if (!decoded) continue;
+          // Pads sharing an audioId share one decoded object, hence one identity on save
+          bufferAudioIds.set(decoded, audioId);
+          pendingPcm.set(padId, decoded);
+        }
+        if (pendingPcm.size > 0) programBufferSnapshotsRef.current.set(slot.id, { buffers: new Map(), pendingPcm });
+      }
+      const nextPrograms: DrumProgramSlot[] =
+        loadedPrograms.length > 0 && loadedActiveId
+          ? loadedPrograms.map((p) => {
+              if (p.id !== loadedActiveId) return p;
+              const { padAudioRefs: _live, ...live } = p;
+              return { ...live, padBanks: project.padBanks };
+            })
+          : [createDefaultProgramSlot(project.padBanks, 'Program 1')];
+      const nextActiveId = loadedPrograms.length > 0 && loadedActiveId ? loadedActiveId : nextPrograms[0].id;
+      drumProgramsRef.current = nextPrograms;
+      activeProgramIdRef.current = nextActiveId;
+      setDrumPrograms(nextPrograms);
+      setActiveProgramId(nextActiveId);
       sequencesRef.current = seqs;
       activeSeqIndexRef.current = seqIdx;
       setPadBanks(project.padBanks);
@@ -4475,6 +4795,13 @@ export default function App() {
       setDrumMuted(m.drumMuted);
       setSynthMuted(m.synthMuted);
       mpcAudio.setBusMix(m);
+      // Submix buses: restore the saved levels; projects without them start at unity
+      const sm = project.submixMix;
+      setSub1Volume(sm?.sub1Volume ?? 1);
+      setSub2Volume(sm?.sub2Volume ?? 1);
+      setSub1Muted(sm?.sub1Muted ?? false);
+      setSub2Muted(sm?.sub2Muted ?? false);
+      mpcAudio.resetLayerCycles();
       mpcAudio.resetPerformFx();
       setPerformFx({ ...EMPTY_PERFORM_FX });
       setEraseToggled(false);
@@ -4659,6 +4986,7 @@ export default function App() {
   // Latest-project snapshot for the emergency backup + debounced autosave
   useEffect(() => {
     latestProjectState = buildProjectState();
+    latestProgramBufferSnapshots = programBufferSnapshotsRef.current;
     if (restoreState !== 'done') return;
     if (skipNextAutosaveRef.current) {
       skipNextAutosaveRef.current = false;
@@ -4693,6 +5021,12 @@ export default function App() {
     bpm,
     swing,
     projectAudioRev,
+    drumPrograms,
+    activeProgramId,
+    sub1Volume,
+    sub2Volume,
+    sub1Muted,
+    sub2Muted,
   ]);
 
   // Flush a pending autosave when the tab hides or something throws
@@ -4728,6 +5062,7 @@ export default function App() {
       const state = buildProjectState();
       const project = serializeProject({
         ...state,
+        ...collectInactiveProgramAudio(state, programBufferSnapshotsRef.current),
         padAudio: collectPadAudioSources(state.padBanks),
         timelineAudio: collectTimelineAudioSources(state.timelineSession),
         savedAt: new Date(),
@@ -4967,6 +5302,7 @@ export default function App() {
           findPadById,
           getLivePadBuffer: (padId) => mpcAudio.getPadBuffer(padId),
           performFx: mpcAudio.getPerformFx(),
+          submixMix: submixMixRef.current,
         });
         mpcAudio.setPadBuffer(targetPadId, result.buffer);
         const cleanName = `RS ${seq.name}`.slice(0, 20);
@@ -5168,6 +5504,7 @@ export default function App() {
         reverse: opts?.reverse ? !pad.reverse : pad.reverse,
         tuneSemitones: pad.tune + (opts?.pitch ?? 0),
         chokeGroupOverride: 9,
+        padLookup: lookupPadById,
       });
       flashPadVisual(pad.id);
       setBufferRevision((r) => r + 1);
@@ -6628,13 +6965,23 @@ export default function App() {
               onResetPad={handleResetPad}
               eraseActive={eraseActive}
               onErasePadTrack={handleErasePadTrack}
+              onBulkUpdatePads={handleBulkUpdatePads}
+              drumPrograms={drumPrograms}
+              activeProgramId={activeProgramId}
+              onSelectProgram={handleSelectProgram}
+              onCreateProgram={handleCreateProgram}
+              onDuplicateProgram={handleDuplicateProgram}
+              onRenameProgram={handleRenameProgram}
+              onDeleteProgram={handleDeleteProgram}
             />
           </div>
 
           {/* Center: Multi-Mode MPC Touchscreen LCD */}
           <section
             aria-label="MPC Touchscreen Display"
-            className="lg:col-span-6 xl:col-span-6 bg-[#131722] border border-[#232938] rounded-lg p-4 flex flex-col"
+            className={`${
+              rightSidebarTab === 'layers' ? 'lg:col-span-5 xl:col-span-5' : 'lg:col-span-6 xl:col-span-6'
+            } bg-[#131722] border border-[#232938] rounded-lg p-4 flex flex-col`}
           >
             <ErrorBoundary
               key={activeScreen}
@@ -6644,6 +6991,7 @@ export default function App() {
             {activeScreen === 'sampler' && (
               <SampleEditorScreen
                 pad={selectedPadConfig}
+                allPads={allPadsFlat}
                 audioBuffer={mpcAudio.getPadBuffer(selectedPadConfig.id)}
                 bufferRevision={bufferRevision}
                 isMicRecording={isMicRecording}
@@ -6654,7 +7002,7 @@ export default function App() {
                 onUpdatePad={handleUpdatePad}
                 onAuditionPad={() => {
                   ensureAudioReady();
-                  mpcAudio.triggerPad(selectedPadConfig, 0.92);
+                  mpcAudio.triggerPad(selectedPadConfig, 0.92, { padLookup: lookupPadById });
                   flashPadVisual(selectedPadConfig.id);
                   setBufferRevision((r) => r + 1);
                 }}
@@ -6686,6 +7034,9 @@ export default function App() {
                 onBounceChopFlipToBankD={handleBounceChopFlipToBankD}
                 onExportChopFlipWav={handleExportChopFlipWav}
                 onDetectRootNote={handleDetectRootNote}
+                layersDockedRight
+                isLayersOpen={rightSidebarTab === 'layers'}
+                onToggleLayers={() => setRightSidebarTab((t) => (t === 'layers' ? 'qlinks' : 'layers'))}
               />
             )}
 
@@ -6955,7 +7306,7 @@ export default function App() {
                   if (!track) return;
                   if (track.type === 'pad' && track.padId) {
                     const pad = findPadById(track.padId);
-                    mpcAudio.triggerPad(pad, 0.9);
+                    mpcAudio.triggerPad(pad, 0.9, { padLookup: lookupPadById });
                     flashPadVisual(pad.id);
                   } else if (track.type === 'chordProg') {
                     const firstChord =
@@ -7034,6 +7385,7 @@ export default function App() {
                 onLoadDemoLoop={handleLoadDemoLoop}
                 onFreezeTakeLoop={handleFreezeTakeLoop}
                 onRedetectTakeTransients={handleRedetectTakeTransients}
+                onBounceTrackToChop={handleBounceTrackToChop}
               />
             )}
 
@@ -7140,6 +7492,12 @@ export default function App() {
                 masterVolume={masterVolume}
                 drumMuted={drumMuted}
                 synthMuted={synthMuted}
+                sub1Volume={sub1Volume}
+                sub2Volume={sub2Volume}
+                sub1Muted={sub1Muted}
+                sub2Muted={sub2Muted}
+                onSubmixVolumeChange={(id, v) => (id === 'sub1' ? setSub1Volume(v) : setSub2Volume(v))}
+                onToggleSubmixMute={(id) => (id === 'sub1' ? setSub1Muted((m) => !m) : setSub2Muted((m) => !m))}
                 audioState={audioState}
                 htmlAudioFallback={htmlAudioFallback}
                 onToggleHtmlAudioFallback={(enabled) => {
@@ -7204,14 +7562,73 @@ export default function App() {
             </ErrorBoundary>
           </section>
 
-          {/* Right: 4 Assignable Q-Link Hardware Encoders */}
-          <div className="lg:col-span-2 xl:col-span-2 flex flex-col">
-            <QLinkPanel
-              bank={qLinkBank}
-              onBankChange={handleQLinkBankChange}
-              params={resolvedQLinkParams}
-              automationMode={automationMode}
-            />
+          {/* Right: Q-Link Encoders or Docked Pad Layers Sidebar */}
+          <div
+            className={`${
+              rightSidebarTab === 'layers' ? 'lg:col-span-3 xl:col-span-3' : 'lg:col-span-2 xl:col-span-2'
+            } flex flex-col gap-2`}
+          >
+            <div
+              role="tablist"
+              aria-label="Right Sidebar View"
+              className="grid grid-cols-2 gap-1 bg-[#131722] border border-[#232938] rounded-lg p-1 text-[11px]"
+            >
+              <button
+                type="button"
+                role="tab"
+                aria-selected={rightSidebarTab === 'qlinks'}
+                onClick={() => setRightSidebarTab('qlinks')}
+                className={`px-2 py-1 rounded font-semibold cursor-pointer transition-colors ${
+                  rightSidebarTab === 'qlinks'
+                    ? 'bg-amber-500 text-slate-950'
+                    : 'text-[#9aa5ba] hover:text-white'
+                }`}
+              >
+                Q-Links
+              </button>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={rightSidebarTab === 'layers'}
+                onClick={() => setRightSidebarTab('layers')}
+                className={`px-2 py-1 rounded font-semibold cursor-pointer transition-colors truncate ${
+                  rightSidebarTab === 'layers'
+                    ? 'bg-violet-500 text-slate-950'
+                    : 'text-[#9aa5ba] hover:text-white'
+                }`}
+              >
+                Layers{(selectedPadConfig.layers?.length ?? 0) > 0 ? ` (${selectedPadConfig.layers!.length})` : ''}
+                {(selectedPadConfig.linkedPadIds?.length ?? 0) > 0 ? ' · LNK' : ''}
+              </button>
+            </div>
+            {rightSidebarTab === 'qlinks' ? (
+              <QLinkPanel
+                bank={qLinkBank}
+                onBankChange={handleQLinkBankChange}
+                params={resolvedQLinkParams}
+                automationMode={automationMode}
+              />
+            ) : (
+              <aside
+                aria-label="Pad Layers Sidebar"
+                className="bg-[#131722] border border-[#232938] rounded-lg p-3 flex flex-col gap-2 lg:h-[540px] lg:max-h-[540px] overflow-y-auto"
+              >
+                <div className="flex items-center justify-between gap-2 pb-1.5 border-b border-[#1f2533]">
+                  <span className="font-display text-xs font-semibold text-[#f1f5f9] truncate">
+                    Pad Layers · {selectedPadConfig.id} {selectedPadConfig.name}
+                  </span>
+                  <span className="font-mono text-[10px] text-violet-300 shrink-0">
+                    {selectedPadConfig.submix === 'sub1' ? 'S1' : selectedPadConfig.submix === 'sub2' ? 'S2' : 'DRM'}
+                  </span>
+                </div>
+                <PadLayersPanel
+                  pad={selectedPadConfig}
+                  allPads={allPadsFlat}
+                  onUpdatePad={handleUpdatePad}
+                  compact
+                />
+              </aside>
+            )}
           </div>
         </div>
 

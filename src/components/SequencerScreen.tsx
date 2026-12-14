@@ -165,6 +165,7 @@ interface SequencerScreenProps {
   onLoadDemoLoop?: (trackId: string) => void;
   onFreezeTakeLoop?: (trackId: string, takeId: string) => void;
   onRedetectTakeTransients?: (trackId: string, takeId: string, sensitivity: number) => void;
+  onBounceTrackToChop?: (trackId: string) => void;
 }
 
 const STEP_COLOR: Record<PadAccentColor, string> = {
@@ -286,6 +287,7 @@ export const SequencerScreen: React.FC<SequencerScreenProps> = ({
   onLoadDemoLoop,
   onFreezeTakeLoop,
   onRedetectTakeTransients,
+  onBounceTrackToChop,
 }) => {
   const [subView, setSubView] = useState<'grid' | 'playlist' | 'song' | 'scenes' | 'flow' | 'timeline'>('grid');
   const [viewedBar, setViewedBar] = useState<number>(0);
@@ -727,6 +729,7 @@ export const SequencerScreen: React.FC<SequencerScreenProps> = ({
           onLoadDemoLoop={onLoadDemoLoop}
           onFreezeTakeLoop={onFreezeTakeLoop}
           onRedetectTakeTransients={onRedetectTakeTransients}
+          onBounceTrackToChop={onBounceTrackToChop}
         />
       ) : subView === 'flow' ? (
         <SongFlowView

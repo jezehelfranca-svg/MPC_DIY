@@ -40,7 +40,7 @@ export const QLinkPanel: React.FC<QLinkPanelProps> = ({
   return (
     <aside
       aria-label="Q-Link Encoders"
-      className="bg-[#131722] border border-[#232938] rounded-lg p-3 flex flex-col justify-between gap-2.5 h-full"
+      className="bg-[#131722] border border-[#232938] rounded-lg p-3 flex flex-col justify-start gap-2.5 h-full"
     >
       <div className="flex flex-col gap-1.5">
         <div className="flex items-center justify-between gap-1.5">

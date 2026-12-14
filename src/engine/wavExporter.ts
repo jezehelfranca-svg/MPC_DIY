@@ -13,6 +13,15 @@ import { buildPianoRollStepMap, computeKeygroupGateEnvelope, pianoRollOnsetSec, 
 import { getKeygroupSemitoneOffset } from './pitchDetect';
 import { synthesizePadBuffer } from './sampleFactory';
 import type { ChopSlot } from './chopArranger';
+import { makeId } from './chop/markers';
+import type { AudioSample } from './chop/types';
+import { resolveLayersToTrigger, resolveSimultaneousPads } from './padLayers';
+import { TICKS_PER_BAR, ticksToSeconds } from './flow/model';
+import type { InstrumentId } from './harmony/types';
+import { collectAudioPlaybackSlicesInWindow } from './timeline/audioTracks';
+import type { TimelineSession, TimelineTrack } from './timeline/model';
+import { tickSpanToSecondsWithTempoMap, ticksToSecondsWithTempoMap } from './timeline/musicalTiming';
+import { collectTimelineEventsInWindow } from './timeline/playback';
 import {
   getChordGateSteps,
   getStepDurationMs,
@@ -20,6 +29,7 @@ import {
   getStackLengthSteps,
   getSwingOffsetMs,
   resolveLayerStack,
+  type PadBankId,
   type PadConfig,
   type ResolvedLayer,
   type SampleSlice,
@@ -417,6 +427,14 @@ export async function renderSynthNoteToBuffer(options: RenderSynthNoteOptions): 
   return offlineCtx.startRendering();
 }
 
+/** Submix 1 / 2 levels baked into an export (defaults: volume 1, not muted). */
+export interface SubmixMixValues {
+  sub1Volume?: number;
+  sub2Volume?: number;
+  sub1Muted?: boolean;
+  sub2Muted?: boolean;
+}
+
 export interface RenderSequenceWavOptions {
   sequence: SequencePattern;
   layers?: ResolvedLayer[]; // live layers that play together with the sequence
@@ -434,6 +452,7 @@ export interface RenderSequenceWavOptions {
   getLivePadBuffer: (padId: string) => AudioBuffer | null;
   /** Perform FX knob settings to bake into the render (tape stop is live-only). */
   performFx?: PerformFxValues;
+  submixMix?: SubmixMixValues;
 }
 
 export interface RenderedWavResult {
@@ -459,6 +478,7 @@ async function renderEventsToWavBlob(params: {
   getLivePadBuffer: (padId: string) => AudioBuffer | null;
   bpm?: number;
   performFx?: PerformFxValues;
+  submixMix?: SubmixMixValues;
 }): Promise<RenderedWavResult> {
   if (typeof window === 'undefined' || typeof OfflineAudioContext === 'undefined') {
     throw new Error('Offline audio rendering is not supported in this browser.');
@@ -526,20 +546,55 @@ async function renderEventsToWavBlob(params: {
 
   connectOfflineSynthFx(offlineCtx, synthBus, masterGain, cleanPatch);
 
+  // Submix buses (same routing as the live engine: pad.submix -> sub1 / sub2 -> master)
+  const submix = params.submixMix;
+  const sub1Bus = offlineCtx.createGain();
+  sub1Bus.gain.value = submix?.sub1Muted ? 0 : (submix?.sub1Volume ?? 1);
+  sub1Bus.connect(masterGain);
+  const sub2Bus = offlineCtx.createGain();
+  sub2Bus.gain.value = submix?.sub2Muted ? 0 : (submix?.sub2Volume ?? 1);
+  sub2Bus.connect(masterGain);
+
   // Pad buffer cache for this offline render
   const padBufferCache = new Map<string, AudioBuffer | null>();
-  const getPadRenderBuffer = (pad: PadConfig): AudioBuffer | null => {
-    const key = `${pad.id}:${pad.reverse ? 'rev' : 'fwd'}`;
+  const getPadRenderBuffer = (pad: PadConfig, reverse: boolean = pad.reverse): AudioBuffer | null => {
+    const key = `${pad.id}:${reverse ? 'rev' : 'fwd'}`;
     if (padBufferCache.has(key)) return padBufferCache.get(key) || null;
     const liveBuf = getLivePadBuffer(pad.id) || (pad.sourcePadId ? getLivePadBuffer(pad.sourcePadId) : null);
     const baseBuf = liveBuf || synthesizePadBuffer(offlineCtx, pad.recipeId);
-    const ready = baseBuf ? cloneBufferForContext(offlineCtx, baseBuf, pad.reverse) : null;
+    const ready = baseBuf ? cloneBufferForContext(offlineCtx, baseBuf, reverse) : null;
     padBufferCache.set(key, ready);
     return ready;
   };
 
-  // Track active choke-group pad gains so closed hats / slices choke properly in offline bounce
-  const chokeActive = new Map<number, { gain: GainNode; source: AudioBufferSourceNode }[]>();
+  // Strict id -> pad map for linked pads / layer source pads. `findPadById` falls back to a
+  // default pad for unknown ids, so only exact id matches are kept.
+  const padById = new Map<string, PadConfig>();
+  const registerPad = (padId: string | undefined): void => {
+    const queue: string[] = padId ? [padId] : [];
+    for (let head = 0; head < queue.length; head++) {
+      const id = queue[head];
+      if (padById.has(id)) continue;
+      const found = findPadById(id);
+      if (!found || found.id !== id) continue;
+      padById.set(id, found);
+      queue.push(...(found.linkedPadIds ?? []));
+      for (const layer of found.layers ?? []) if (layer.sourcePadId) queue.push(layer.sourcePadId);
+    }
+  };
+  for (const ev of events) {
+    for (const track of ev.sequence?.tracks ?? []) registerPad(track.padId);
+  }
+
+  const padEnv: OfflinePadEnv = {
+    ctx: offlineCtx,
+    bus: drumBus,
+    getBus: (pad) => (pad.submix === 'sub1' ? sub1Bus : pad.submix === 'sub2' ? sub2Bus : drumBus),
+    padById,
+    cycle: new Map(),
+    choke: new Map(),
+    getBuffer: getPadRenderBuffer,
+  };
 
   const scheduleSynthNote = (noteName: string, startTime: number, gateSec: number, velocity: number) =>
     scheduleOfflineSynthVoice(offlineCtx, synthBus, cleanPatch, noteName, startTime, gateSec, velocity);
@@ -653,74 +708,14 @@ async function renderEventsToWavBlob(params: {
           playNote(offlineCtx, drumBus, track.harmonyKit, drumMidi, timeSec, stepDurationSec, vel);
           continue;
         }
-        const buffer = getPadRenderBuffer(pad);
-        if (!buffer) continue;
-
-        if (pad.chokeGroup > 0) {
-          const prevVoices = chokeActive.get(pad.chokeGroup) || [];
-          prevVoices.forEach((v) => {
-            try {
-              v.gain.gain.setValueAtTime(0.0001, timeSec + 0.015);
-              v.source.stop(timeSec + 0.02);
-            } catch (_) {}
-          });
-          chokeActive.set(pad.chokeGroup, []);
-        }
-
-        const source = offlineCtx.createBufferSource();
-        source.buffer = buffer;
+        // Same trigger path as the timeline bounce: layers, linked pads, choke and submix routing.
+        // The live sequencer passes no gate, so note-on pads play their full region here too.
         const stepTune = track.stepTunes?.[stepIdx];
-        const tuneSemitones = typeof stepTune === 'number' ? stepTune : pad.tune;
-        const rate = semitonesToPlaybackRate(tuneSemitones, pad.fineTune);
-        source.playbackRate.setValueAtTime(rate, timeSec);
-
-        const filter = offlineCtx.createBiquadFilter();
-        filter.type = 'lowpass';
         const stepCutoff = track.stepCutoffs?.[stepIdx];
-        const cutoffHz = typeof stepCutoff === 'number' ? stepCutoff : pad.filterCutoff;
-        filter.frequency.setValueAtTime(Math.max(80, Math.min(18000, cutoffHz)), timeSec);
-        filter.Q.setValueAtTime(pad.filterQ, timeSec);
-
-        const gain = offlineCtx.createGain();
-        const targetGain = Math.max(0.01, Math.min(1.8, pad.gain * vel));
-        const attack = Math.max(0.001, pad.attack);
-        gain.gain.setValueAtTime(0.0001, timeSec);
-        gain.gain.linearRampToValueAtTime(targetGain, timeSec + attack);
-
-        const offsetSec = Math.max(0, Math.min(buffer.duration - 0.01, pad.startNorm * buffer.duration));
-        const playDurSec = Math.max(0.02, (pad.endNorm - pad.startNorm) * buffer.duration);
-        const realDuration = playDurSec / Math.max(0.15, rate);
-        const decayTime = Math.min(realDuration, Math.max(0.05, pad.decay));
-        if (decayTime < realDuration) {
-          gain.gain.setValueAtTime(targetGain, timeSec + attack);
-          gain.gain.exponentialRampToValueAtTime(0.0001, timeSec + attack + decayTime);
-        } else if ((pad.release ?? 0) > 0 && realDuration > attack + 0.002) {
-          // Chop Studio slice release fade (matches the live engine)
-          const relStart = Math.max(timeSec + attack, timeSec + realDuration - (pad.release ?? 0));
-          gain.gain.setValueAtTime(targetGain, relStart);
-          gain.gain.linearRampToValueAtTime(0.0001, timeSec + realDuration);
-        }
-
-        if (typeof offlineCtx.createStereoPanner === 'function') {
-          const panner = offlineCtx.createStereoPanner();
-          panner.pan.setValueAtTime(pad.pan, timeSec);
-          source.connect(filter);
-          filter.connect(gain);
-          gain.connect(panner);
-          panner.connect(drumBus);
-        } else {
-          source.connect(filter);
-          filter.connect(gain);
-          gain.connect(drumBus);
-        }
-
-        source.start(timeSec, offsetSec, playDurSec);
-
-        if (pad.chokeGroup > 0) {
-          const list = chokeActive.get(pad.chokeGroup) || [];
-          list.push({ gain, source });
-          chokeActive.set(pad.chokeGroup, list);
-        }
+        scheduleOfflinePadHit(padEnv, pad, timeSec, Infinity, vel, false, {
+          tuneSemitones: typeof stepTune === 'number' ? stepTune : undefined,
+          filterCutoff: typeof stepCutoff === 'number' ? stepCutoff : undefined,
+        });
       } else if (track.type === 'chordProg') {
         const stepChord = track.stepChords?.[stepIdx];
         if (stepChord && stepChord.notes.length > 0) {
@@ -783,6 +778,7 @@ export async function renderSequenceToWavBlob(
     getLivePadBuffer: options.getLivePadBuffer,
     bpm: options.bpm,
     performFx: options.performFx,
+    submixMix: options.submixMix,
   });
 }
 
@@ -801,6 +797,7 @@ export interface RenderSongWavOptions {
   findPadById: (padId: string) => PadConfig;
   getLivePadBuffer: (padId: string) => AudioBuffer | null;
   performFx?: PerformFxValues;
+  submixMix?: SubmixMixValues;
 }
 
 export async function renderSongToWavBlob(
@@ -830,6 +827,7 @@ export async function renderSongToWavBlob(
     getLivePadBuffer: options.getLivePadBuffer,
     bpm: options.bpm,
     performFx: options.performFx,
+    submixMix: options.submixMix,
   });
 }
 
@@ -851,6 +849,7 @@ export interface RenderFlowSpansWavOptions {
   findPadById: (padId: string) => PadConfig;
   getLivePadBuffer: (padId: string) => AudioBuffer | null;
   performFx?: PerformFxValues;
+  submixMix?: SubmixMixValues;
 }
 
 /**
@@ -887,6 +886,7 @@ export async function renderFlowSpansToWavBlob(
     getLivePadBuffer: options.getLivePadBuffer,
     bpm: options.bpm,
     performFx: options.performFx,
+    submixMix: options.submixMix,
   });
 }
 
@@ -1038,5 +1038,453 @@ export async function renderChopFlipToWav(
     filename: buildWavFilename(`${pad.shortLabel}-chop-flip`, bpm, bars),
     durationSec: Number(renderDurSec.toFixed(2)),
     byteLength: wavBytes.byteLength,
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Bounce Track to Sample (Timeline track -> Chop Studio AudioSample)
+// ---------------------------------------------------------------------------
+
+export interface BouncePlanNote {
+  startSec: number;
+  durationSec: number;
+  midi: number;
+  velocity: number;
+  instrument: InstrumentId | 'synth' | 'kit';
+  /** Resolved MPC pad id (explicit `padId`, or the GM drum map for 'kit' tracks). */
+  padId?: string;
+}
+
+export interface BouncePlanAudioSlice {
+  audioAssetId: string;
+  startSec: number;
+  /** Offset into the source audio. */
+  offsetSec: number;
+  /** Output duration on the bounce timeline. */
+  durationSec: number;
+  gain: number;
+  playbackRate: number;
+  fadeInSec: number;
+  fadeOutSec: number;
+}
+
+export interface TimelineTrackBouncePlan {
+  trackId: string;
+  trackName: string;
+  trackGain: number;
+  trackPan: number;
+  /** Bar-aligned length of the bounce (at least one bar), in ticks and seconds. */
+  totalTicks: number;
+  contentSec: number;
+  notes: BouncePlanNote[];
+  audioSlices: BouncePlanAudioSlice[];
+}
+
+const BOUNCE_TAIL_SEC = 0.4;
+
+/**
+ * Pure (no Web Audio) plan of everything a single timeline track plays, in seconds.
+ * Ignores the track's mute / solo state (the user explicitly asked for this track) and
+ * always spans at least one bar, so an empty track still bounces to valid silence.
+ * Throws when `trackId` is not on the timeline.
+ */
+export function planTimelineTrackBounce(session: TimelineSession, trackId: string): TimelineTrackBouncePlan {
+  const track: TimelineTrack | undefined = session.tracks.find((t) => t.id === trackId);
+  if (!track) {
+    throw new Error(`Cannot bounce track: "${trackId}" was not found on the timeline.`);
+  }
+  const bpm = session.bpm;
+  const tempoMap = session.tempoMap;
+  const toSec = (tick: number) => ticksToSecondsWithTempoMap(tick, bpm, tempoMap);
+
+  const clips = session.clips.filter((c) => c.trackId === trackId);
+  const isolated: TimelineSession = { ...session, tracks: [{ ...track, muted: false, solo: false }], clips };
+
+  let endTick = 0;
+  for (const clip of clips) {
+    if (!clip.muted) endTick = Math.max(endTick, clip.startTick + clip.lengthTicks);
+  }
+
+  const audioSlices: BouncePlanAudioSlice[] = [];
+  // Only a track with no clips at all falls back to its take lanes / comp regions. A track whose
+  // clips are all muted was silenced on purpose and must bounce silence, and so must a track whose
+  // comp regions are all muted (the newest take is only used when no comp regions exist).
+  if (track.kind === 'audio' && clips.length === 0) {
+    const takes = (track.takeLanes ?? []).filter((t) => !t.muted);
+    const takeById = new Map(takes.map((t) => [t.id, t]));
+    const hasCompRegions = (track.compRegions?.length ?? 0) > 0;
+    const regions = (track.compRegions ?? []).filter((r) => !r.muted && takeById.has(r.takeId));
+    const pieces = hasCompRegions
+      ? regions.map((r) => ({
+          take: takeById.get(r.takeId)!,
+          startTick: r.startTick,
+          endTick: r.endTick,
+          gain: r.gain ?? 1,
+        }))
+      : takes.slice(-1).map((t) => ({
+          take: t,
+          startTick: t.startTick,
+          endTick: t.startTick + t.lengthTicks,
+          gain: 1,
+        }));
+    for (const piece of pieces) {
+      const offsetSec = ticksToSeconds(Math.max(0, piece.startTick - piece.take.startTick), bpm);
+      const wantedSec = tickSpanToSecondsWithTempoMap(piece.startTick, piece.endTick, bpm, tempoMap);
+      const durationSec = Math.min(wantedSec, piece.take.durationSec - offsetSec);
+      if (durationSec < 0.015) continue;
+      endTick = Math.max(endTick, piece.endTick);
+      audioSlices.push({
+        audioAssetId: piece.take.audioAssetId,
+        startSec: toSec(piece.startTick),
+        offsetSec,
+        durationSec,
+        gain: Math.max(0, Math.min(1.5, piece.gain)),
+        playbackRate: 1,
+        fadeInSec: 0.006,
+        fadeOutSec: 0.006,
+      });
+    }
+  }
+
+  const totalTicks = Math.max(TICKS_PER_BAR, Math.ceil(endTick / TICKS_PER_BAR) * TICKS_PER_BAR);
+
+  if (audioSlices.length === 0) {
+    for (const s of collectAudioPlaybackSlicesInWindow(isolated, 0, totalTicks, bpm, [], false, true)) {
+      audioSlices.push({
+        audioAssetId: s.audioAssetId,
+        startSec: toSec(s.startTick),
+        offsetSec: s.audioOffsetSec,
+        durationSec: s.playDurationSec,
+        gain: s.clipGain,
+        playbackRate: s.playbackRate ?? 1,
+        fadeInSec: s.fadeInSec ?? 0.006,
+        fadeOutSec: s.fadeOutSec ?? 0.006,
+      });
+    }
+  }
+
+  const notes: BouncePlanNote[] = collectTimelineEventsInWindow(isolated, 0, totalTicks, [], false).map((e) => ({
+    startSec: toSec(e.startTick),
+    durationSec: Math.max(0.03, tickSpanToSecondsWithTempoMap(e.startTick, e.startTick + e.durationTicks, bpm, tempoMap)),
+    midi: e.midi,
+    velocity: e.velocity,
+    instrument: e.instrument,
+    padId: e.padId,
+  }));
+
+  return {
+    trackId,
+    trackName: track.name,
+    trackGain: Math.max(0, Math.min(1.4, track.gain)),
+    trackPan: Math.max(-1, Math.min(1, track.pan)),
+    totalTicks,
+    contentSec: toSec(totalTicks),
+    notes,
+    audioSlices,
+  };
+}
+
+interface OfflinePadEnv {
+  ctx: BaseAudioContext;
+  bus: AudioNode;
+  /** Buffer for `pad`, reversed per `reverse` (defaults to the pad's own flag). */
+  getBuffer: (pad: PadConfig, reverse?: boolean) => AudioBuffer | null;
+  padById: ReadonlyMap<string, PadConfig>;
+  cycle: Map<string, number>;
+  choke: Map<number, { gain: GainNode; source: AudioBufferSourceNode; startAt: number }[]>;
+  /** Per-pad destination (submix routing). Falls back to `bus`. */
+  getBus?: (pad: PadConfig) => AudioNode;
+}
+
+/** Per-hit overrides (sequencer step tune / cutoff), applied to the triggering pad only, as live. */
+interface OfflinePadHitOverrides {
+  tuneSemitones?: number;
+  filterCutoff?: number;
+}
+
+/**
+ * Offline equivalent of the live pad trigger: choke group (once per hit), multi-layer
+ * resolution and linked pads. Each layer / linked pad keeps its own region, tune and gain.
+ */
+function scheduleOfflinePadHit(
+  env: OfflinePadEnv,
+  pad: PadConfig,
+  when: number,
+  gateSec: number,
+  velocity: number,
+  skipLinks = false,
+  overrides?: OfflinePadHitOverrides
+): void {
+  if (pad.muted) return;
+  const { ctx } = env;
+  const destBus = env.getBus?.(pad) ?? env.bus;
+  const rawBuffer = env.getBuffer(pad);
+  const layered = !!pad.layers && pad.layers.length > 0;
+
+  if (rawBuffer || layered) {
+    if (pad.chokeGroup > 0) {
+      // Only voices that started before this hit: simultaneous (linked) pads in one group coexist
+      const kept: { gain: GainNode; source: AudioBufferSourceNode; startAt: number }[] = [];
+      for (const v of env.choke.get(pad.chokeGroup) ?? []) {
+        if (v.startAt < when - 1e-6) {
+          try {
+            v.gain.gain.setValueAtTime(0.0001, when + 0.015);
+            v.source.stop(when + 0.02);
+          } catch (_) {}
+        } else {
+          kept.push(v);
+        }
+      }
+      env.choke.set(pad.chokeGroup, kept);
+    }
+
+    const plays: { buffer: AudioBuffer; startNorm: number; endNorm: number; tune: number; gain: number }[] = [];
+    if (layered) {
+      const resolved = resolveLayersToTrigger(pad, velocity, env.cycle.get(pad.id) ?? 0);
+      env.cycle.set(pad.id, resolved.nextCycleIndex);
+      for (const layer of resolved.layers) {
+        // 0% layer gain is silent (matches live): never schedule it
+        if (!(layer.gain > 0)) continue;
+        const sourcePad = layer.sourcePadId ? env.padById.get(layer.sourcePadId) : undefined;
+        // The triggering pad's reverse flag applies to external source buffers too (as live)
+        const buffer = (sourcePad ? env.getBuffer(sourcePad, pad.reverse) : null) ?? rawBuffer;
+        if (!buffer) continue;
+        plays.push({
+          buffer,
+          // Layer regions are in source order; the buffer is already reversed when the pad is
+          startNorm: pad.reverse ? 1 - layer.endNorm : layer.startNorm,
+          endNorm: pad.reverse ? 1 - layer.startNorm : layer.endNorm,
+          tune: (overrides?.tuneSemitones ?? pad.tune) + (layer.tune ?? 0),
+          gain: layer.gain,
+        });
+      }
+    } else if (rawBuffer) {
+      plays.push({
+        buffer: rawBuffer,
+        startNorm: pad.startNorm,
+        endNorm: pad.endNorm,
+        tune: overrides?.tuneSemitones ?? pad.tune,
+        gain: 1,
+      });
+    }
+
+    for (const play of plays) {
+      // 0% pad gain / velocity is silent (matches live) instead of flooring at 0.01
+      if (!(pad.gain * velocity * play.gain > 0)) continue;
+      const { buffer } = play;
+      const source = ctx.createBufferSource();
+      source.buffer = buffer;
+      const rate = semitonesToPlaybackRate(play.tune, pad.fineTune);
+      source.playbackRate.setValueAtTime(rate, when);
+
+      const filter = ctx.createBiquadFilter();
+      filter.type = 'lowpass';
+      filter.frequency.setValueAtTime(
+        Math.max(80, Math.min(18000, overrides?.filterCutoff ?? pad.filterCutoff)),
+        when
+      );
+      filter.Q.setValueAtTime(pad.filterQ, when);
+
+      const gain = ctx.createGain();
+      const target = Math.max(0.01, Math.min(1.8, pad.gain * velocity * play.gain));
+      const attack = Math.max(0.001, pad.attack);
+      gain.gain.setValueAtTime(0.0001, when);
+      gain.gain.linearRampToValueAtTime(target, when + attack);
+
+      const offsetSec = Math.max(0, Math.min(buffer.duration - 0.01, play.startNorm * buffer.duration));
+      const playDurSec = Math.max(0.02, (play.endNorm - play.startNorm) * buffer.duration);
+      const realDur = playDurSec / Math.max(0.15, rate);
+      let stopAfterSec = realDur;
+      let faded = false;
+
+      if (pad.triggerMode === 'oneshot') {
+        const decayTime = Math.min(realDur, Math.max(0.05, pad.decay));
+        if (decayTime < realDur) {
+          gain.gain.setValueAtTime(target, when + attack);
+          gain.gain.exponentialRampToValueAtTime(0.0001, when + attack + decayTime);
+          faded = true;
+        }
+      } else if (gateSec < realDur) {
+        // Note-on pads sound only while the note is held
+        const rel = Math.max(0.02, pad.release ?? 0.03);
+        gain.gain.setValueAtTime(target, when + Math.max(attack, gateSec));
+        gain.gain.linearRampToValueAtTime(0.0001, when + Math.max(attack, gateSec) + rel);
+        stopAfterSec = Math.max(attack, gateSec) + rel + 0.01;
+        faded = true;
+      }
+      const release = pad.release ?? 0;
+      if (release > 0 && !faded && realDur > attack + 0.002) {
+        const relStart = Math.max(when + attack, when + realDur - release);
+        gain.gain.setValueAtTime(target, relStart);
+        gain.gain.linearRampToValueAtTime(0.0001, when + realDur);
+      }
+
+      source.connect(filter);
+      filter.connect(gain);
+      if (typeof ctx.createStereoPanner === 'function') {
+        const panner = ctx.createStereoPanner();
+        panner.pan.setValueAtTime(pad.pan, when);
+        gain.connect(panner);
+        panner.connect(destBus);
+      } else {
+        gain.connect(destBus);
+      }
+      source.start(when, offsetSec, playDurSec);
+      source.stop(when + stopAfterSec + 0.02);
+
+      if (pad.chokeGroup > 0) {
+        const list = env.choke.get(pad.chokeGroup) ?? [];
+        list.push({ gain, source, startAt: when });
+        env.choke.set(pad.chokeGroup, list);
+      }
+    }
+  }
+
+  if (!skipLinks && pad.linkedPadIds && pad.linkedPadIds.length > 0) {
+    for (const linked of resolveSimultaneousPads(pad.id, env.padById)) {
+      if (linked.id !== pad.id) scheduleOfflinePadHit(env, linked, when, gateSec, velocity, true);
+    }
+  }
+}
+
+export interface RenderTimelineTrackSampleOptions {
+  session: TimelineSession;
+  trackId: string;
+  padBanks: Record<PadBankId, PadConfig[]>;
+  getPadBuffer: (pad: PadConfig) => AudioBuffer | null;
+  synthPatch: SynthPatch;
+  sampleRate?: number;
+  /** Source audio for audio tracks (take / clip `audioAssetId`). Audio tracks render silent without it. */
+  getAudioAssetBuffer?: (audioAssetId: string) => AudioBuffer | null;
+}
+
+/**
+ * Bounces one timeline track (MIDI / drums / harmony / audio takes) to a stereo
+ * Chop Studio `AudioSample`, with the track's gain and pan baked in.
+ * The result is bar-aligned plus a short tail, and never empty (silent for an empty track).
+ */
+export async function renderTimelineTrackToAudioSample(
+  opts: RenderTimelineTrackSampleOptions
+): Promise<AudioSample> {
+  const plan = planTimelineTrackBounce(opts.session, opts.trackId);
+  if (typeof window === 'undefined' || typeof OfflineAudioContext === 'undefined') {
+    throw new Error('Offline audio rendering is not supported in this browser.');
+  }
+
+  const sampleRate = opts.sampleRate ?? 44100;
+  const totalFrames = Math.max(1, Math.ceil((plan.contentSec + BOUNCE_TAIL_SEC) * sampleRate));
+  const ctx = new OfflineAudioContext(2, totalFrames, sampleRate);
+  const patch = sanitizePatch(opts.synthPatch);
+
+  // Output with a short fade that reaches zero on the last frame (no click at the sample end)
+  const output = ctx.createGain();
+  output.connect(ctx.destination);
+  const lastFrameSec = (totalFrames - 1) / sampleRate;
+  output.gain.setValueAtTime(1, Math.max(0, lastFrameSec - 0.005));
+  output.gain.linearRampToValueAtTime(0, lastFrameSec);
+
+  // Track bus: gain + pan
+  const trackBus = ctx.createGain();
+  trackBus.gain.value = plan.trackGain;
+  if (typeof ctx.createStereoPanner === 'function') {
+    const panner = ctx.createStereoPanner();
+    panner.pan.value = plan.trackPan;
+    trackBus.connect(panner);
+    panner.connect(output);
+  } else {
+    trackBus.connect(output);
+  }
+
+  const padById = new Map<string, PadConfig>();
+  for (const bank of Object.keys(opts.padBanks) as PadBankId[]) {
+    for (const pad of opts.padBanks[bank] ?? []) padById.set(pad.id, pad);
+  }
+  const bufferCache = new Map<string, AudioBuffer | null>();
+  const env: OfflinePadEnv = {
+    ctx,
+    bus: trackBus,
+    padById,
+    cycle: new Map(),
+    choke: new Map(),
+    getBuffer: (pad, reverse = pad.reverse) => {
+      const key = `${pad.id}:${reverse ? 'rev' : 'fwd'}`;
+      if (bufferCache.has(key)) return bufferCache.get(key) ?? null;
+      const base = opts.getPadBuffer(pad) ?? synthesizePadBuffer(ctx, pad.recipeId);
+      const ready = base ? cloneBufferForContext(ctx, base, reverse) : null;
+      bufferCache.set(key, ready);
+      return ready;
+    },
+  };
+
+  let synthBus: GainNode | null = null;
+  const getSynthBus = (): GainNode => {
+    if (!synthBus) {
+      synthBus = ctx.createGain();
+      connectOfflineSynthFx(ctx, synthBus, trackBus, patch);
+    }
+    return synthBus;
+  };
+
+  for (const note of plan.notes) {
+    const vel = Math.max(0.02, Math.min(1, note.velocity));
+    if (note.instrument === 'kit') {
+      const pad = note.padId ? padById.get(note.padId) : undefined;
+      // A layered pad can play through `sourcePadId` layers even without a buffer of its own
+      if (pad?.muted) continue; // a muted pad is silent: never fall through to the built-in 808
+      if (pad && ((pad.layers?.length ?? 0) > 0 || env.getBuffer(pad))) {
+        scheduleOfflinePadHit(env, pad, note.startSec, note.durationSec, vel);
+      } else {
+        // No pad mapped: same built-in 808 fallback as live playback
+        playNote(ctx, trackBus, 'kitMpc808', note.midi, note.startSec, note.durationSec, vel);
+      }
+    } else if (note.instrument === 'synth') {
+      scheduleOfflineSynthVoice(
+        ctx,
+        getSynthBus(),
+        patch,
+        midiNumberToNoteName(note.midi),
+        note.startSec,
+        note.durationSec,
+        vel * 0.72
+      );
+    } else {
+      playNote(ctx, trackBus, note.instrument, note.midi, note.startSec, note.durationSec, vel);
+    }
+  }
+
+  for (const slice of plan.audioSlices) {
+    const buffer = opts.getAudioAssetBuffer?.(slice.audioAssetId);
+    if (!buffer || slice.offsetSec >= buffer.duration - 0.01) continue;
+    const rate = Math.max(0.25, Math.min(4, slice.playbackRate));
+    const dur = Math.min(slice.durationSec, (buffer.duration - slice.offsetSec) / rate);
+    if (dur < 0.015) continue;
+    const src = ctx.createBufferSource();
+    src.buffer = buffer;
+    src.playbackRate.setValueAtTime(rate, slice.startSec);
+    const env2 = ctx.createGain();
+    const fadeIn = Math.min(Math.max(0.004, slice.fadeInSec), dur * 0.45);
+    const fadeOut = Math.min(Math.max(0.004, slice.fadeOutSec), dur * 0.45);
+    env2.gain.setValueAtTime(0.0001, slice.startSec);
+    env2.gain.linearRampToValueAtTime(slice.gain, slice.startSec + fadeIn);
+    env2.gain.setValueAtTime(slice.gain, slice.startSec + Math.max(fadeIn, dur - fadeOut));
+    env2.gain.linearRampToValueAtTime(0.0001, slice.startSec + dur);
+    src.connect(env2);
+    env2.connect(trackBus);
+    src.start(slice.startSec, slice.offsetSec);
+    src.stop(slice.startSec + dur + 0.015);
+  }
+
+  const rendered = await ctx.startRendering();
+  const left = Float32Array.from(rendered.getChannelData(0));
+  const right = rendered.numberOfChannels > 1 ? Float32Array.from(rendered.getChannelData(1)) : Float32Array.from(left);
+  const frames = Math.min(left.length, right.length);
+  return {
+    id: makeId('smp'),
+    name: plan.trackName || 'Bounced Track',
+    sampleRate: rendered.sampleRate,
+    channels: [left, right],
+    totalFrames: frames,
+    trimStartFrame: 0,
+    trimEndFrame: frames,
   };
 }
