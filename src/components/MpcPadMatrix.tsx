@@ -4,9 +4,12 @@ import {
   PAD_INDEX_TO_KEY_LABEL,
   type NoteRepeatDivision,
   type PadAccentColor,
+  type DrumProgramSlot,
   type PadBankId,
   type PadConfig,
+  type PadSubmixId,
 } from '../engine/sequencerLogic';
+import { resolvePadZoneIndex } from '../engine/padLayers';
 import {
   CHORD_PAD_BANK,
   getSixteenLevelsOverride,
@@ -45,7 +48,7 @@ interface MpcPadMatrixProps {
   onNoteRepeatDivChange: (div: NoteRepeatDivision) => void;
   onKeyFocusChange: (focus: 'pads' | 'piano') => void;
   onToggleChordStepRec: () => void;
-  onPadDown: (padIndex: number, velocity: number) => void;
+  onPadDown: (padIndex: number, velocity: number, zoneIndex?: number) => void;
   onPadUp: (padIndex: number) => void;
   /** Total muted pads across all banks; falls back to the visible bank's count. */
   mutedPadCount?: number;
@@ -61,7 +64,58 @@ interface MpcPadMatrixProps {
   eraseActive?: boolean;
   /** Shift+Click a pad while ERASE is active clears that pad's whole track. */
   onErasePadTrack?: (padId: string) => void;
+  /** Paint Color / Bulk Select: applies one patch to every listed pad id (any bank). */
+  onBulkUpdatePads?: (
+    padIds: string[],
+    patch: Partial<Pick<PadConfig, 'color' | 'chokeGroup' | 'submix'>>
+  ) => void;
+  /** Multi-program switcher (rendered only when `drumPrograms` is provided). */
+  drumPrograms?: DrumProgramSlot[];
+  activeProgramId?: string;
+  onSelectProgram?: (id: string) => void;
+  onCreateProgram?: () => void;
+  onDuplicateProgram?: () => void;
+  onRenameProgram?: (id: string, name: string) => void;
+  onDeleteProgram?: (id: string) => void;
 }
+
+const PAD_COLOR_ORDER: PadAccentColor[] = ['rose', 'amber', 'sky', 'emerald', 'violet'];
+
+const SWATCH_BG: Record<PadAccentColor, string> = {
+  rose: 'bg-rose-500',
+  amber: 'bg-amber-500',
+  sky: 'bg-sky-500',
+  emerald: 'bg-emerald-500',
+  violet: 'bg-violet-500',
+};
+
+const BULK_SUBMIXES: { id: PadSubmixId; label: string }[] = [
+  { id: 'drum', label: 'DRM' },
+  { id: 'sub1', label: 'S1' },
+  { id: 'sub2', label: 'S2' },
+];
+
+const ColorSwatches: React.FC<{
+  label: string;
+  value?: PadAccentColor;
+  onPick: (color: PadAccentColor) => void;
+}> = ({ label, value, onPick }) => (
+  <span className="flex items-center gap-1" role="group" aria-label={label}>
+    {PAD_COLOR_ORDER.map((c) => (
+      <button
+        key={c}
+        type="button"
+        onClick={() => onPick(c)}
+        aria-label={`${label} ${c}`}
+        aria-pressed={value === c}
+        title={c}
+        className={`w-4 h-4 rounded-full border cursor-pointer ${SWATCH_BG[c]} ${
+          value === c ? 'border-white ring-1 ring-white/70' : 'border-black/40 hover:border-white/70'
+        }`}
+      />
+    ))}
+  </span>
+);
 
 const PAD_RIM_STYLES: Record<PadAccentColor, { idle: string; selected: string; active: string }> = {
   rose: {
@@ -134,8 +188,21 @@ export const MpcPadMatrix: React.FC<MpcPadMatrixProps> = ({
   onResetPad,
   eraseActive = false,
   onErasePadTrack,
+  onBulkUpdatePads,
+  drumPrograms,
+  activeProgramId,
+  onSelectProgram,
+  onCreateProgram,
+  onDuplicateProgram,
+  onRenameProgram,
+  onDeleteProgram,
 }) => {
   const [pendingUtility, setPendingUtility] = useState<PendingPadUtility | null>(null);
+  const [paintMode, setPaintMode] = useState(false);
+  const [paintColor, setPaintColor] = useState<PadAccentColor>('rose');
+  const [bulkMode, setBulkMode] = useState(false);
+  const [bulkSelection, setBulkSelection] = useState<Set<string>>(() => new Set());
+  const editModesAvailable = typeof onBulkUpdatePads === 'function';
   // Pads whose pointer-down was consumed by a utility/mute/erase action: their
   // pointer-up must not reach onPadUp since no voice was started.
   const interceptedPads = useRef<Set<number>>(new Set());
@@ -160,7 +227,74 @@ export const MpcPadMatrix: React.FC<MpcPadMatrixProps> = ({
     return () => window.removeEventListener('keydown', onKey, true);
   }, [pendingUtility]);
 
+  // Paint / Bulk modes only make sense on real pads
+  useEffect(() => {
+    if (performMode !== 'drums') {
+      setPaintMode(false);
+      setBulkMode(false);
+    }
+  }, [performMode]);
+
+  // Esc exits Paint Color / Bulk Select
+  useEffect(() => {
+    if (!paintMode && !bulkMode) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key !== 'Escape') return;
+      e.preventDefault();
+      e.stopPropagation();
+      setPaintMode(false);
+      setBulkMode(false);
+      setBulkSelection(new Set());
+    };
+    window.addEventListener('keydown', onKey, true);
+    return () => window.removeEventListener('keydown', onKey, true);
+  }, [paintMode, bulkMode]);
+
+  const togglePaintMode = () => {
+    setPendingUtility(null);
+    setBulkMode(false);
+    setBulkSelection(new Set());
+    setPaintMode((v) => !v);
+  };
+
+  const toggleBulkMode = () => {
+    setPendingUtility(null);
+    setPaintMode(false);
+    setBulkSelection(new Set());
+    setBulkMode((v) => !v);
+  };
+
+  const toggleBulkPad = (padId: string) => {
+    setBulkSelection((cur) => {
+      const next = new Set(cur);
+      if (next.has(padId)) next.delete(padId);
+      else next.add(padId);
+      return next;
+    });
+  };
+
+  const applyBulk = (patch: Partial<Pick<PadConfig, 'color' | 'chokeGroup' | 'submix'>>) => {
+    if (bulkSelection.size === 0) return;
+    onBulkUpdatePads?.([...bulkSelection], patch);
+  };
+
+  const renameActiveProgram = () => {
+    const active = drumPrograms?.find((p) => p.id === activeProgramId);
+    if (!active || !onRenameProgram) return;
+    const next = window.prompt('Rename drum program', active.name);
+    if (next && next.trim()) onRenameProgram(active.id, next.trim());
+  };
+
+  const deleteActiveProgram = () => {
+    const active = drumPrograms?.find((p) => p.id === activeProgramId);
+    if (!active || !onDeleteProgram) return;
+    if (window.confirm(`Delete program "${active.name}"?`)) onDeleteProgram(active.id);
+  };
+
   const startUtility = (kind: PadUtilityKind) => {
+    setPaintMode(false);
+    setBulkMode(false);
+    setBulkSelection(new Set());
     setPendingUtility((cur) =>
       cur && cur.kind === kind ? null : { kind, sourcePadId: selectedPadConfig.id }
     );
@@ -360,6 +494,146 @@ export const MpcPadMatrix: React.FC<MpcPadMatrixProps> = ({
         </button>
       </div>
 
+      {/* Program Switcher: instant multi-program song switching */}
+      {drumPrograms && drumPrograms.length > 0 && (
+        <div className="flex flex-wrap items-center gap-1 text-[11px]" role="group" aria-label="Drum Program">
+          <span className="font-mono text-[10px] text-[#6d788f] uppercase tracking-wider mr-0.5">Prog</span>
+          <select
+            aria-label="Active drum program"
+            value={activeProgramId ?? drumPrograms[0].id}
+            onChange={(e) => onSelectProgram?.(e.target.value)}
+            disabled={!onSelectProgram}
+            className="bg-[#0d1017] border border-[#2a3142] rounded px-1.5 py-1 text-[11px] text-sky-300 focus:outline-none focus:border-sky-400 cursor-pointer max-w-[9rem] disabled:opacity-50"
+          >
+            {drumPrograms.map((p) => (
+              <option key={p.id} value={p.id}>
+                {p.name}
+              </option>
+            ))}
+          </select>
+          {(
+            [
+              { label: '+ New', title: 'New drum program (factory kit)', handler: onCreateProgram, enabled: !!onCreateProgram },
+              { label: 'Dup', title: 'Duplicate the active program', handler: onDuplicateProgram, enabled: !!onDuplicateProgram },
+              { label: 'Rename', title: 'Rename the active program', handler: renameActiveProgram, enabled: !!onRenameProgram },
+              {
+                label: 'Del',
+                title: 'Delete the active program',
+                handler: deleteActiveProgram,
+                enabled: !!onDeleteProgram && drumPrograms.length > 1,
+              },
+            ] as { label: string; title: string; handler?: () => void; enabled: boolean }[]
+          ).map(({ label, title, handler, enabled }) => (
+            <button
+              key={label}
+              type="button"
+              onClick={handler}
+              disabled={!enabled}
+              title={title}
+              className="px-2 py-0.5 rounded font-mono text-[10px] font-semibold bg-[#1a1f2b] hover:bg-[#232a3b] text-[#b4bfd3] border border-[#2a3142] whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
+            >
+              {label}
+            </button>
+          ))}
+        </div>
+      )}
+
+      {/* Paint Color / Bulk Select (Esc exits) */}
+      {performMode === 'drums' && editModesAvailable && (
+        <div className="flex flex-wrap items-center gap-1 text-[11px]" role="group" aria-label="Pad Editing">
+          <button
+            type="button"
+            onClick={togglePaintMode}
+            aria-pressed={paintMode}
+            title="Paint Color: tap pads to paint them with the chosen color (Esc exits)"
+            className={`px-2 py-0.5 rounded font-mono text-[10px] font-semibold whitespace-nowrap shrink-0 cursor-pointer transition-colors ${
+              paintMode
+                ? 'bg-emerald-500 text-slate-950'
+                : 'bg-[#1a1f2b] hover:bg-[#232a3b] text-[#b4bfd3] border border-[#2a3142]'
+            }`}
+          >
+            Paint Color
+          </button>
+          {paintMode && <ColorSwatches label="Paint swatch" value={paintColor} onPick={setPaintColor} />}
+          <button
+            type="button"
+            onClick={toggleBulkMode}
+            aria-pressed={bulkMode}
+            title="Bulk Select: tap pads to select several, then edit them together (Esc exits)"
+            className={`px-2 py-0.5 rounded font-mono text-[10px] font-semibold whitespace-nowrap shrink-0 cursor-pointer transition-colors ${
+              bulkMode
+                ? 'bg-sky-500 text-slate-950'
+                : 'bg-[#1a1f2b] hover:bg-[#232a3b] text-[#b4bfd3] border border-[#2a3142]'
+            }`}
+          >
+            Bulk Select
+          </button>
+        </div>
+      )}
+
+      {bulkMode && performMode === 'drums' && editModesAvailable && (
+        <div
+          role="group"
+          aria-label="Bulk edit"
+          className="flex flex-wrap items-center gap-x-2 gap-y-1 rounded border border-sky-500/50 bg-sky-950/40 px-2 py-1 text-[11px] text-sky-100"
+        >
+          <span className="font-mono text-[10px] shrink-0">{bulkSelection.size} selected</span>
+          <button
+            type="button"
+            onClick={() => setBulkSelection(new Set(pads.map((p) => p.id)))}
+            className="px-1.5 py-0.5 rounded font-mono text-[10px] bg-[#1a1f2b] hover:bg-[#232a3b] text-[#c7d0e0] border border-[#2a3142] cursor-pointer"
+          >
+            Select Bank
+          </button>
+          <button
+            type="button"
+            onClick={() => setBulkSelection(new Set())}
+            disabled={bulkSelection.size === 0}
+            className="px-1.5 py-0.5 rounded font-mono text-[10px] bg-[#1a1f2b] hover:bg-[#232a3b] text-[#c7d0e0] border border-[#2a3142] cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
+          >
+            Clear
+          </button>
+          <label className="flex items-center gap-1 font-mono text-[10px]">
+            Bulk Choke
+            <select
+              aria-label="Bulk choke group"
+              value=""
+              disabled={bulkSelection.size === 0}
+              onChange={(e) => {
+                if (e.target.value !== '') applyBulk({ chokeGroup: Number(e.target.value) });
+              }}
+              className="bg-[#0d1017] border border-[#2a3142] rounded px-1 py-0.5 text-[10px] text-amber-300 cursor-pointer disabled:opacity-40"
+            >
+              <option value="" disabled>
+                —
+              </option>
+              <option value="0">Off</option>
+              {[1, 2, 3, 4].map((g) => (
+                <option key={g} value={g}>{`CHK${g}`}</option>
+              ))}
+            </select>
+          </label>
+          <span className="flex items-center gap-1 font-mono text-[10px]" role="group" aria-label="Bulk submix">
+            Bulk Submix
+            {BULK_SUBMIXES.map((m) => (
+              <button
+                key={m.id}
+                type="button"
+                onClick={() => applyBulk({ submix: m.id })}
+                disabled={bulkSelection.size === 0}
+                className="px-1.5 py-0.5 rounded bg-[#1a1f2b] hover:bg-[#232a3b] text-[#c7d0e0] border border-[#2a3142] cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
+              >
+                {m.label}
+              </button>
+            ))}
+          </span>
+          <span className="flex items-center gap-1 font-mono text-[10px]">
+            Bulk Color
+            <ColorSwatches label="Bulk color" onPick={(color) => applyBulk({ color })} />
+          </span>
+        </div>
+      )}
+
       {/* Pad Utility: COPY / SWAP / CLEAR the selected pad (two-step, Esc cancels) */}
       {performMode === 'drums' && (
         <div className="flex flex-wrap items-center gap-1 text-[11px]" role="group" aria-label="Pad Utility">
@@ -460,6 +734,15 @@ export const MpcPadMatrix: React.FC<MpcPadMatrixProps> = ({
           const isSelected = performMode === 'drums' && pad.id === selectedPadId;
           const isUtilitySource = awaitingDestination && pad.id === pendingUtility?.sourcePadId;
           const isUtilityTarget = awaitingDestination && !isUtilitySource;
+          const isPaintActive = paintMode && performMode === 'drums' && editModesAvailable;
+          const isBulkActive = bulkMode && performMode === 'drums' && editModesAvailable;
+          const isBulkSelected = isBulkActive && bulkSelection.has(pad.id);
+          const layerCount = pad.layers?.length ?? 0;
+          const layerBadge = isPadMode && layerCount >= 2 ? `L${Math.min(layerCount, 4)}` : '';
+          const linkBadge = isPadMode && (pad.linkedPadIds?.length ?? 0) > 0 ? 'LNK' : '';
+          const submixBadge = isPadMode ? (pad.submix === 'sub1' ? 'S1' : pad.submix === 'sub2' ? 'S2' : '') : '';
+          const badges = [layerBadge, linkBadge, submixBadge].filter(Boolean);
+          const showZones = performMode === 'drums' && (pad.zoneLayout === 'split' || pad.zoneLayout === 'quad');
 
           const rim = PAD_RIM_STYLES[pad.color];
           const keyHint = PAD_INDEX_TO_KEY_LABEL[padIndex];
@@ -488,7 +771,11 @@ export const MpcPadMatrix: React.FC<MpcPadMatrixProps> = ({
 
           if (isMuteMode) secondaryLabel = chokeBadge;
 
-          const accessibleName = isMuteMode
+          const accessibleName = isPaintActive
+            ? `Paint Pad ${pad.id} ${paintColor}`
+            : isBulkActive
+              ? `${isBulkSelected ? 'Deselect' : 'Select'} Pad ${pad.id} ${pad.name}`
+              : isMuteMode
             ? `Mute Pad ${pad.id} ${pad.name}, ${pad.muted ? 'muted' : 'live'}`
             : isUtilityTarget
               ? `${pendingUtility?.kind === 'copy' ? 'Copy' : 'Swap'} ${pendingUtility?.sourcePadId} to Pad ${pad.id} ${pad.name}`
@@ -524,7 +811,27 @@ export const MpcPadMatrix: React.FC<MpcPadMatrixProps> = ({
                   onErasePadTrack(pad.id);
                   return;
                 }
+                if (isPaintActive) {
+                  interceptedPads.current.add(padIndex);
+                  onBulkUpdatePads?.([pad.id], { color: paintColor });
+                  return;
+                }
+                if (isBulkActive) {
+                  interceptedPads.current.add(padIndex);
+                  toggleBulkPad(pad.id);
+                  return;
+                }
                 const vel = computePointerVelocity(e);
+                if (showZones) {
+                  const rect = e.currentTarget.getBoundingClientRect();
+                  const relX = Math.max(0, Math.min(1, (e.clientX - rect.left) / Math.max(1, rect.width)));
+                  const relY = Math.max(0, Math.min(1, (e.clientY - rect.top) / Math.max(1, rect.height)));
+                  const zoneIndex = resolvePadZoneIndex(pad.zoneLayout, relX, relY);
+                  if (zoneIndex !== undefined) {
+                    onPadDown(padIndex, vel, zoneIndex);
+                    return;
+                  }
+                }
                 onPadDown(padIndex, vel);
               }}
               onPointerUp={() => releasePad(padIndex)}
@@ -539,11 +846,26 @@ export const MpcPadMatrix: React.FC<MpcPadMatrixProps> = ({
                       ? 'bg-[#1b202c] hover:bg-sky-950/40 border-dashed border-sky-500/60 hover:border-sky-300'
                       : isMuteMode && pad.muted
                         ? 'bg-red-950/45 border-red-600/70 hover:border-red-400'
-                        : isSelected
-                          ? `bg-[#212737] ${rim.selected}`
-                          : `bg-[#1b202c] hover:bg-[#222838] ${rim.idle}`
+                        : isBulkSelected
+                          ? 'bg-sky-950/50 border-sky-300 ring-2 ring-sky-400/80'
+                          : isSelected
+                            ? `bg-[#212737] ${rim.selected}`
+                            : `bg-[#1b202c] hover:bg-[#222838] ${rim.idle}`
               } ${pad.muted && performMode === 'drums' ? 'opacity-45' : ''}`}
             >
+              {showZones && (
+                <span
+                  aria-hidden="true"
+                  data-testid="pad-zone-overlay"
+                  data-zone-layout={pad.zoneLayout}
+                  className="pointer-events-none absolute inset-0 rounded-[4px]"
+                >
+                  <span className="absolute left-1 right-1 top-1/2 border-t border-dashed border-white/15" />
+                  {pad.zoneLayout === 'quad' && (
+                    <span className="absolute top-1 bottom-1 left-1/2 border-l border-dashed border-white/15" />
+                  )}
+                </span>
+              )}
               <div className="flex items-center justify-between w-full gap-1">
                 <span className="font-mono text-[10px] font-semibold text-[#9aa5ba]">
                   {isPadMode ? pad.id : `P${String(padIndex + 1).padStart(2, '0')}`}
@@ -580,7 +902,7 @@ export const MpcPadMatrix: React.FC<MpcPadMatrixProps> = ({
                 <div className="text-[11px] font-semibold text-[#eef2f9] leading-tight truncate">
                   {primaryLabel}
                 </div>
-                {(secondaryLabel || rootNoteBadge) && (
+                {(secondaryLabel || rootNoteBadge || badges.length > 0) && (
                   <div className="flex items-center gap-1.5 min-w-0 overflow-hidden whitespace-nowrap font-mono text-[10px] leading-tight mt-0.5">
                     {rootNoteBadge && (
                       <span
@@ -594,6 +916,15 @@ export const MpcPadMatrix: React.FC<MpcPadMatrixProps> = ({
                     {secondaryLabel && (
                       <span className="min-w-0 truncate text-amber-300/90">{secondaryLabel}</span>
                     )}
+                    {badges.map((b) => (
+                      <span
+                        key={b}
+                        data-testid="pad-feature-badge"
+                        className="shrink-0 rounded-sm bg-violet-500/25 px-1 text-[9px] font-bold leading-[13px] text-violet-200"
+                      >
+                        {b}
+                      </span>
+                    ))}
                   </div>
                 )}
               </div>

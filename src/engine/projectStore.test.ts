@@ -622,3 +622,205 @@ test('New Project commits the replacement in the same transaction that clears ol
   assert.ok(result.ok);
   assert.deepEqual(calls, ['clear project', 'clear audio', 'put project latest']);
 });
+
+// ---------------------------------------------------------------------------
+// Epic 5: pad layers / links / submix / zones and multi-program kits
+// ---------------------------------------------------------------------------
+
+test('Epic 5 pad fields round-trip through .mpc.json', () => {
+  const padBanks = createDefaultPadConfigs();
+  padBanks.A[0] = {
+    ...padBanks.A[0],
+    layers: [
+      { id: 'l1', label: 'Snap', sourcePadId: 'B03', startNorm: 0.1, endNorm: 0.6, gain: 0.8, tune: 3, velMin: 0, velMax: 0.5 },
+      { id: 'l2', startNorm: 0, endNorm: 1, gain: 1.2, velMin: 0.5, muted: true },
+    ],
+    layerPlayMode: 'velocity',
+    linkedPadIds: ['B01', 'C16'],
+    submix: 'sub2',
+    zoneLayout: 'split',
+  };
+  const { project, warnings } = roundTrip(serializeProject(makeSnapshot({ padBanks })));
+  assert.deepEqual(warnings, []);
+  assert.deepEqual(project.padBanks.A[0].layers, padBanks.A[0].layers);
+  assert.equal(project.padBanks.A[0].layerPlayMode, 'velocity');
+  assert.deepEqual(project.padBanks.A[0].linkedPadIds, ['B01', 'C16']);
+  assert.equal(project.padBanks.A[0].submix, 'sub2');
+  assert.equal(project.padBanks.A[0].zoneLayout, 'split');
+  for (const key of ['layers', 'layerPlayMode', 'linkedPadIds', 'submix', 'zoneLayout']) {
+    assert.ok(!(key in project.padBanks.A[1]), `${key} stays absent on untouched pads`);
+  }
+  assert.deepEqual(project.padBanks.B, createDefaultPadConfigs().B);
+});
+
+test('Epic 5 pad fields are sanitized on load', () => {
+  const doc = JSON.parse(projectToJsonString(serializeProject(makeSnapshot())));
+  const layer = (id: string, extra: Record<string, unknown> = {}) => ({ id, startNorm: 0, endNorm: 1, gain: 1, ...extra });
+  const pad = rawPad(doc, 'A01');
+  pad.layers = [
+    layer('a', { startNorm: -5, endNorm: 9, gain: 99, tune: 40, velMin: -1, velMax: 7 }),
+    layer('b', { startNorm: 0.9, endNorm: 0.1, gain: -2, tune: -40, velMin: 0.8, velMax: 0.2 }),
+    'junk',
+    layer('c'),
+    layer('d'),
+    layer('e'),
+  ];
+  pad.layerPlayMode = 'bogus';
+  pad.linkedPadIds = ['A01', 'B02', 'B02', 'ZZ9', 42, 'D16'];
+  pad.submix = 'main';
+  pad.zoneLayout = 'octo';
+  rawPad(doc, 'A02').layerPlayMode = 'random';
+  rawPad(doc, 'A02').zoneLayout = 'quad';
+
+  const result = deserializeProject(doc);
+  assert.ok(result.ok);
+  const a1 = result.project.padBanks.A[0];
+  assert.deepEqual(a1.layers?.map((l) => l.id), ['a', 'b', 'c', 'd'], 'max 4 layers, junk entries dropped');
+  const [la, lb] = a1.layers!;
+  assert.deepEqual([la.startNorm, la.endNorm, la.gain, la.tune, la.velMin, la.velMax], [0, 1, 1.5, 12, 0, 1]);
+  assert.ok(lb.endNorm > lb.startNorm && lb.endNorm <= 1 && lb.startNorm <= 0.95, 'range is repaired');
+  assert.equal(lb.gain, 0);
+  assert.equal(lb.tune, -12);
+  assert.ok(lb.velMax! >= lb.velMin!);
+  assert.ok(!('layerPlayMode' in a1));
+  assert.deepEqual(a1.linkedPadIds, ['B02', 'D16'], 'self, duplicates, unknown ids and non-strings are dropped');
+  assert.ok(!('submix' in a1));
+  assert.ok(!('zoneLayout' in a1));
+  assert.ok(result.warnings.some((w) => /A01.*layers/.test(w)));
+  assert.equal(result.project.padBanks.A[1].layerPlayMode, 'random');
+  assert.equal(result.project.padBanks.A[1].zoneLayout, 'quad');
+});
+
+test('drumPrograms and activeProgramId stay undefined when absent', () => {
+  const doc = serializeProject(makeSnapshot());
+  assert.ok(!('drumPrograms' in doc));
+  assert.ok(!('activeProgramId' in doc));
+  const { project } = roundTrip(doc);
+  assert.equal(project.drumPrograms, undefined);
+  assert.equal(project.activeProgramId, undefined);
+  assert.ok(!('drumPrograms' in project));
+  assert.ok(!('activeProgramId' in project));
+});
+
+test('drumPrograms round-trip with their own pad banks and active id', () => {
+  const kitA = createDefaultPadConfigs();
+  const kitB = createDefaultPadConfigs();
+  kitB.A[0] = {
+    ...kitB.A[0],
+    name: 'Trap Kick',
+    submix: 'sub1',
+    layerPlayMode: 'cycle',
+    layers: [{ id: 'x', startNorm: 0, endNorm: 0.5, gain: 1 }],
+  };
+  const drumPrograms = [
+    { id: 'prog-a', name: 'Boom Bap', padBanks: kitA },
+    { id: 'prog-b', name: 'Trap', padBanks: kitB },
+  ];
+  const { project, warnings } = roundTrip(serializeProject(makeSnapshot({ drumPrograms, activeProgramId: 'prog-b' })));
+  assert.deepEqual(warnings, []);
+  assert.equal(project.schemaVersion, 1, 'programs alone do not force schema v2');
+  assert.equal(project.activeProgramId, 'prog-b');
+  assert.deepEqual(project.drumPrograms?.map((p) => [p.id, p.name]), [['prog-a', 'Boom Bap'], ['prog-b', 'Trap']]);
+  assert.equal(project.drumPrograms?.[1].padBanks.A[0].name, 'Trap Kick');
+  assert.equal(project.drumPrograms?.[1].padBanks.A[0].submix, 'sub1');
+  assert.deepEqual(project.drumPrograms?.[1].padBanks.A[0].layers, kitB.A[0].layers);
+  assert.deepEqual(project.drumPrograms?.[0].padBanks, createDefaultPadConfigs());
+});
+
+test('drumPrograms validation drops invalid slots and repairs activeProgramId', () => {
+  const doc = JSON.parse(
+    projectToJsonString(
+      serializeProject(
+        makeSnapshot({ drumPrograms: [{ id: 'p1', name: 'One', padBanks: createDefaultPadConfigs() }], activeProgramId: 'p1' })
+      )
+    )
+  );
+  doc.drumPrograms.push({ id: 'p1', name: 'Dup', padBanks: {} }, 'junk', { name: 'no id' }, { id: 'p2', padBanks: {} });
+  doc.activeProgramId = 'ghost';
+
+  const result = deserializeProject(doc);
+  assert.ok(result.ok);
+  assert.deepEqual(result.project.drumPrograms?.map((p) => p.id), ['p1', 'p2']);
+  assert.equal(result.project.drumPrograms?.[1].name, 'Program 2');
+  assert.deepEqual(result.project.drumPrograms?.[1].padBanks, createDefaultPadConfigs(), 'missing banks fall back to factory pads');
+  assert.equal(result.project.activeProgramId, 'p1');
+  assert.ok(result.warnings.some((w) => /activeProgramId/.test(w)));
+
+  const malformed = deserializeProject({ ...doc, drumPrograms: 'nope' });
+  assert.ok(malformed.ok);
+  assert.equal(malformed.project.drumPrograms, undefined);
+  assert.equal(malformed.project.activeProgramId, undefined);
+  assert.ok(malformed.warnings.some((w) => /drumPrograms/.test(w)));
+});
+
+test('drumPrograms are kept in the IndexedDB document (serialize without audio)', () => {
+  const drumPrograms = [{ id: 'p1', name: 'One', padBanks: createDefaultPadConfigs() }];
+  const doc = serializeProject(makeSnapshot({ drumPrograms, activeProgramId: 'p1' }), { includeAudio: false });
+  assert.equal(doc.activeProgramId, 'p1');
+  assert.equal(doc.drumPrograms?.length, 1);
+});
+
+test('inactive program padAudioRefs survive serialize/deserialize and keep their audio assets', () => {
+  const kitA = createDefaultPadConfigs();
+  const kitB = createDefaultPadConfigs();
+  kitB.A[0] = { ...kitB.A[0], recipeId: 'custom', hasCustomSample: true };
+  const drumPrograms = [
+    { id: 'prog-a', name: 'Live', padBanks: kitA },
+    { id: 'prog-b', name: 'Sampled', padBanks: kitB, padAudioRefs: { A01: 'aud-b', Z99: 'aud-b', A02: 'aud-missing' } },
+  ];
+  const programAudio = { 'aud-b': { sampleRate: 8000, channels: [Float32Array.from([0, 0.5, -0.5, 0.25])] } };
+  const doc = serializeProject(makeSnapshot({ drumPrograms, activeProgramId: 'prog-a', programAudio }));
+
+  assert.deepEqual(doc.drumPrograms?.[1].padAudioRefs, { A01: 'aud-b' }, 'unknown pads and unresolved audio are dropped');
+  assert.ok(!('padAudioRefs' in (doc.drumPrograms?.[0] ?? {})));
+  assert.deepEqual(Object.keys(doc.audioAssets), ['aud-b'], 'the inactive program audio is embedded');
+
+  const { project, warnings } = roundTrip(doc);
+  assert.deepEqual(warnings, []);
+  assert.deepEqual(project.drumPrograms?.[1].padAudioRefs, { A01: 'aud-b' });
+  assert.deepEqual(Object.keys(project.audioAssets), ['aud-b'], 'inactive refs keep the asset through the prune');
+  assert.deepEqual(project.padAudioRefs, {});
+  const decoded = decodeProjectAudio(project)['aud-b'];
+  assert.equal(decoded.sampleRate, 8000);
+  assert.ok(Math.abs(decoded.channels[0][1] - 0.5) < 2 * PCM_STEP);
+
+  // A ref whose audio is gone reverts the pad with a warning instead of dangling
+  const stripped = JSON.parse(projectToJsonString(doc));
+  stripped.audioAssets = {};
+  const result = deserializeProject(stripped);
+  assert.ok(result.ok);
+  assert.equal(result.project.drumPrograms?.[1].padAudioRefs, undefined);
+  assert.ok(result.warnings.some((w) => /aud-b/.test(w)));
+});
+
+test('submixMix round-trips and is clamped on load', () => {
+  const submixMix = { sub1Volume: 0.4, sub2Volume: 1.25, sub1Muted: true, sub2Muted: false };
+  const { project, warnings } = roundTrip(serializeProject(makeSnapshot({ submixMix })));
+  assert.deepEqual(warnings, []);
+  assert.deepEqual(project.submixMix, submixMix);
+
+  const doc = JSON.parse(projectToJsonString(serializeProject(makeSnapshot({ submixMix }))));
+  doc.submixMix = { sub1Volume: 9, sub2Volume: -3, sub1Muted: 'yes' };
+  const clamped = deserializeProject(doc);
+  assert.ok(clamped.ok);
+  assert.deepEqual(clamped.project.submixMix, { sub1Volume: 1.5, sub2Volume: 0, sub1Muted: false, sub2Muted: false });
+
+  const absent = roundTrip(serializeProject(makeSnapshot()));
+  assert.equal(absent.project.submixMix, undefined);
+});
+
+test('layer sourcePadId must reference a real pad', () => {
+  const banks = createDefaultPadConfigs();
+  banks.A[0] = {
+    ...banks.A[0],
+    layers: [
+      { id: 'ok', sourcePadId: 'B02', startNorm: 0, endNorm: 1, gain: 1 },
+      { id: 'bad', sourcePadId: 'Z99', startNorm: 0, endNorm: 1, gain: 1 },
+    ],
+  };
+  const { project, warnings } = roundTrip(serializeProject(makeSnapshot({ padBanks: banks })));
+  const layers = project.padBanks.A[0].layers ?? [];
+  assert.equal(layers[0].sourcePadId, 'B02');
+  assert.equal(layers[1].sourcePadId, undefined);
+  assert.ok(warnings.some((w) => /Z99/.test(w)));
+});

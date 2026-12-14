@@ -77,6 +77,7 @@ export interface TakeTimelineProps {
   onLoadDemoLoop?: (trackId: string) => void;
   onFreezeTakeLoop?: (trackId: string, takeId: string) => void;
   onRedetectTakeTransients?: (trackId: string, takeId: string, sensitivity: number) => void;
+  onBounceTrackToChop?: (trackId: string) => void;
 }
 
 const SPAN_BG: Record<PadAccentColor, string> = {
@@ -132,6 +133,7 @@ export const TakeTimeline: React.FC<TakeTimelineProps> = ({
   onLoadDemoLoop,
   onFreezeTakeLoop,
   onRedetectTakeTransients,
+  onBounceTrackToChop,
 }) => {
   const activeTake = takes.find((t) => t.id === selectedTakeId) ?? takes[takes.length - 1] ?? null;
   const [nameDraft, setNameDraft] = useState(activeTake?.name ?? '');
@@ -234,6 +236,7 @@ export const TakeTimeline: React.FC<TakeTimelineProps> = ({
           onLoadDemoLoop={onLoadDemoLoop}
           onFreezeTakeLoop={onFreezeTakeLoop}
           onRedetectTakeTransients={onRedetectTakeTransients}
+          onBounceTrackToChop={onBounceTrackToChop}
         />
       </div>
     );

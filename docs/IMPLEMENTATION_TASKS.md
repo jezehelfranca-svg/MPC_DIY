@@ -66,3 +66,22 @@ Roadmap for adding multi-channel audio I/O, modular community FX plugins, multim
 
 ### Task 4.2 — Hardware Mode Toggle (`POST /api/system/usb-mode`)
 - [ ] Add `POST /api/system/usb-mode` in `server.ts` to invoke `scripts/usb-mode.sh` and wire it to a `USB mode` setting (`Device (computer/iPad)` / `Host (keys, drives, audio)`) in the React Settings screen.
+
+## Epic 5: Finger-Drumming Pad Programming & Live Performance
+
+### Task 5.1 — Multi-Layer Pads & Touch Pad Zones (`src/engine/padLayers.ts`, `src/components/SampleEditorScreen.tsx`)
+- [x] Add up to 4 sample layers per pad (`Source` pad, `Start %`, `End %`, `Gain`, `Tune`, `Vel Min–Max`, Mute) with `Stack`, `Cycle`, `Velocity`, and `Random` play modes in a new **Layers** tab beside `Edit` and `Chop Flip`.
+- [x] Add `Touch Zones` (`Off`, `Split (2)`, `Quad (4)`): the pad matrix resolves the pointer position with `resolvePadZoneIndex`, passes `zoneIndex` to `onPadDown` and `mpcAudio.triggerPad`, and draws subtle zone dividers plus `L2`–`L4` layer badges.
+
+### Task 5.2 — Simultaneous Play (Cross-Bank Pad Links)
+- [x] Add a **Simultaneous Play (Cross-Bank Link)** section (pad picker across Banks `A–D`, `Link Pad`, removable chips for `pad.linkedPadIds`) and fire linked pads together live, in sequencer playback (`padLookup`), and show a `LNK` badge on linked pads.
+
+### Task 5.3 — Drum Submixes, Paint Color & Bulk Edit
+- [x] Add `Drum Bus` / `Submix 1` / `Submix 2` routing per pad (`Pad submix` select in the `Edit` tab, `DRM / S1 / S2` pill on each Mixer pad strip, `S1`/`S2` pad badges) with Submix 1 / Submix 2 bus faders and Mute toggles synced to `mpcAudio.setSubmixVolume` / `setSubmixMuted`.
+- [x] Add `Pad Color` swatches in the `Edit` tab, a **Paint Color** pad mode, and **Bulk Select** (`Select Bank`, `Clear`, `Bulk Choke`, `Bulk Submix`, `Bulk Color`) applied through `bulkUpdatePads` with one undo step.
+
+### Task 5.4 — Bounce Track → Chop Studio (`renderTimelineTrackToAudioSample`)
+- [x] Add a **Bounce → Chop** button on each Arrangement Timeline track header that renders the track (MIDI / drums / harmony / audio takes, with gain and pan baked in) to a stereo `AudioSample`, adds it to the Chop Studio pool, and switches to the `chop` screen with a notification.
+
+### Task 5.5 — Instant Multi-Program Song Switching
+- [x] Add a **Program Switcher** (`Prog` select with `+ New`, `Dup`, `Rename`, `Del`) that keeps each drum program's pad banks and sample buffers (`snapshotPadBuffers` / `restorePadBuffers`) so programs switch instantly, persist via `projectStore` (`drumPrograms`, `activeProgramId`), and reset on New Project.

@@ -5,7 +5,8 @@ import { DEFAULT_PATCH, sanitizePatch, type SynthPatch } from './patchDesigner';
 import { computeKeygroupGateEnvelope } from './pianoRoll';
 import { getKeygroupSemitoneOffset } from './pitchDetect';
 import { getPreviewPadBuffer, synthesizePadBuffer } from './sampleFactory';
-import type { PadConfig } from './sequencerLogic';
+import { resolveLayersToTrigger, resolveSimultaneousPads } from './padLayers';
+import type { PadConfig, PadSubmixId } from './sequencerLogic';
 
 import {
   EMPTY_PERFORM_FX,
@@ -88,6 +89,31 @@ interface ScheduledSynthVoice extends ActiveSynthVoice {
   endAt: number;
 }
 
+/** Per-hit options shared by `triggerPad` and `triggerPadImmediate`. */
+export interface PadTriggerOverrides {
+  tuneSemitones?: number;
+  filterCutoff?: number;
+  startNorm?: number;
+  endNorm?: number;
+  keygroupNote?: string;
+  reverse?: boolean;
+  chokeGroupOverride?: number;
+  /** Audio-clock time to start at (sequencer lookahead). Omit to play now. */
+  when?: number;
+  /** Fixed note length: replaces the one-shot decay and stops the voice when it elapses. */
+  gateSec?: number;
+  /** Optional destination AudioNode override (used by per-track timeline buses). */
+  destinationOverride?: AudioNode;
+  /** Pad zone hit index (see `resolvePadZoneIndex`); selects a layer when the pad has a zone layout. */
+  zoneIndex?: number;
+  /** Global pad lookup (all banks): resolves layer `sourcePadId` samples and `linkedPadIds`. */
+  padLookup?: (padId: string) => PadConfig | undefined;
+  /** Internal: skip linked-pad triggering (prevents recursion between linked pads). */
+  skipLinks?: boolean;
+  /** Internal: receives every voice started by this hit (all stacked layers). */
+  voiceSink?: ActivePadVoice[];
+}
+
 interface ActivePadVoice {
   /** Audio time the voice starts (set for sequencer hits scheduled ahead). */
   startAt?: number;
@@ -162,6 +188,15 @@ export class MpcAudioEngine {
   private masterGain: GainNode | null = null;
   private compressor: DynamicsCompressorNode | null = null;
   private drumBus: GainNode | null = null;
+  /** Sub-mix buses feed master directly, bypassing the drum bus. */
+  private sub1Bus: GainNode | null = null;
+  private sub2Bus: GainNode | null = null;
+  private sub1Volume = 1.0;
+  private sub2Volume = 1.0;
+  private sub1Muted = false;
+  private sub2Muted = false;
+  /** Round-robin position per pad id for 'cycle' layer mode. */
+  private layerCycleMap = new Map<string, number>();
   private synthBus: GainNode | null = null;
   private fxInputBus: GainNode | null = null;
 
@@ -181,7 +216,7 @@ export class MpcAudioEngine {
   private tapeRate = 1;
   private scheduledSynthVoices = new Set<ScheduledSynthVoice>();
   private scheduledSynthByKey = new Map<string, ScheduledSynthVoice>();
-  private keygroupVoices = new Map<string, ActivePadVoice>();
+  private keygroupVoices = new Map<string, ActivePadVoice[]>();
   /** Sequencer keygroup notes, kept apart from the live (held key) `keygroupVoices`. */
   private scheduledKeygroupVoices = new Map<ActivePadVoice, { key: string; startAt: number; endAt: number }>();
   private harmonyVoices = new Set<Voice>();
@@ -322,6 +357,14 @@ export class MpcAudioEngine {
       this.drumBus.gain.value = this.drumVolume;
       this.drumBus.connect(this.masterGain);
 
+      // Sub-mix buses (direct to master, so bounced melodic / bass pads skip drum-bus processing)
+      this.sub1Bus = ctx.createGain();
+      this.sub1Bus.gain.value = this.sub1Muted ? 0 : this.sub1Volume;
+      this.sub1Bus.connect(this.masterGain);
+      this.sub2Bus = ctx.createGain();
+      this.sub2Bus.gain.value = this.sub2Muted ? 0 : this.sub2Volume;
+      this.sub2Bus.connect(this.masterGain);
+
       // Synth bus -> FX chain
       this.synthBus = ctx.createGain();
       this.synthBus.gain.value = this.synthVolume;
@@ -415,6 +458,39 @@ export class MpcAudioEngine {
   /** Drum bus input (pads level + master FX), used by Chop Studio previews. */
   public getDrumInput(): AudioNode | null {
     return this.drumBus;
+  }
+
+  /** Bus a pad routes into: 'sub1' / 'sub2' sub-mixes, otherwise the drum bus. */
+  public getSubmixBus(submix?: PadSubmixId): GainNode | null {
+    if (submix === 'sub1') return this.sub1Bus;
+    if (submix === 'sub2') return this.sub2Bus;
+    return this.drumBus;
+  }
+
+  public setSubmixVolume(id: 'sub1' | 'sub2', volume: number): void {
+    const v = Number.isFinite(volume) ? Math.max(0, Math.min(1.5, volume)) : 1;
+    if (id === 'sub1') this.sub1Volume = v;
+    else this.sub2Volume = v;
+    this.applySubmixGain(id);
+  }
+
+  public setSubmixMuted(id: 'sub1' | 'sub2', muted: boolean): void {
+    if (id === 'sub1') this.sub1Muted = muted;
+    else this.sub2Muted = muted;
+    this.applySubmixGain(id);
+  }
+
+  private applySubmixGain(id: 'sub1' | 'sub2'): void {
+    const bus = id === 'sub1' ? this.sub1Bus : this.sub2Bus;
+    if (!this.ctx || !bus) return;
+    const muted = id === 'sub1' ? this.sub1Muted : this.sub2Muted;
+    const volume = id === 'sub1' ? this.sub1Volume : this.sub2Volume;
+    bus.gain.setTargetAtTime(muted ? 0 : volume, this.ctx.currentTime, 0.02);
+  }
+
+  /** Restarts every pad's 'cycle' layer rotation from the first layer. */
+  public resetLayerCycles(): void {
+    this.layerCycleMap.clear();
   }
 
   public getSynthInput(): AudioNode | null {
@@ -805,8 +881,8 @@ export class MpcAudioEngine {
       } catch (_) {}
       this.activePadVoices.delete(active);
       this.scheduledKeygroupVoices.delete(active);
-      for (const [note, voice] of Array.from(this.keygroupVoices)) {
-        if (voice === active) this.keygroupVoices.delete(note);
+      for (const [note, stack] of Array.from(this.keygroupVoices)) {
+        if (stack.includes(active)) this.removeKeygroupVoice(note, active);
       }
     }
   }
@@ -862,21 +938,7 @@ export class MpcAudioEngine {
     return rev;
   }
 
-  public triggerPad(
-    pad: PadConfig,
-    velocity = 0.9,
-    overrides?: {
-      tuneSemitones?: number;
-      filterCutoff?: number;
-      startNorm?: number;
-      endNorm?: number;
-      keygroupNote?: string;
-      reverse?: boolean;
-      chokeGroupOverride?: number;
-      /** Audio-clock time to start at (sequencer lookahead). Omit to play now. */
-      when?: number;
-    }
-  ): void {
+  public triggerPad(pad: PadConfig, velocity = 0.9, overrides?: PadTriggerOverrides): void {
     if (pad.muted) return;
     this.runWhenRunning(
       () => this.triggerPadImmediate(pad, velocity, overrides),
@@ -887,32 +949,63 @@ export class MpcAudioEngine {
   private triggerPadImmediate(
     pad: PadConfig,
     velocity = 0.9,
-    overrides?: {
-      tuneSemitones?: number;
-      filterCutoff?: number;
-      startNorm?: number;
-      endNorm?: number;
-      keygroupNote?: string;
-      reverse?: boolean;
-      chokeGroupOverride?: number;
-      /** Audio-clock time to start at (sequencer lookahead). Omit to play now. */
-      when?: number;
-      /** Fixed note length: replaces the one-shot decay and stops the voice when it elapses. */
-      gateSec?: number;
-      /** Optional destination AudioNode override (used by per-track timeline buses). */
-      destinationOverride?: AudioNode;
-    }
+    overrides?: PadTriggerOverrides
   ): ActivePadVoice | null {
-    const destBus = overrides?.destinationOverride ?? this.drumBus;
+    const destBus = overrides?.destinationOverride ?? this.getSubmixBus(pad.submix) ?? this.drumBus;
     if (pad.muted || !this.ctx || !destBus) return null;
+    const startAt = Math.max(this.ctx.currentTime, overrides?.when ?? 0);
+
+    const voice = this.triggerPadVoices(pad, velocity, overrides, destBus, startAt);
+
+    // Linked pads fire together with this one; each keeps its own choke group, submix and layers
+    if (!overrides?.skipLinks && pad.linkedPadIds && pad.linkedPadIds.length > 0 && overrides?.padLookup) {
+      const lookup = overrides.padLookup;
+      const reachable = new Map<string, PadConfig>([[pad.id, pad]]);
+      const queue: PadConfig[] = [pad];
+      for (let head = 0; head < queue.length; head++) {
+        for (const id of queue[head].linkedPadIds ?? []) {
+          if (reachable.has(id)) continue;
+          const next = lookup(id);
+          if (!next) continue;
+          reachable.set(id, next);
+          queue.push(next);
+        }
+      }
+      for (const linked of resolveSimultaneousPads(pad.id, reachable)) {
+        if (linked.id === pad.id) continue;
+        this.triggerPadImmediate(linked, velocity, {
+          when: startAt,
+          padLookup: lookup,
+          skipLinks: true,
+          // Linked hits stay inside the caller's bus (e.g. a timeline track bus)
+          destinationOverride: overrides?.destinationOverride,
+        });
+      }
+    }
+    return voice;
+  }
+
+  /** Chokes, then starts every voice (one per resolved layer, or a single voice) of `pad`. */
+  private triggerPadVoices(
+    pad: PadConfig,
+    velocity: number,
+    overrides: PadTriggerOverrides | undefined,
+    destBus: AudioNode,
+    startAt: number
+  ): ActivePadVoice | null {
+    const layered = !!pad.layers && pad.layers.length > 0;
     const rawBuffer = this.ensurePadBuffer(pad);
-    if (!rawBuffer) return null;
+    if (!rawBuffer && !layered) return null;
 
     const effectiveChokeGroup = overrides?.chokeGroupOverride ?? pad.chokeGroup;
 
-    const startAt = Math.max(this.ctx.currentTime, overrides?.when ?? 0);
+    // A re-struck held note replaces the previous hit once, before any (stacked) layer is registered
+    if (overrides?.keygroupNote && this.keygroupVoices.has(overrides.keygroupNote)) {
+      this.releaseKeygroupNote(overrides.keygroupNote);
+    }
 
-    // Enforce choke group (e.g., Closed Hat chokes Open Hat, Slices choke each other)
+    // Enforce choke group ONCE before any layer is scheduled, so sibling layers never choke each other
+    // (e.g., Closed Hat chokes Open Hat, Slices choke each other)
     if (effectiveChokeGroup > 0) {
       for (const active of Array.from(this.activePadVoices)) {
         // Only voices that start before this hit; a sequencer hit scheduled later chokes us instead
@@ -926,24 +1019,78 @@ export class MpcAudioEngine {
       }
     }
 
+    if (!layered) {
+      return this.startPadVoice(pad, rawBuffer!, velocity, overrides, startAt, destBus, effectiveChokeGroup);
+    }
+
+    const resolved = resolveLayersToTrigger(pad, velocity, this.layerCycleMap.get(pad.id) ?? 0, {
+      zoneIndex: overrides?.zoneIndex,
+    });
+    this.layerCycleMap.set(pad.id, resolved.nextCycleIndex);
+
+    let first: ActivePadVoice | null = null;
+    resolved.layers.forEach((layer) => {
+      const layerBuf =
+        layer.sourcePadId && overrides?.padLookup
+          ? (this.ensurePadBuffer(overrides.padLookup(layer.sourcePadId) ?? pad) ?? rawBuffer)
+          : rawBuffer;
+      if (!layerBuf) return;
+      const voice = this.startPadVoice(
+        pad,
+        layerBuf,
+        velocity,
+        // Explicit per-hit overrides win over the layer's own region / tune
+        {
+          ...overrides,
+          startNorm: overrides?.startNorm ?? layer.startNorm,
+          endNorm: overrides?.endNorm ?? layer.endNorm,
+          tuneSemitones: (overrides?.tuneSemitones ?? pad.tune) + (layer.tune ?? 0),
+          // Every stacked layer is tracked under the held note so a key release fades them all
+          keygroupNote: overrides?.keygroupNote,
+        },
+        startAt,
+        destBus,
+        effectiveChokeGroup,
+        layer.gain
+      );
+      if (!first) first = voice;
+    });
+    return first;
+  }
+
+  /** Starts one buffer voice for `pad` (the original single-voice path, plus a per-layer gain). */
+  private startPadVoice(
+    pad: PadConfig,
+    rawBuffer: AudioBuffer,
+    velocity: number,
+    overrides: PadTriggerOverrides | undefined,
+    startAt: number,
+    destBus: AudioNode,
+    effectiveChokeGroup: number,
+    layerGain = 1
+  ): ActivePadVoice | null {
+    const rawTargetGain = pad.gain * velocity * layerGain;
+    // A 0% pad / layer gain is silent: never schedule a voice (the old 0.01 floor leaked audible sound)
+    if (!(rawTargetGain > 0)) return null;
+    const ctx = this.ctx!;
     const useReverse = overrides?.reverse !== undefined ? overrides.reverse : pad.reverse;
     const buffer = useReverse ? this.getReversedBuffer(rawBuffer) : rawBuffer;
     const now = startAt;
 
-    const source = this.ctx.createBufferSource();
+    const source = ctx.createBufferSource();
     source.buffer = buffer;
 
     const tuneSt = overrides?.tuneSemitones ?? pad.tune;
     const baseRate = semitonesToPlaybackRate(tuneSt, pad.fineTune);
     source.playbackRate.setValueAtTime(baseRate * this.tapeRate, now);
 
-    const filter = this.ctx.createBiquadFilter();
+    const filter = ctx.createBiquadFilter();
     filter.type = 'lowpass';
     filter.frequency.setValueAtTime(Math.max(80, Math.min(18000, overrides?.filterCutoff ?? pad.filterCutoff)), now);
     filter.Q.setValueAtTime(pad.filterQ, now);
 
-    const gain = this.ctx.createGain();
-    const targetGain = Math.max(0.01, Math.min(1.8, pad.gain * velocity));
+    const gain = ctx.createGain();
+    const targetGain = Math.max(0.01, Math.min(1.8, rawTargetGain));
     const attack = Math.max(0.001, pad.attack);
     const gateSec = overrides?.gateSec;
     gain.gain.setValueAtTime(0.0001, now);
@@ -957,8 +1104,8 @@ export class MpcAudioEngine {
     const playDurSec = Math.max(0.02, (endNorm - startNorm) * buffer.duration);
 
     // Optional stereo panner
-    if (typeof this.ctx.createStereoPanner === 'function') {
-      const panner = this.ctx.createStereoPanner();
+    if (typeof ctx.createStereoPanner === 'function') {
+      const panner = ctx.createStereoPanner();
       panner.pan.setValueAtTime(pad.pan, now);
       source.connect(filter);
       filter.connect(gain);
@@ -980,21 +1127,19 @@ export class MpcAudioEngine {
       padId: pad.id,
     };
     this.activePadVoices.add(voiceRecord);
+    overrides?.voiceSink?.push(voiceRecord);
 
     if (overrides?.keygroupNote) {
-      const existing = this.keygroupVoices.get(overrides.keygroupNote);
-      if (existing) {
-        this.releaseKeygroupNote(overrides.keygroupNote);
-      }
-      this.keygroupVoices.set(overrides.keygroupNote, voiceRecord);
+      // The previous hit of this note was released in `triggerPadVoices`; stacked layers share the entry
+      const stack = this.keygroupVoices.get(overrides.keygroupNote);
+      if (stack) stack.push(voiceRecord);
+      else this.keygroupVoices.set(overrides.keygroupNote, [voiceRecord]);
     }
 
     source.onended = () => {
       this.activePadVoices.delete(voiceRecord);
       this.scheduledKeygroupVoices.delete(voiceRecord);
-      if (overrides?.keygroupNote && this.keygroupVoices.get(overrides.keygroupNote) === voiceRecord) {
-        this.keygroupVoices.delete(overrides.keygroupNote);
-      }
+      if (overrides?.keygroupNote) this.removeKeygroupVoice(overrides.keygroupNote, voiceRecord);
       try {
         filter.disconnect();
         gain.disconnect();
@@ -1055,7 +1200,8 @@ export class MpcAudioEngine {
     velocity: number,
     when: number,
     durationSec: number,
-    voiceId?: string
+    voiceId?: string,
+    padLookup?: (padId: string) => PadConfig | undefined
   ): void {
     if (pad.muted || !this.ctx || !this.drumBus || this.ctx.state !== 'running') return;
     const tuneSemitones = pad.tune + getKeygroupSemitoneOffset(noteName, pad.rootNote);
@@ -1071,40 +1217,67 @@ export class MpcAudioEngine {
         voice.source.stop(startAt + 0.025);
       } catch (_) {}
     }
-    const voice = this.triggerPadImmediate(pad, velocity, {
+    // Pitched notes must not fire unpitched linked drum pads; collect every stacked layer voice
+    const voices: ActivePadVoice[] = [];
+    this.triggerPadImmediate(pad, velocity, {
       tuneSemitones,
       chokeGroupOverride: 0,
       when: startAt,
       gateSec,
+      padLookup,
+      skipLinks: true,
+      voiceSink: voices,
     });
-    if (voice) this.scheduledKeygroupVoices.set(voice, { key, startAt, endAt: startAt + gateSec });
+    for (const voice of voices) {
+      this.scheduledKeygroupVoices.set(voice, { key, startAt, endAt: startAt + gateSec });
+    }
   }
 
   /**
    * Held keygroup note. A `voiceId` gives the caller its own voices: they neither
    * replace nor choke the keybed / MIDI notes, and are released with the same id.
    */
-  public triggerKeygroupNote(pad: PadConfig, noteName: string, velocity = 0.85, voiceId?: string): void {
+  public triggerKeygroupNote(
+    pad: PadConfig,
+    noteName: string,
+    velocity = 0.85,
+    voiceId?: string,
+    padLookup?: (padId: string) => PadConfig | undefined
+  ): void {
     const semitoneOffset = getKeygroupSemitoneOffset(noteName, pad.rootNote); // unset keynote = C4
     this.triggerPad(pad, velocity, {
       tuneSemitones: pad.tune + semitoneOffset,
       keygroupNote: synthVoiceKey(noteName, voiceId),
       chokeGroupOverride: voiceId ? 0 : undefined,
+      padLookup,
+      skipLinks: true,
     });
   }
 
+  /** Drops one voice from a held note's layer stack; the note entry goes with its last voice. */
+  private removeKeygroupVoice(key: string, voice: ActivePadVoice): void {
+    const stack = this.keygroupVoices.get(key);
+    if (!stack) return;
+    const idx = stack.indexOf(voice);
+    if (idx >= 0) stack.splice(idx, 1);
+    if (stack.length === 0) this.keygroupVoices.delete(key);
+  }
+
+  /** Releases every stacked layer voice of a held keygroup note. */
   public releaseKeygroupNote(noteName: string, voiceId?: string): void {
     const key = synthVoiceKey(noteName, voiceId);
-    const voice = this.keygroupVoices.get(key);
-    if (!voice || !this.ctx) return;
+    const voices = this.keygroupVoices.get(key);
+    if (!voices || !this.ctx) return;
     this.keygroupVoices.delete(key);
     const now = this.ctx.currentTime;
-    try {
-      voice.gain.gain.cancelScheduledValues(now);
-      voice.gain.gain.setValueAtTime(Math.max(0.0001, voice.gain.gain.value), now);
-      voice.gain.gain.exponentialRampToValueAtTime(0.0001, now + 0.09);
-      voice.source.stop(now + 0.11);
-    } catch (_) {}
+    for (const voice of voices) {
+      try {
+        voice.gain.gain.cancelScheduledValues(now);
+        voice.gain.gain.setValueAtTime(Math.max(0.0001, voice.gain.gain.value), now);
+        voice.gain.gain.exponentialRampToValueAtTime(0.0001, now + 0.09);
+        voice.source.stop(now + 0.11);
+      } catch (_) {}
+    }
   }
 
   public triggerMetronomeClick(accent = false, when?: number): void {
@@ -1362,6 +1535,8 @@ export class MpcAudioEngine {
     trackPan: number;
     pad?: PadConfig | null;
     voiceId?: string;
+    /** Global pad lookup so kit hits resolve cross-bank links and external `sourcePadId` layers like live hits. */
+    padLookup?: (padId: string) => PadConfig | undefined;
   }): void {
     const ctx = this.ctx;
     if (!ctx || ctx.state !== 'running') return;
@@ -1383,6 +1558,7 @@ export class MpcAudioEngine {
         this.triggerPadImmediate(params.pad, vel, {
           when: startAt,
           destinationOverride: trackDest,
+          padLookup: params.padLookup,
         });
         return;
       }
@@ -1752,6 +1928,7 @@ export class MpcAudioEngine {
 
   public stopAll(): void {
     this.cancelScheduledNotes();
+    this.layerCycleMap.clear();
     for (const note of Array.from(this.synthVoices.keys())) {
       this.releaseSynthNote(note, true);
     }

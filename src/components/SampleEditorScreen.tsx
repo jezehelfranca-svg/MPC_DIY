@@ -15,9 +15,16 @@ import {
   computeSampleSlices,
   computeTransientSlices,
   PAD_ROOT_NOTE_OPTIONS,
+  type PadAccentColor,
+  type PadBankId,
   type PadConfig,
+  type PadLayerConfig,
+  type PadLayerPlayMode,
+  type PadSubmixId,
+  type PadZoneLayout,
   type SampleSlice,
 } from '../engine/sequencerLogic';
+import { MAX_PAD_LAYERS } from '../engine/padLayers';
 import {
   clampChopSlotsToSliceCount,
   createLinearChopArrangement,
@@ -30,8 +37,366 @@ import {
 import { extractWaveformPeaks, getPreviewPadBuffer } from '../engine/sampleFactory';
 import { ChopFlipPanel } from './ChopFlipPanel';
 
+const BANK_ORDER: PadBankId[] = ['A', 'B', 'C', 'D'];
+const PAD_COLORS: PadAccentColor[] = ['rose', 'amber', 'sky', 'emerald', 'violet'];
+const COLOR_SWATCH_BG: Record<PadAccentColor, string> = {
+  rose: 'bg-rose-500',
+  amber: 'bg-amber-500',
+  sky: 'bg-sky-500',
+  emerald: 'bg-emerald-500',
+  violet: 'bg-violet-500',
+};
+const SUBMIX_OPTIONS: { id: PadSubmixId; label: string }[] = [
+  { id: 'drum', label: 'Drum Bus' },
+  { id: 'sub1', label: 'Submix 1' },
+  { id: 'sub2', label: 'Submix 2' },
+];
+const LAYER_PLAY_MODES: { id: PadLayerPlayMode; label: string }[] = [
+  { id: 'stack', label: 'Stack' },
+  { id: 'cycle', label: 'Cycle' },
+  { id: 'velocity', label: 'Velocity' },
+  { id: 'random', label: 'Random' },
+];
+const ZONE_LAYOUTS: { id: PadZoneLayout; label: string }[] = [
+  { id: 'off', label: 'Off' },
+  { id: 'split', label: 'Split (2)' },
+  { id: 'quad', label: 'Quad (4)' },
+];
+
+const layerFieldClass =
+  'w-full bg-[#141824] border border-[#2a3142] rounded px-1.5 py-1 text-xs text-[#e2e8f0] focus:outline-none focus:border-amber-400';
+
+interface LayersPanelProps {
+  pad: PadConfig;
+  /** Every pad across banks A–D (source pad / link pickers). */
+  allPads: PadConfig[];
+  onUpdatePad: (padId: string, patch: Partial<PadConfig>) => void;
+}
+
+/** Layers tab: multi-sample layers, touch zones, and cross-bank simultaneous play links. */
+const LayersPanel: React.FC<LayersPanelProps> = ({ pad, allPads, onUpdatePad }) => {
+  const [linkTarget, setLinkTarget] = useState('');
+  const layers = pad.layers ?? [];
+  const linkedIds = pad.linkedPadIds ?? [];
+  const padById = React.useMemo(() => new Map(allPads.map((p) => [p.id, p])), [allPads]);
+  const linkCandidates = allPads.filter((p) => p.id !== pad.id && !linkedIds.includes(p.id));
+
+  const setLayers = (next: PadLayerConfig[]) =>
+    onUpdatePad(pad.id, { layers: next.length > 0 ? next : undefined });
+
+  const patchLayer = (layerId: string, patch: Partial<PadLayerConfig>) =>
+    setLayers(layers.map((l) => (l.id === layerId ? { ...l, ...patch } : l)));
+
+  const addLayer = () => {
+    if (layers.length >= MAX_PAD_LAYERS) return;
+    let n = layers.length + 1;
+    while (layers.some((l) => l.id === `layer-${n}`)) n += 1;
+    // The first layer inherits the pad's trim so turning layers on does not change the sound
+    const first = layers.length === 0;
+    setLayers([
+      ...layers,
+      {
+        id: `layer-${n}`,
+        startNorm: first ? pad.startNorm : 0,
+        endNorm: first ? pad.endNorm : 1,
+        gain: 1,
+      },
+    ]);
+  };
+
+  const linkPad = () => {
+    if (!linkTarget || linkTarget === pad.id || linkedIds.includes(linkTarget)) return;
+    onUpdatePad(pad.id, { linkedPadIds: [...linkedIds, linkTarget] });
+    setLinkTarget('');
+  };
+
+  const unlinkPad = (id: string) => {
+    const next = linkedIds.filter((x) => x !== id);
+    onUpdatePad(pad.id, { linkedPadIds: next.length > 0 ? next : undefined });
+  };
+
+  const padOptions = (pads: PadConfig[]) =>
+    BANK_ORDER.map((bank) => {
+      const inBank = pads.filter((p) => p.bank === bank);
+      if (inBank.length === 0) return null;
+      return (
+        <optgroup key={bank} label={`Bank ${bank}`}>
+          {inBank.map((p) => (
+            <option key={p.id} value={p.id}>
+              {p.id} · {p.name}
+            </option>
+          ))}
+        </optgroup>
+      );
+    });
+
+  const pct = (v: number | undefined, fallback: number) => Math.round((v ?? fallback) * 100);
+
+  return (
+    <div className="flex flex-col gap-2.5" data-testid="pad-layers-panel">
+      <div className="grid grid-cols-2 gap-2.5">
+        <div className="bg-[#0d1018] border border-[#1f2533] rounded-md p-2.5 flex flex-col gap-1">
+          <label htmlFor="pad-layer-mode" className="text-[11px] text-[#96a2b8]">Play Mode</label>
+          <select
+            id="pad-layer-mode"
+            aria-label="Layer play mode"
+            value={pad.layerPlayMode ?? 'stack'}
+            onChange={(e) => onUpdatePad(pad.id, { layerPlayMode: e.target.value as PadLayerPlayMode })}
+            className={`${layerFieldClass} cursor-pointer`}
+          >
+            {LAYER_PLAY_MODES.map((m) => (
+              <option key={m.id} value={m.id}>
+                {m.label}
+              </option>
+            ))}
+          </select>
+        </div>
+        <div className="bg-[#0d1018] border border-[#1f2533] rounded-md p-2.5 flex flex-col gap-1">
+          <label htmlFor="pad-touch-zones" className="text-[11px] text-[#96a2b8]">Touch Zones</label>
+          <select
+            id="pad-touch-zones"
+            aria-label="Touch pad zones"
+            value={pad.zoneLayout ?? 'off'}
+            onChange={(e) => onUpdatePad(pad.id, { zoneLayout: e.target.value as PadZoneLayout })}
+            className={`${layerFieldClass} cursor-pointer`}
+          >
+            {ZONE_LAYOUTS.map((z) => (
+              <option key={z.id} value={z.id}>
+                {z.label}
+              </option>
+            ))}
+          </select>
+        </div>
+      </div>
+
+      <div className="flex items-center justify-between">
+        <span className="text-[11px] text-[#96a2b8]">
+          Layers ({layers.length}/{MAX_PAD_LAYERS})
+          {(pad.zoneLayout ?? 'off') !== 'off' && (
+            <span className="text-sky-300/80"> · each touch zone triggers the layer with the same number</span>
+          )}
+        </span>
+        <button
+          type="button"
+          onClick={addLayer}
+          disabled={layers.length >= MAX_PAD_LAYERS}
+          className="px-2.5 py-1 rounded bg-emerald-600/20 hover:bg-emerald-600/35 border border-emerald-500/40 text-emerald-200 text-xs font-medium whitespace-nowrap cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
+        >
+          + Add Layer
+        </button>
+      </div>
+
+      {layers.length === 0 && (
+        <p className="text-[11px] text-[#7f8ba1]">
+          No layers: the pad plays its own sample. Add layers to stack, cycle or velocity-switch several samples.
+        </p>
+      )}
+
+      <div className="grid grid-cols-1 lg:grid-cols-2 gap-2.5">
+        {layers.map((layer, i) => (
+          <div
+            key={layer.id}
+            data-testid={`pad-layer-card-${i + 1}`}
+            className={`bg-[#0d1018] border border-[#1f2533] rounded-md p-2.5 flex flex-col gap-2 ${
+              layer.muted ? 'opacity-60' : ''
+            }`}
+          >
+            <div className="flex items-center justify-between gap-1">
+              <span className="text-xs font-semibold text-[#e6edf8]">Layer {i + 1}</span>
+              <div className="flex items-center gap-1">
+                <button
+                  type="button"
+                  aria-label={`Mute layer ${i + 1}`}
+                  aria-pressed={!!layer.muted}
+                  onClick={() => patchLayer(layer.id, { muted: !layer.muted })}
+                  className={`px-1.5 py-0.5 rounded text-[10px] font-bold cursor-pointer ${
+                    layer.muted ? 'bg-rose-600 text-white' : 'bg-[#1a2030] text-[#8f9bb2] hover:text-white'
+                  }`}
+                >
+                  M
+                </button>
+                <button
+                  type="button"
+                  aria-label={`Remove layer ${i + 1}`}
+                  onClick={() => setLayers(layers.filter((l) => l.id !== layer.id))}
+                  className="px-1.5 py-0.5 rounded text-[10px] font-semibold bg-[#1a2030] text-rose-300 hover:text-rose-200 cursor-pointer"
+                >
+                  Remove
+                </button>
+              </div>
+            </div>
+
+            <label className="flex items-center gap-2 text-[11px] text-[#96a2b8]">
+              <span className="w-12 shrink-0">Source</span>
+              <select
+                aria-label={`Layer ${i + 1} source pad`}
+                value={layer.sourcePadId ?? ''}
+                onChange={(e) => patchLayer(layer.id, { sourcePadId: e.target.value || undefined })}
+                className={`${layerFieldClass} cursor-pointer`}
+              >
+                <option value="">Self</option>
+                {padOptions(allPads.filter((p) => p.id !== pad.id))}
+              </select>
+            </label>
+
+            <div className="grid grid-cols-2 gap-x-3 gap-y-1.5">
+              <label className="flex flex-col gap-0.5 text-[11px] text-[#96a2b8]">
+                <span className="flex justify-between">
+                  Start %<span className="font-mono text-emerald-400">{pct(layer.startNorm, 0)}</span>
+                </span>
+                <input
+                  type="range"
+                  aria-label={`Layer ${i + 1} start`}
+                  min={0}
+                  max={0.95}
+                  step={0.01}
+                  value={layer.startNorm}
+                  onChange={(e) =>
+                    patchLayer(layer.id, { startNorm: Math.min(layer.endNorm - 0.05, Number(e.target.value)) })
+                  }
+                  className="studio-slider w-full"
+                />
+              </label>
+              <label className="flex flex-col gap-0.5 text-[11px] text-[#96a2b8]">
+                <span className="flex justify-between">
+                  End %<span className="font-mono text-emerald-400">{pct(layer.endNorm, 1)}</span>
+                </span>
+                <input
+                  type="range"
+                  aria-label={`Layer ${i + 1} end`}
+                  min={0.05}
+                  max={1}
+                  step={0.01}
+                  value={layer.endNorm}
+                  onChange={(e) =>
+                    patchLayer(layer.id, { endNorm: Math.max(layer.startNorm + 0.05, Number(e.target.value)) })
+                  }
+                  className="studio-slider w-full"
+                />
+              </label>
+              <label className="flex flex-col gap-0.5 text-[11px] text-[#96a2b8]">
+                <span className="flex justify-between">
+                  Gain<span className="font-mono text-amber-300">{Math.round(layer.gain * 100)}%</span>
+                </span>
+                <input
+                  type="range"
+                  aria-label={`Layer ${i + 1} gain`}
+                  min={0}
+                  max={1.5}
+                  step={0.02}
+                  value={layer.gain}
+                  onChange={(e) => patchLayer(layer.id, { gain: Number(e.target.value) })}
+                  className="studio-slider w-full"
+                />
+              </label>
+              <label className="flex flex-col gap-0.5 text-[11px] text-[#96a2b8]">
+                <span className="flex justify-between">
+                  Tune
+                  <span className="font-mono text-amber-300">
+                    {(layer.tune ?? 0) >= 0 ? `+${layer.tune ?? 0}` : layer.tune} st
+                  </span>
+                </span>
+                <input
+                  type="range"
+                  aria-label={`Layer ${i + 1} tune`}
+                  min={-12}
+                  max={12}
+                  step={1}
+                  value={layer.tune ?? 0}
+                  onChange={(e) => patchLayer(layer.id, { tune: Number(e.target.value) })}
+                  className="studio-slider w-full"
+                />
+              </label>
+            </div>
+
+            <div className="flex items-center gap-2 text-[11px] text-[#96a2b8]">
+              <span className="w-12 shrink-0">Vel Min–Max</span>
+              <input
+                type="number"
+                aria-label={`Layer ${i + 1} velocity min`}
+                min={0}
+                max={100}
+                step={5}
+                value={pct(layer.velMin, 0)}
+                onChange={(e) => {
+                  const v = Math.max(0, Math.min(100, Number(e.target.value) || 0)) / 100;
+                  patchLayer(layer.id, { velMin: v, velMax: Math.max(v, layer.velMax ?? 1) });
+                }}
+                className={`${layerFieldClass} font-mono`}
+              />
+              <span aria-hidden="true">–</span>
+              <input
+                type="number"
+                aria-label={`Layer ${i + 1} velocity max`}
+                min={0}
+                max={100}
+                step={5}
+                value={pct(layer.velMax, 1)}
+                onChange={(e) => {
+                  const v = Math.max(0, Math.min(100, Number(e.target.value) || 0)) / 100;
+                  patchLayer(layer.id, { velMax: v, velMin: Math.min(v, layer.velMin ?? 0) });
+                }}
+                className={`${layerFieldClass} font-mono`}
+              />
+            </div>
+          </div>
+        ))}
+      </div>
+
+      <div className="bg-[#0d1018] border border-[#1f2533] rounded-md p-2.5 flex flex-col gap-2">
+        <span className="text-[11px] font-semibold text-[#e2e8f0]">Simultaneous Play (Cross-Bank Link)</span>
+        <div className="flex items-center gap-1.5">
+          <select
+            aria-label="Pad to link"
+            value={linkTarget}
+            onChange={(e) => setLinkTarget(e.target.value)}
+            className={`${layerFieldClass} cursor-pointer`}
+          >
+            <option value="">Select a pad…</option>
+            {padOptions(linkCandidates)}
+          </select>
+          <button
+            type="button"
+            onClick={linkPad}
+            disabled={!linkTarget}
+            className="shrink-0 px-2.5 py-1 rounded bg-sky-600/20 hover:bg-sky-600/35 border border-sky-500/40 text-sky-200 text-xs font-medium whitespace-nowrap cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
+          >
+            Link Pad
+          </button>
+        </div>
+        {linkedIds.length > 0 ? (
+          <div className="flex flex-wrap gap-1.5" data-testid="pad-linked-chips">
+            {linkedIds.map((id) => (
+              <span
+                key={id}
+                className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-[#141a2a] border border-sky-500/30 font-mono text-[10px] text-sky-200"
+              >
+                {id}
+                {padById.get(id) ? ` · ${padById.get(id)!.name}` : ''}
+                <button
+                  type="button"
+                  aria-label={`Unlink pad ${id}`}
+                  onClick={() => unlinkPad(id)}
+                  className="text-rose-300 hover:text-rose-200 cursor-pointer"
+                >
+                  ×
+                </button>
+              </span>
+            ))}
+          </div>
+        ) : (
+          <p className="text-[11px] text-[#7f8ba1]">Linked pads fire together with {pad.id}.</p>
+        )}
+      </div>
+    </div>
+  );
+};
+
 interface SampleEditorScreenProps {
   pad: PadConfig;
+  /** Every pad across banks A–D; enables layer source and Simultaneous Play pickers beyond the current pad. */
+  allPads?: PadConfig[];
+  padBanks?: Record<PadBankId, PadConfig[]>;
   audioBuffer: AudioBuffer | null;
   bufferRevision: number;
   isMicRecording: boolean;
@@ -58,6 +423,8 @@ interface SampleEditorScreenProps {
 
 export const SampleEditorScreen: React.FC<SampleEditorScreenProps> = ({
   pad,
+  allPads,
+  padBanks,
   audioBuffer,
   bufferRevision,
   isMicRecording,
@@ -82,7 +449,12 @@ export const SampleEditorScreen: React.FC<SampleEditorScreenProps> = ({
 }) => {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
-  const [editorMode, setEditorMode] = useState<'edit' | 'flip'>('edit');
+  const [editorMode, setEditorMode] = useState<'edit' | 'flip' | 'layers'>('edit');
+  const pickerPads = React.useMemo(() => {
+    if (allPads && allPads.length > 0) return allPads;
+    if (padBanks) return BANK_ORDER.flatMap((b) => padBanks[b] ?? []);
+    return [pad];
+  }, [allPads, padBanks, pad]);
   const [sliceCount, setSliceCount] = useState<number>(8);
   const [chopMode, setChopMode] = useState<'even' | 'transient'>('even');
   const [transientSens, setTransientSens] = useState<number>(0.6);
@@ -325,7 +697,9 @@ export const SampleEditorScreen: React.FC<SampleEditorScreenProps> = ({
             <h2 className="font-display text-sm font-semibold text-[#f1f5f9]">
               {editorMode === 'flip'
                 ? `Chop Flip · ${pad.id} ${pad.name}`
-                : `Sample Edit · ${pad.id} ${pad.name}`}
+                : editorMode === 'layers'
+                  ? `Pad Layers · ${pad.id} ${pad.name}`
+                  : `Sample Edit · ${pad.id} ${pad.name}`}
             </h2>
             <div className="flex items-center gap-2 text-xs text-[#8894aa] font-mono mt-0.5">
               <span>{displayBuffer ? `${activeMs} ms / ${durationMs} ms` : 'Empty Slot'}</span>
@@ -365,6 +739,18 @@ export const SampleEditorScreen: React.FC<SampleEditorScreenProps> = ({
             >
               <Dices className="w-3 h-3" />
               <span>Chop Flip</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => setEditorMode('layers')}
+              aria-pressed={editorMode === 'layers'}
+              className={`px-2 py-1 rounded font-semibold cursor-pointer transition-colors ${
+                editorMode === 'layers'
+                  ? 'bg-violet-500 text-slate-950'
+                  : 'text-[#9aa5ba] hover:text-white'
+              }`}
+            >
+              Layers{(pad.layers?.length ?? 0) > 0 ? ` (${pad.layers!.length})` : ''}
             </button>
           </div>
         </div>
@@ -621,6 +1007,8 @@ export const SampleEditorScreen: React.FC<SampleEditorScreenProps> = ({
           onBounceToBankD={() => onBounceChopFlipToBankD(computedSlices, chopSlots)}
           onExportFlipWav={() => onExportChopFlipWav(computedSlices, chopSlots)}
         />
+      ) : editorMode === 'layers' ? (
+        <LayersPanel pad={pad} allPads={pickerPads} onUpdatePad={onUpdatePad} />
       ) : (
         /* Pad DSP Parameter Grid */
         <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5">
@@ -767,6 +1155,42 @@ export const SampleEditorScreen: React.FC<SampleEditorScreenProps> = ({
             <option value="oneshot">One-Shot</option>
             <option value="noteon">Note-On</option>
           </select>
+        </div>
+
+        <div className="bg-[#0d1018] border border-[#1f2533] rounded-md p-2.5 flex flex-col justify-between">
+          <label htmlFor="pad-submix" className="text-[11px] text-[#96a2b8] mb-1">Submix</label>
+          <select
+            id="pad-submix"
+            aria-label="Pad submix"
+            value={pad.submix ?? 'drum'}
+            onChange={(e) => onUpdatePad(pad.id, { submix: e.target.value as PadSubmixId })}
+            className="bg-[#141824] border border-[#2a3142] rounded px-2 py-1 text-xs text-[#e2e8f0] focus:outline-none focus:border-amber-400 cursor-pointer"
+          >
+            {SUBMIX_OPTIONS.map((s) => (
+              <option key={s.id} value={s.id}>
+                {s.label}
+              </option>
+            ))}
+          </select>
+        </div>
+
+        <div className="bg-[#0d1018] border border-[#1f2533] rounded-md p-2.5 flex flex-col justify-between">
+          <span className="text-[11px] text-[#96a2b8] mb-1">Pad Color</span>
+          <div role="group" aria-label="Pad color" className="flex items-center gap-1.5 py-0.5">
+            {PAD_COLORS.map((c) => (
+              <button
+                key={c}
+                type="button"
+                aria-label={`Pad color ${c}`}
+                aria-pressed={pad.color === c}
+                title={c}
+                onClick={() => onUpdatePad(pad.id, { color: c })}
+                className={`w-5 h-5 rounded-full border cursor-pointer ${COLOR_SWATCH_BG[c]} ${
+                  pad.color === c ? 'border-white ring-2 ring-white/60' : 'border-black/40 hover:border-white/70'
+                }`}
+              />
+            ))}
+          </div>
         </div>
 
         <div className="col-span-2 bg-[#0d1018] border border-[#1f2533] rounded-md p-2.5 flex flex-col justify-between">

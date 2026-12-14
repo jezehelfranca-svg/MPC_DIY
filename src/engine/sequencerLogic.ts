@@ -6,6 +6,31 @@ export type NoteRepeatDivision = '4n' | '8n' | '8t' | '16n' | '16t' | '32n';
 
 export type PadAccentColor = 'rose' | 'amber' | 'sky' | 'emerald' | 'violet';
 
+export type PadLayerPlayMode = 'stack' | 'cycle' | 'velocity' | 'random';
+export type PadSubmixId = 'drum' | 'sub1' | 'sub2';
+export type PadZoneLayout = 'off' | 'split' | 'quad';
+
+export interface PadLayerConfig {
+  id: string;
+  label?: string;
+  sourcePadId?: string;
+  startNorm: number;
+  endNorm: number;
+  gain: number;
+  tune?: number;
+  velMin?: number;
+  velMax?: number;
+  muted?: boolean;
+}
+
+export interface DrumProgramSlot {
+  id: string;
+  name: string;
+  padBanks: Record<PadBankId, PadConfig[]>;
+  /** Persisted custom-sample references for this program (padId -> audioId). */
+  padAudioRefs?: Record<string, string>;
+}
+
 export interface PadConfig {
   id: string; // e.g., "A01"
   bank: PadBankId;
@@ -34,6 +59,11 @@ export interface PadConfig {
   release?: number; // optional fade-out (s) at the end of the played region (Chop Studio slices)
   chopSampleId?: string; // set when the pad plays a Chop Studio slice
   rootNote?: string; // keynote of the sample ('C1'..'C6'); undefined = unset (keygroup assumes C4)
+  layers?: PadLayerConfig[]; // up to 4 sample layers triggered together / cycled / by velocity
+  layerPlayMode?: PadLayerPlayMode; // default 'stack'
+  linkedPadIds?: string[]; // pads that also fire when this pad is hit (simultaneous trigger)
+  submix?: PadSubmixId; // drum sub-mix routing; undefined = 'drum'
+  zoneLayout?: PadZoneLayout; // finger-drumming pad zones; undefined = 'off'
 }
 
 const ROOT_NOTE_MIN_MIDI = 24; // C1

@@ -15,10 +15,12 @@ import {
   createDefaultPadConfigs,
   isValidRootNote,
   type ChordStepEvent,
+  type DrumProgramSlot,
   type LayerSlot,
   type PadAccentColor,
   type PadBankId,
   type PadConfig,
+  type PadLayerConfig,
   type PadTriggerMode,
   type PianoRollNote,
   type SequencePattern,
@@ -39,6 +41,12 @@ import {
   type TransitionReason,
   type TransitionRule,
 } from './flow/model';
+import {
+  MAX_PAD_LAYERS,
+  VALID_LAYER_PLAY_MODES,
+  VALID_PAD_SUBMIXES,
+  VALID_ZONE_LAYOUTS,
+} from './padLayers';
 import type { TimelineSession } from './timeline/model';
 import { collectReferencedTimelineAudioIds } from './timeline/audioTracks';
 import {
@@ -104,6 +112,20 @@ export interface MpcProjectV1 {
   timelineSession?: TimelineSession;
   /** V2 (Release 2): Tick-stamped mixer & FX automation lanes. */
   automationLanes?: AutomationLane[];
+  /** Epic 5: multi-program drum kits (each slot holds a full set of pad banks). */
+  drumPrograms?: DrumProgramSlot[];
+  /** Epic 5: id of the active entry in `drumPrograms`. */
+  activeProgramId?: string;
+  /** Epic 5: submix bus levels (Sub 1 / Sub 2). */
+  submixMix?: SubmixMix;
+}
+
+/** Submix bus levels persisted with a project. */
+export interface SubmixMix {
+  sub1Volume: number;
+  sub2Volume: number;
+  sub1Muted: boolean;
+  sub2Muted: boolean;
 }
 
 export type MpcProject = MpcProjectV1;
@@ -137,6 +159,14 @@ export interface ProjectSnapshot {
   takes?: FlowTake[];
   timelineSession?: TimelineSession | null;
   automationLanes?: AutomationLane[];
+  drumPrograms?: DrumProgramSlot[];
+  activeProgramId?: string;
+  /**
+   * Decoded audio for custom samples used by inactive programs, keyed by audioId.
+   * Referenced through each `DrumProgramSlot.padAudioRefs`.
+   */
+  programAudio?: Record<string, DecodedAudio>;
+  submixMix?: SubmixMix;
 }
 
 export function projectRequiresV2(
@@ -293,12 +323,52 @@ function collectPadAudio(
   return { padAudioRefs, sources };
 }
 
+/**
+ * Resolves each program's `padAudioRefs` against the decoded program audio and adds the
+ * referenced buffers to `sources`. Only refs to known pads whose audio is available survive.
+ */
+function collectProgramAudioRefs(
+  programs: DrumProgramSlot[] | undefined,
+  programAudio: Record<string, DecodedAudio> | undefined,
+  sources: Map<string, PadAudioSource>
+): Map<string, Record<string, string>> {
+  const refsBySlot = new Map<string, Record<string, string>>();
+  if (!programs) return refsBySlot;
+  const defaults = createDefaultPadConfigs();
+  const validPadIds = new Set(PAD_BANK_IDS.flatMap((b) => defaults[b].map((p) => p.id)));
+  for (const slot of programs) {
+    const refs: Record<string, string> = {};
+    for (const [padId, audioId] of Object.entries(slot.padAudioRefs ?? {})) {
+      if (!validPadIds.has(padId) || typeof audioId !== 'string' || !audioId) continue;
+      if (!sources.has(audioId)) {
+        const decoded = programAudio?.[audioId];
+        if (!decoded || decoded.channels.length === 0 || decoded.sampleRate <= 0) continue;
+        sources.set(audioId, { audioId, sampleRate: decoded.sampleRate, channels: decoded.channels });
+      }
+      refs[padId] = audioId;
+    }
+    refsBySlot.set(slot.id, refs);
+  }
+  return refsBySlot;
+}
+
+function sanitizeSubmixMix(v: unknown): SubmixMix | undefined {
+  if (!isObject(v)) return undefined;
+  return {
+    sub1Volume: num(v.sub1Volume, 0, 1.5, 1),
+    sub2Volume: num(v.sub2Volume, 0, 1.5, 1),
+    sub1Muted: bool(v.sub1Muted, false),
+    sub2Muted: bool(v.sub2Muted, false),
+  };
+}
+
 export function serializeProject(input: ProjectSnapshot, options: SerializeOptions = {}): MpcProjectV1 {
   const includeAudio = options.includeAudio !== false;
   const padBanks = {} as Record<PadBankId, PadConfig[]>;
   for (const bank of PAD_BANK_IDS) padBanks[bank] = (input.padBanks[bank] || []).map(toSerializablePad);
 
   const { padAudioRefs, sources } = collectPadAudio(input.padBanks, input.padAudio);
+  const programRefs = collectProgramAudioRefs(input.drumPrograms, input.programAudio, sources);
   const timelineAudioIds = collectReferencedTimelineAudioIds(input.timelineSession);
   if (input.timelineAudio) {
     for (const audioId of timelineAudioIds) {
@@ -351,6 +421,26 @@ export function serializeProject(input: ProjectSnapshot, options: SerializeOptio
   if (useV2 && Array.isArray(input.automationLanes) && input.automationLanes.length > 0) {
     doc.automationLanes = plain(input.automationLanes);
   }
+  if (Array.isArray(input.drumPrograms) && input.drumPrograms.length > 0) {
+    doc.drumPrograms = plain(
+      input.drumPrograms.map((slot) => {
+        const slotBanks = {} as Record<PadBankId, PadConfig[]>;
+        for (const bank of PAD_BANK_IDS) slotBanks[bank] = (slot.padBanks[bank] || []).map(toSerializablePad);
+        const refs = programRefs.get(slot.id) ?? {};
+        return {
+          id: slot.id,
+          name: slot.name,
+          padBanks: slotBanks,
+          ...(Object.keys(refs).length > 0 ? { padAudioRefs: refs } : {}),
+        };
+      })
+    );
+    if (typeof input.activeProgramId === 'string') doc.activeProgramId = input.activeProgramId;
+  }
+  if (input.submixMix) {
+    const mix = sanitizeSubmixMix(input.submixMix);
+    if (mix) doc.submixMix = mix;
+  }
   return doc;
 }
 
@@ -389,7 +479,55 @@ const TRIGGER_MODES: readonly PadTriggerMode[] = ['oneshot', 'noteon'];
 const TRACK_TYPES: readonly SequenceTrack['type'][] = ['pad', 'synth', 'chordProg'];
 const STEP_COUNTS = [16, 32, 64] as const;
 
-function sanitizePad(saved: Raw, base: PadConfig, warnings: string[]): PadConfig {
+function optionalNum(v: unknown, min: number, max: number): number | undefined {
+  if (v === undefined) return undefined;
+  const n = num(v, min, max, NaN);
+  return Number.isFinite(n) ? n : undefined;
+}
+
+function sanitizePadLayers(
+  saved: unknown,
+  padId: string,
+  validPadIds: ReadonlySet<string>,
+  warnings: string[]
+): PadLayerConfig[] {
+  if (!Array.isArray(saved)) return [];
+  const valid = saved.filter(isObject);
+  if (valid.length > MAX_PAD_LAYERS) {
+    warnings.push(`pad ${padId}: more than ${MAX_PAD_LAYERS} layers; extra layers dropped.`);
+  }
+  const out: PadLayerConfig[] = [];
+  const usedIds = new Set<string>();
+  for (const raw of valid.slice(0, MAX_PAD_LAYERS)) {
+    let id = str(raw.id, '', 40) || `layer-${out.length + 1}`;
+    while (usedIds.has(id)) id = `${id}-${out.length + 1}`;
+    usedIds.add(id);
+    const startNorm = num(raw.startNorm, 0, 0.95, 0);
+    let endNorm = num(raw.endNorm, 0.05, 1, 1);
+    if (endNorm <= startNorm) endNorm = Math.min(1, startNorm + 0.05);
+    const layer: PadLayerConfig = { id, startNorm, endNorm, gain: num(raw.gain, 0, 1.5, 1) };
+    if (typeof raw.label === 'string' && raw.label) layer.label = raw.label.slice(0, 40);
+    if (typeof raw.sourcePadId === 'string' && raw.sourcePadId) {
+      if (validPadIds.has(raw.sourcePadId)) {
+        layer.sourcePadId = raw.sourcePadId;
+      } else {
+        warnings.push(`pad ${padId}: layer "${id}" references unknown pad "${raw.sourcePadId.slice(0, 16)}"; reference cleared.`);
+      }
+    }
+    const tune = optionalNum(raw.tune, -12, 12);
+    if (tune !== undefined) layer.tune = tune;
+    const velMin = optionalNum(raw.velMin, 0, 1);
+    let velMax = optionalNum(raw.velMax, 0, 1);
+    if (velMin !== undefined && velMax !== undefined && velMax < velMin) velMax = velMin;
+    if (velMin !== undefined) layer.velMin = velMin;
+    if (velMax !== undefined) layer.velMax = velMax;
+    if (raw.muted === true) layer.muted = true;
+    out.push(layer);
+  }
+  return out;
+}
+
+function sanitizePad(saved: Raw, base: PadConfig, validPadIds: ReadonlySet<string>, warnings: string[]): PadConfig {
   const startNorm = num(saved.startNorm, 0, 0.95, base.startNorm);
   let endNorm = num(saved.endNorm, 0.05, 1, base.endNorm);
   if (endNorm <= startNorm) endNorm = Math.min(1, startNorm + 0.05);
@@ -436,6 +574,22 @@ function sanitizePad(saved: Raw, base: PadConfig, warnings: string[]): PadConfig
     // Projects saved before keynotes existed: factory sounds keep their factory keynote.
     pad.rootNote = base.rootNote;
   }
+  const layers = sanitizePadLayers(saved.layers, base.id, validPadIds, warnings);
+  if (layers.length > 0) pad.layers = layers;
+  if (VALID_LAYER_PLAY_MODES.includes(saved.layerPlayMode as never)) {
+    pad.layerPlayMode = saved.layerPlayMode as PadConfig['layerPlayMode'];
+  }
+  if (Array.isArray(saved.linkedPadIds)) {
+    const linked = new Set<string>();
+    for (const id of saved.linkedPadIds) {
+      if (typeof id === 'string' && id !== base.id && validPadIds.has(id)) linked.add(id);
+    }
+    if (linked.size > 0) pad.linkedPadIds = [...linked];
+  }
+  if (VALID_PAD_SUBMIXES.includes(saved.submix as never)) pad.submix = saved.submix as PadConfig['submix'];
+  if (VALID_ZONE_LAYOUTS.includes(saved.zoneLayout as never)) {
+    pad.zoneLayout = saved.zoneLayout as PadConfig['zoneLayout'];
+  }
   // chopSampleId is intentionally never restored: Chop Studio samples are not persisted.
   return pad;
 }
@@ -443,6 +597,7 @@ function sanitizePad(saved: Raw, base: PadConfig, warnings: string[]): PadConfig
 function deserializePadBanks(raw: Raw, warnings: string[]): Record<PadBankId, PadConfig[]> {
   const defaults = createDefaultPadConfigs();
   const out = {} as Record<PadBankId, PadConfig[]>;
+  const validPadIds = new Set(PAD_BANK_IDS.flatMap((b) => defaults[b].map((p) => p.id)));
   for (const bank of PAD_BANK_IDS) {
     const savedBank = raw[bank];
     if (savedBank !== undefined && !Array.isArray(savedBank)) {
@@ -454,7 +609,7 @@ function deserializePadBanks(raw: Raw, warnings: string[]): Record<PadBankId, Pa
     }
     out[bank] = defaults[bank].map((base) => {
       const saved = savedById.get(base.id);
-      return saved ? sanitizePad(saved, base, warnings) : base;
+      return saved ? sanitizePad(saved, base, validPadIds, warnings) : base;
     });
   }
   return out;
@@ -1029,9 +1184,27 @@ export function deserializeProject(raw: unknown, options: DeserializeOptions = {
     timelineSession = cloned;
   }
 
-  // Drop audioAssets that neither pads nor timeline audio tracks reference.
+  // Drop audioAssets that no pad (active or inactive program) nor timeline audio track references.
+  // Inactive program refs are resolved here so their assets survive the prune below.
+  const programRefsById = new Map<string, Record<string, string>>();
+  if (Array.isArray(raw.drumPrograms)) {
+    for (const slot of raw.drumPrograms as unknown[]) {
+      if (!isObject(slot) || typeof slot.id !== 'string' || !isObject(slot.padAudioRefs)) continue;
+      const refs: Record<string, string> = {};
+      for (const [padId, audioId] of Object.entries(slot.padAudioRefs)) {
+        if (!padIds.has(padId) || typeof audioId !== 'string') continue;
+        if (!available.has(audioId)) {
+          warnings.push(`program "${str(slot.name, slot.id, 60)}" pad ${padId}: sample "${audioId}" is missing; pad reverts to its built-in sound.`);
+          continue;
+        }
+        refs[padId] = audioId;
+      }
+      if (Object.keys(refs).length > 0 && !programRefsById.has(slot.id)) programRefsById.set(slot.id, refs);
+    }
+  }
   const used = new Set<string>([
     ...Object.values(padAudioRefs),
+    ...[...programRefsById.values()].flatMap((refs) => Object.values(refs)),
     ...collectReferencedTimelineAudioIds(timelineSession),
   ]);
   for (const audioId of Object.keys(audioAssets)) if (!used.has(audioId)) delete audioAssets[audioId];
@@ -1057,6 +1230,41 @@ export function deserializeProject(raw: unknown, options: DeserializeOptions = {
           }))
           .filter((l) => l.target.length > 0 && l.points.length > 0)
       : undefined;
+  let drumPrograms: DrumProgramSlot[] | undefined;
+  let activeProgramId: string | undefined;
+  if (raw.drumPrograms !== undefined && !Array.isArray(raw.drumPrograms)) {
+    warnings.push('drumPrograms malformed; ignored.');
+  }
+  if (Array.isArray(raw.drumPrograms)) {
+    const slots: DrumProgramSlot[] = [];
+    const slotIds = new Set<string>();
+    for (const [idx, slot] of (raw.drumPrograms as unknown[]).entries()) {
+      if (!isObject(slot) || typeof slot.id !== 'string' || !slot.id || slotIds.has(slot.id)) {
+        warnings.push(`drumPrograms[${idx}] is invalid or duplicate; dropped.`);
+        continue;
+      }
+      slotIds.add(slot.id);
+      const fallbackName = `Program ${slots.length + 1}`;
+      const slotRefs = programRefsById.get(slot.id);
+      slots.push({
+        id: slot.id,
+        name: str(slot.name, fallbackName, 60) || fallbackName,
+        padBanks: deserializePadBanks(isObject(slot.padBanks) ? slot.padBanks : {}, warnings),
+        ...(slotRefs ? { padAudioRefs: slotRefs } : {}),
+      });
+    }
+    if (slots.length > 0) {
+      drumPrograms = slots;
+      if (slots.some((s) => s.id === raw.activeProgramId)) {
+        activeProgramId = raw.activeProgramId as string;
+      } else {
+        warnings.push('activeProgramId missing or unknown; using the first drum program.');
+        activeProgramId = slots[0].id;
+      }
+    }
+  }
+  if (raw.submixMix !== undefined && !isObject(raw.submixMix)) warnings.push('submixMix malformed; ignored.');
+  const submixMix = sanitizeSubmixMix(raw.submixMix);
   const resolvedVersion: 1 | 2 =
     version === 2 || flowArrangement || takes || timelineSession || (automationLanes && automationLanes.length > 0)
       ? 2
@@ -1082,6 +1290,8 @@ export function deserializeProject(raw: unknown, options: DeserializeOptions = {
       ...(takes ? { takes } : {}),
       ...(timelineSession ? { timelineSession } : {}),
       ...(automationLanes && automationLanes.length > 0 ? { automationLanes } : {}),
+      ...(drumPrograms ? { drumPrograms, activeProgramId } : {}),
+      ...(submixMix ? { submixMix } : {}),
     },
   };
 }
@@ -1250,6 +1460,7 @@ export async function saveProjectToStorage(
   try {
     doc = serializeProject(input, { includeAudio: false });
     sources = collectPadAudio(input.padBanks, input.padAudio).sources;
+    collectProgramAudioRefs(input.drumPrograms, input.programAudio, sources);
     if (input.timelineAudio) {
       for (const audioId of collectReferencedTimelineAudioIds(input.timelineSession)) {
         const decoded = input.timelineAudio[audioId];
@@ -1359,6 +1570,14 @@ export async function loadProjectFromStorage(options: StorageOptions = {}): Prom
               if (typeof id === 'string' && id) ids.add(id);
             }
           }
+          if (Array.isArray(doc.drumPrograms)) {
+            for (const slot of doc.drumPrograms as unknown[]) {
+              if (!isObject(slot) || !isObject(slot.padAudioRefs)) continue;
+              for (const id of Object.values(slot.padAudioRefs)) {
+                if (typeof id === 'string' && id) ids.add(id);
+              }
+            }
+          }
           if (isObject(doc.timelineSession)) {
             for (const id of collectReferencedTimelineAudioIds(doc.timelineSession as unknown as TimelineSession)) {
               ids.add(id);
@@ -1390,6 +1609,7 @@ export async function loadProjectFromStorage(options: StorageOptions = {}): Prom
     const warnings = [...corrupt.map((id) => `stored audio "${id}" is corrupt; ignored.`), ...parsed.warnings];
     const used = new Set<string>([
       ...Object.values(parsed.project.padAudioRefs),
+      ...(parsed.project.drumPrograms ?? []).flatMap((s) => Object.values(s.padAudioRefs ?? {})),
       ...collectReferencedTimelineAudioIds(parsed.project.timelineSession),
     ]);
     const usedAudio: Record<string, DecodedAudio> = {};

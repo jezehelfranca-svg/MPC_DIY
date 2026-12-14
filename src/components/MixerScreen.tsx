@@ -1,6 +1,6 @@
 import React from 'react';
 import { Activity, Trash2, Volume2, VolumeX } from 'lucide-react';
-import type { PadBankId, PadConfig } from '../engine/sequencerLogic';
+import type { PadBankId, PadConfig, PadSubmixId } from '../engine/sequencerLogic';
 import type { TimelineTrack } from '../engine/timeline';
 import type { AutomationLane, AutomationMode } from '../engine/automation';
 
@@ -29,7 +29,20 @@ interface MixerScreenProps {
   onAutomationModeChange?: (mode: AutomationMode) => void;
   automationLanes?: AutomationLane[];
   onClearAutomationLane?: (target: string) => void;
+  /** Epic 5: Submix 1 / Submix 2 buses (render only when `onSubmixVolumeChange` is provided). */
+  sub1Volume?: number;
+  sub2Volume?: number;
+  sub1Muted?: boolean;
+  sub2Muted?: boolean;
+  onSubmixVolumeChange?: (id: 'sub1' | 'sub2', v: number) => void;
+  onToggleSubmixMute?: (id: 'sub1' | 'sub2') => void;
 }
+
+const PAD_SUBMIX_OPTIONS: { id: PadSubmixId; label: string; title: string }[] = [
+  { id: 'drum', label: 'DRM', title: 'Drum Bus' },
+  { id: 'sub1', label: 'S1', title: 'Submix 1' },
+  { id: 'sub2', label: 'S2', title: 'Submix 2' },
+];
 
 export const MixerScreen: React.FC<MixerScreenProps> = ({
   activeBank,
@@ -55,6 +68,12 @@ export const MixerScreen: React.FC<MixerScreenProps> = ({
   onAutomationModeChange,
   automationLanes = [],
   onClearAutomationLane,
+  sub1Volume = 1,
+  sub2Volume = 1,
+  sub1Muted = false,
+  sub2Muted = false,
+  onSubmixVolumeChange,
+  onToggleSubmixMute,
 }) => {
   const anySolo = timelineTracks.some((t) => t.solo);
 
@@ -395,10 +414,62 @@ export const MixerScreen: React.FC<MixerScreenProps> = ({
         </div>
       </div>
 
+      {/* Epic 5: Submix buses (feed master directly, bypassing the Sampler Bus) */}
+      {onSubmixVolumeChange && (
+        <div data-testid="mixer-submix-buses" className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+          {(
+            [
+              { id: 'sub1', label: 'Submix 1', volume: sub1Volume, muted: sub1Muted },
+              { id: 'sub2', label: 'Submix 2', volume: sub2Volume, muted: sub2Muted },
+            ] as const
+          ).map((bus) => (
+            <div key={bus.id} className="bg-[#0d1018] border border-[#202636] rounded-md p-2.5">
+              <div className="flex items-center justify-between mb-1.5">
+                <label htmlFor={`mix-${bus.id}`} className="text-xs font-semibold text-[#e2e8f0]">
+                  {bus.label}
+                </label>
+                <div className="flex items-center gap-2">
+                  <span className="font-mono text-xs text-amber-300 tabular-nums">
+                    {Math.round(bus.volume * 100)}%
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => onToggleSubmixMute?.(bus.id)}
+                    disabled={!onToggleSubmixMute}
+                    aria-label={bus.muted ? `Unmute ${bus.label}` : `Mute ${bus.label}`}
+                    aria-pressed={bus.muted}
+                    className={`p-1 rounded cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed ${
+                      bus.muted ? 'bg-rose-600 text-white' : 'bg-[#1a202d] text-[#9aa5ba] hover:text-white'
+                    }`}
+                  >
+                    {bus.muted ? <VolumeX className="w-3.5 h-3.5" /> : <Volume2 className="w-3.5 h-3.5" />}
+                  </button>
+                </div>
+              </div>
+              <input
+                id={`mix-${bus.id}`}
+                type="range"
+                min={0}
+                max={1.2}
+                step={0.02}
+                value={bus.volume}
+                onChange={(e) => onSubmixVolumeChange(bus.id, Number(e.target.value))}
+                className="studio-slider w-full"
+              />
+            </div>
+          ))}
+        </div>
+      )}
+
       {/* Bank Pads Strip Table */}
       <div className="flex-1 overflow-y-auto max-h-[160px] rounded-md border border-[#1f2533] bg-[#0a0d14] divide-y divide-[#171c28]">
         {pads.map((pad) => (
-          <div key={pad.id} className="grid grid-cols-[64px_1fr_110px_54px] items-center gap-2 px-3 py-1.5 text-xs">
+          <div
+            key={pad.id}
+            className={`grid ${
+              onSubmixVolumeChange ? 'grid-cols-[64px_1fr_110px_96px_54px]' : 'grid-cols-[64px_1fr_110px_54px]'
+            } items-center gap-2 px-3 py-1.5 text-xs`}
+          >
             <span className="font-mono text-[11px] text-[#8f9bb0]">{pad.id}</span>
             <span className="text-[#dce2ee] truncate">{pad.name}</span>
             <input
@@ -411,6 +482,28 @@ export const MixerScreen: React.FC<MixerScreenProps> = ({
               onChange={(e) => onUpdatePad(pad.id, { gain: Number(e.target.value) })}
               className="studio-slider w-full"
             />
+            {onSubmixVolumeChange && (
+              <div role="group" aria-label={`${pad.id} submix`} className="flex items-center gap-0.5">
+                {PAD_SUBMIX_OPTIONS.map((opt) => {
+                  const active = (pad.submix ?? 'drum') === opt.id;
+                  return (
+                    <button
+                      key={opt.id}
+                      type="button"
+                      title={opt.title}
+                      aria-label={`${pad.id} route to ${opt.title}`}
+                      aria-pressed={active}
+                      onClick={() => onUpdatePad(pad.id, { submix: opt.id })}
+                      className={`px-1.5 py-0.5 rounded font-mono text-[10px] font-semibold cursor-pointer ${
+                        active ? 'bg-violet-600 text-white' : 'bg-[#1a202d] text-[#9aa5ba] hover:text-white'
+                      }`}
+                    >
+                      {opt.label}
+                    </button>
+                  );
+                })}
+              </div>
+            )}
             <button
               type="button"
               onClick={() => onUpdatePad(pad.id, { muted: !pad.muted })}
