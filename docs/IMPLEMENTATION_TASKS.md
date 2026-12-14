@@ -1,0 +1,68 @@
+# MPC_DIY (MPC Key Studio) — Implementation Tasks
+
+Roadmap for adding multi-channel audio I/O, modular community FX plugins, multimodal AI video-to-kit sampling, and optional standalone Raspberry Pi USB-C switching to **MPC_DIY**.
+
+## Epic 1: Multi-Channel DAW Routing, Computer Audio Sampling & Host Polish
+
+### Task 1.1 — Discrete Multi-Channel Audio Engine (`src/engine/audioEngine.ts`)
+- [ ] Configure `AudioContext.destination` in `MpcAudioEngine.init()` for discrete multi-channel output (`channelCountMode = 'explicit'`, `channelInterpretation = 'discrete'`, `channelCount = Math.min(26, ctx.destination.maxChannelCount)`).
+- [ ] Create a `ChannelMergerNode(ctx, channelCount)` feeding `ctx.destination` and route the final stereo master (`masterGain` chain) via `ChannelSplitterNode(2)` to channels `1–2` (`0`, `1`).
+- [ ] Add per-track output routing post-fader/post-pan (after each track's `StereoPannerNode`) into selectable mono (`ch3`–`ch26`) or stereo-pair (`ch3-4`–`ch25-26`) inputs on the merger, with an option to remove routed tracks from `masterGain`.
+- [ ] Add output device selection via `ctx.setSinkId(deviceId)` and `navigator.mediaDevices.enumerateDevices()` for multi-channel virtual loopback drivers (BlackHole 64ch, VB-Matrix, PipeWire) or hardware interfaces.
+
+### Task 1.2 — Mixer I/O View (`src/components/MixerScreen.tsx`)
+- [ ] Add an `I/O` tab/toggle to the Mixer screen showing an `AUDIO OUT` selector on every track channel strip (`Main 1-2`, `USB 3 (mono)` … `USB 25-26`).
+- [ ] Display active output channel assignments and total active output channels in Settings (`Off`, `Main mix (1-2)`, `Main + tracks`).
+
+### Task 1.3 — Sample from Computer / USB Audio (`src/engine/audioEngine.ts`)
+- [ ] Extend `startRecordingToPad(source)` with two new sources alongside `'mic'` and `'resample'`:
+  - `'system'`: capture desktop/browser-tab audio using `navigator.mediaDevices.getDisplayMedia({ audio: true, video: true })` (discarding the video track).
+  - `'usb'`: capture raw stereo audio from a chosen input `deviceId` using `getUserMedia` with `echoCancellation: false`, `noiseSuppression: false`, and `autoGainControl: false`.
+- [ ] Expose the source selector (`Mic`, `Resample`, `System/USB`) in the Sampler recording UI.
+
+### Task 1.4 — USB MIDI Filtering, Program Change & USB Drive Browser
+- [ ] Add `MIDI in` port filtering (`All ports` vs. specific port) and `MIDI in channel` (`All` or `1–16`) in Settings and apply them in `src/engine/midi/router.ts`.
+- [ ] Handle MIDI Program Change (`0xC0`) messages in `src/engine/midi/router.ts` to switch drum kits or synth patches.
+- [ ] Add a local/USB drive sample browser using the File System Access API (`window.showDirectoryPicker()`) wired into `decodeAudioFileToPad`.
+
+## Epic 2: Per-Pad FX Routing & Modular Community FX Plugins (`AudioWorklet`)
+
+### Task 2.1 — Selective Per-Pad FX Bus (`src/engine/audioEngine.ts`, FX UI)
+- [ ] Insert a dedicated `padFxBus` before `masterGain` so drum/sample pads can route through FX independently of `synthBus`.
+- [ ] Add a per-pad `fxEnabled` flag and an `All Pads` / `Selected Pads` toggle on the FX screen so users can process specific sample-chop pads while keeping drums dry.
+
+### Task 2.2 — Modular FX Plugin Registry (`src/engine/fx/`)
+- [ ] Define a standard `MpcFxPlugin` interface (`id`, `name`, `author`, `workletUrl`, `bypass`, `primaryParams[3]`, `shiftParams[3]`) mapped directly to hardware knobs K1–K8 (`CC20–27`) in `src/engine/midi/profiles.ts`.
+- [ ] Build a plugin loader in `src/engine/fx/pluginRegistry.ts` supporting built-in plugins and user-imported `.js` `AudioWorkletProcessor` files.
+
+### Task 2.3 — `Bitbratz` Multi-FX Plugin (`public/worklets/bitbratz-processor.js`)
+- [ ] Implement sample-rate decimation (`SmpRate`), bit-depth quantization (`Bits`), and dry/wet (`Mix`) on the 3 primary knobs.
+- [ ] Implement resonant ladder low-pass (`Filter`), transient-triggered circular-buffer repeat (`Stutter`), and a tempo-synced 6-step modulation sequencer (`Seq`) on the 3 Shift knobs.
+
+### Task 2.4 — `GenLoss` Tape Degradation Plugin (`public/worklets/genloss-processor.js`)
+- [ ] Implement slow drift LFO fractional delay (`Wow`), soft-clipping tape saturation (`Saturate`), and output level (`Volume`) on the 3 primary knobs.
+- [ ] Implement fast jitter LFO (`Flutter`), stochastic gain/LP signal dropouts (`Failure`), and 12 preset EQ/bandpass curves (`Model`: `4-Track`, Cassette, VHS, Dictaphone, Reel-to-Reel, etc.) on the 3 Shift knobs.
+
+## Epic 3: Multimodal AI Sampling, Mixing & MIDI (`server.ts` + `@google/genai`)
+
+### Task 3.1 — "Any Video → 16-Pad Beat Kit" (`POST /api/ai/video-to-kit`)
+- [ ] Add a Video/Camera import flow supporting `.mp4`/`.mov` file drop and live capture via `getUserMedia({ video: true, audio: true })`.
+- [ ] Create `POST /api/ai/video-to-kit` in `server.ts` using `@google/genai` to analyze video+audio and return structured JSON for up to 16 pads: `{ startMs, endMs, label, role, pitchSemitones, decayMs, cutoffHz }` plus a starter 16-step beat pattern.
+- [ ] Slice the decoded video audio buffer onto the 16 pads, capture each slice's timestamp frame onto a `<canvas>` as the pad's thumbnail image, apply per-pad shaping parameters, and optionally load the starter sequence.
+
+### Task 3.2 — AI Mix & Automation Coach (`POST /api/ai/mix-assist`)
+- [ ] Bounce a 4–8 bar loop (or per-bus stems for `drumBus` and `synthBus`) and send it to `POST /api/ai/mix-assist` in `server.ts`.
+- [ ] Return structured JSON for per-track Gain, Pan, 3-band EQ, and phrase-level `AutomationLane` ducking/balance curves, and apply them in `MixerScreen.tsx` with one-click A/B compare and Undo.
+
+### Task 3.3 — Audio-to-MIDI Extraction (`POST /api/ai/audio-to-midi`)
+- [ ] Add an "Extract MIDI" action on any pad or recorded audio clip that sends the WAV buffer to `POST /api/ai/audio-to-midi`.
+- [ ] Convert returned `{ pitch, startBeat, duration, velocity }` note events into a new synth or keygroup timeline track.
+
+## Epic 4 (Optional Hardware Build): Raspberry Pi USB-C Device / Host Mode
+
+### Task 4.1 — Linux USB Gadget & Role-Switch Script (`scripts/usb-mode.sh`)
+- [ ] Implement `device` mode using Linux `configfs` (`libcomposite`) combining `f_uac2` (26-channel UAC2 audio) and `f_midi` bound to `/sys/class/udc`.
+- [ ] Implement `host` mode to unbind the gadget and switch `/sys/class/usb_role/.../role` (or `dwc2`) to `host` for USB keyboards, flash drives, and audio interfaces.
+
+### Task 4.2 — Hardware Mode Toggle (`POST /api/system/usb-mode`)
+- [ ] Add `POST /api/system/usb-mode` in `server.ts` to invoke `scripts/usb-mode.sh` and wire it to a `USB mode` setting (`Device (computer/iPad)` / `Host (keys, drives, audio)`) in the React Settings screen.

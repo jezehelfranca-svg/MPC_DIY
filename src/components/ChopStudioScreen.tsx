@@ -52,6 +52,7 @@ import {
   useChopStore,
   type PoolEntry,
 } from '../engine/chop/chopStore';
+import { bankForSliceCount } from '../engine/chop/programBridge';
 import { ChopWaveform } from './ChopWaveform';
 import { ChopArrangeStrip } from './ChopArrangeStrip';
 
@@ -63,6 +64,10 @@ export interface ProgramRequest {
   attackMs: number;
   releaseMs: number;
   assignToTrack: boolean;
+  /** Pad choke group, 0 = off, 1..4 (default 3). */
+  chokeGroup?: number;
+  /** Crop the sample to its trim region before building the program. */
+  autoCrop?: boolean;
 }
 
 export interface ChopStudioScreenProps {
@@ -220,6 +225,8 @@ export const ChopStudioScreen: React.FC<ChopStudioScreenProps> = ({
   const [attackMs, setAttackMs] = useState(2);
   const [releaseMs, setReleaseMs] = useState(3);
   const [assign, setAssign] = useState(true);
+  const [chokeGroup, setChokeGroup] = useState(3);
+  const [autoCrop, setAutoCrop] = useState(true);
 
   const safe = useCallback(<T,>(fn: () => T): T | null => {
     try {
@@ -486,10 +493,12 @@ export const ChopStudioScreen: React.FC<ChopStudioScreenProps> = ({
       sample: entry.sample,
       slices: entry.slices,
       name: entry.sample.name,
-      startBank: 'C',
+      startBank,
       attackMs: 2,
       releaseMs: 3,
       assignToTrack: true,
+      chokeGroup,
+      autoCrop,
       ...over,
     };
   };
@@ -508,12 +517,15 @@ export const ChopStudioScreen: React.FC<ChopStudioScreenProps> = ({
       attackMs,
       releaseMs,
       assignToTrack: assign,
+      chokeGroup,
+      autoCrop,
     });
     if (!req) return;
     setModalOpen(false);
     onCreateProgram(req);
   };
 
+  const effectiveBank = bankForSliceCount(slices.length, startBank);
   const bankIdx = BANKS.indexOf(startBank);
   const padCount = Math.min(slices.length, MAX_PROGRAM_PADS - bankIdx * 16);
   const lastPad = bankIdx * 16 + Math.max(0, padCount) - 1;
@@ -570,7 +582,7 @@ export const ChopStudioScreen: React.FC<ChopStudioScreenProps> = ({
 
   const sendArrangement = () => {
     if (!entry) return;
-    const req = makeRequest();
+    const req = makeRequest({ startBank, chokeGroup, autoCrop });
     if (!req) return;
     onSendArrangement({ ...req, slots: entry.arrangement, stepsPerSlot: entry.stepsPerSlot });
   };
@@ -686,6 +698,10 @@ export const ChopStudioScreen: React.FC<ChopStudioScreenProps> = ({
               </div>
             );
           })}
+          <p className="mt-auto pt-1 text-[10px] text-[#7d889e]">
+            Pool samples &amp; slice markers are kept in memory only until you convert (Do It / Send to Sequencer) and
+            Save .mpc.json.
+          </p>
         </div>
       </aside>
 
@@ -698,6 +714,32 @@ export const ChopStudioScreen: React.FC<ChopStudioScreenProps> = ({
           </div>
         ) : (
           <>
+            {sample.totalFrames / sample.sampleRate > 60 && (
+              <div
+                className="flex flex-wrap items-center gap-2 rounded border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-xs text-amber-200"
+                role="status"
+              >
+                <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
+                <span className="flex-1 min-w-[12rem]">
+                  Large sample ({fmtTime(sample.totalFrames / sample.sampleRate)}). Long audio uses a lot of RAM and
+                  makes project saves heavy — consider cropping to the part you need.
+                </span>
+                <button
+                  type="button"
+                  className={btn}
+                  disabled={disabled || (sample.trimStartFrame === 0 && sample.trimEndFrame === sample.totalFrames)}
+                  title={
+                    sample.trimStartFrame === 0 && sample.trimEndFrame === sample.totalFrames
+                      ? 'Select a trim region first, then crop to it'
+                      : 'Crop the sample to the current trim selection'
+                  }
+                  onClick={() => runOp('Crop', { type: 'crop' })}
+                >
+                  <Crop className="w-3 h-3" />
+                  Crop to Selection
+                </button>
+              </div>
+            )}
             <div className={`${panel} flex flex-wrap items-center gap-2`}>
               <span className="text-sm font-bold truncate max-w-[14rem]">{sample.name}</span>
               <div className="flex rounded overflow-hidden border border-[#2a3348]" role="tablist" aria-label="Edit mode">
@@ -1133,6 +1175,29 @@ export const ChopStudioScreen: React.FC<ChopStudioScreenProps> = ({
               </div>
             )}
 
+            <div className="flex items-center justify-end gap-2 text-xs text-[#9aa5ba]">
+              <label className="flex items-center gap-1">
+                <span>Target bank</span>
+                <select
+                  aria-label="Target bank"
+                  className={inputCls}
+                  value={startBank}
+                  onChange={(e) => setStartBank(e.target.value as 'A' | 'B' | 'C' | 'D')}
+                >
+                  {BANKS.map((b) => (
+                    <option key={b} value={b}>
+                      {b}
+                    </option>
+                  ))}
+                </select>
+              </label>
+              {effectiveBank !== startBank && (
+                <span className="text-amber-400" role="status">
+                  → writes {effectiveBank} ({slices.length} slices need {Math.ceil(slices.length / 16)} banks)
+                </span>
+              )}
+            </div>
+
             <ChopArrangeStrip
               sliceCount={slices.length}
               slots={entry.arrangement}
@@ -1202,6 +1267,27 @@ export const ChopStudioScreen: React.FC<ChopStudioScreenProps> = ({
               <NumField label="Attack (ms)" value={attackMs} onChange={setAttackMs} min={0} max={1000} step={1} />
               <NumField label="Release (ms)" value={releaseMs} onChange={setReleaseMs} min={0} max={5000} step={1} />
             </div>
+            <label className={labelCls}>
+              <span>Choke group</span>
+              <select
+                className={inputCls}
+                aria-label="Choke group"
+                value={chokeGroup}
+                onChange={(e) => setChokeGroup(Number(e.target.value))}
+              >
+                <option value={0}>Off</option>
+                <option value={1}>CHK1</option>
+                <option value={2}>CHK2</option>
+                <option value={3}>CHK3</option>
+                <option value={4}>CHK4</option>
+              </select>
+            </label>
+            {(sample.trimStartFrame > 0 || sample.trimEndFrame < sample.totalFrames) && (
+              <label className={labelCls}>
+                <input type="checkbox" checked={autoCrop} onChange={(e) => setAutoCrop(e.target.checked)} />
+                <span>Auto-crop to trim region</span>
+              </label>
+            )}
             <label className={labelCls}>
               <input type="checkbox" checked={assign} onChange={(e) => setAssign(e.target.checked)} />
               <span>Assign to a sequencer track</span>

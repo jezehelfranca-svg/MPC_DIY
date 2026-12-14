@@ -4,8 +4,10 @@ import {
   CHORD_RHYTHMS,
   CHORD_RHYTHM_CATEGORIES,
   generateChordEvents,
+  generateChordEventsFromPattern,
   getChordRhythm,
 } from './chordRhythms';
+import type { ImportedPattern } from './patternManifest';
 import { WAIVOPS_CHORD_RHYTHMS } from './waivopsRhythms';
 import { writeMidiFile } from './midiFile';
 import * as harmony from './index';
@@ -94,4 +96,111 @@ test('getChordRhythm falls back cleanly and rhythms export valid MIDI bytes', ()
   });
   assert.ok(bytes.length > 64);
   assert.equal(String.fromCharCode(...bytes.slice(0, 4)), 'MThd');
+});
+
+const CHORD_MASK: ImportedPattern = {
+  id: 'imported-chords-test',
+  name: 'Imported Chords Test',
+  part: 'chords',
+  genre: 'test',
+  meter: [4, 4],
+  loopBeats: 4,
+  events: [
+    { beat: 0, duration: 0.5, velocity: 0.8, chord: true },
+    { beat: 1.75, duration: 0.5, velocity: 0.6, chord: true },
+    { beat: 2.5, duration: 5, velocity: 0.7, chord: true },
+  ],
+  source: {
+    dataset: 'Unit Test',
+    url: 'https://example.com',
+    version: '1',
+    item: 'x.mid',
+    license: 'CC BY 4.0',
+    attribution: 'test',
+    changes: 'none',
+  },
+};
+
+test('generateChordEventsFromPattern stays bounded for a tiny dense loop over long beats', () => {
+  const dense: ImportedPattern = {
+    ...CHORD_MASK,
+    loopBeats: 0.01,
+    events: [
+      { beat: 0, duration: 0.05, velocity: 0.8, chord: true },
+      { beat: 0.005, duration: 0.05, velocity: 0.7, chord: true },
+    ],
+  };
+  const notes = generateChordEventsFromPattern([[60, 64, 67]], [1000], dense);
+  assert.ok(notes.length > 0);
+  assert.ok(notes.length <= 4096);
+  // Pathologically tiny loop must also return promptly with bounded output.
+  const tiny = generateChordEventsFromPattern([[60, 64, 67]], [1000], { ...dense, loopBeats: 1e-9, events: [{ beat: 0, duration: 0.05, velocity: 0.8, chord: true }] });
+  assert.ok(tiny.length <= 4096);
+});
+
+test('generateChordEventsFromPattern applies the imported mask, tiles the loop and clamps durations', () => {
+  const voiced = SAMPLE_VOICED.slice(0, 2);
+  const notes = generateChordEventsFromPattern(voiced, [4, 4], CHORD_MASK);
+  const times = [...new Set(notes.map((n) => n.time))];
+  assert.deepEqual(times, [0, 1.75, 2.5, 4, 5.75, 6.5]);
+  assert.equal(notes.length, 6 * 4);
+  for (const n of notes) {
+    const slotEnd = n.time < 4 ? 4 : 8;
+    assert.ok(n.time + n.duration <= slotEnd + 1e-9);
+  }
+  const long = notes.find((n) => n.time === 2.5)!;
+  assert.ok(long.duration <= 1.5 + 1e-9);
+});
+
+test('generateChordEventsFromPattern matches generateChordEvents for an equivalent built-in rhythm', () => {
+  const builtin = getChordRhythm('charlestonComp');
+  const asPattern: ImportedPattern = {
+    ...CHORD_MASK,
+    loopBeats: builtin.loopBeats,
+    events: builtin.hits.map(([beat, duration, velocity]) => ({ beat, duration, velocity, chord: true as const })),
+  };
+  assert.deepEqual(
+    generateChordEventsFromPattern(SAMPLE_VOICED, [4, 4, 4, 4], asPattern, { swing: 0.2 }),
+    generateChordEvents(SAMPLE_VOICED, [4, 4, 4, 4], 'charlestonComp', { swing: 0.2 }),
+  );
+});
+
+test('generateChordEventsFromPattern swings odd-16th hits only', () => {
+  const pattern: ImportedPattern = {
+    ...CHORD_MASK,
+    events: [
+      { beat: 0, duration: 0.2, velocity: 0.8, chord: true },
+      { beat: 0.25, duration: 0.2, velocity: 0.8, chord: true },
+    ],
+  };
+  const straight = generateChordEventsFromPattern([[60]], [4], pattern, { swing: 0 });
+  const swung = generateChordEventsFromPattern([[60]], [4], pattern, { swing: 0.4 });
+  assert.deepEqual(straight.map((n) => n.time), [0, 0.25]);
+  assert.equal(swung[0].time, 0);
+  assert.ok(Math.abs(swung[1].time - 0.35) < 1e-9);
+});
+
+test('generateChordEventsFromPattern falls back to sustained chords for empty, invalid or non-chord patterns', () => {
+  const voiced = SAMPLE_VOICED.slice(0, 2);
+  const sustain = generateChordEvents(voiced, [4, 4], 'sustain');
+  assert.ok(sustain.length > 0);
+  assert.deepEqual(generateChordEventsFromPattern(voiced, [4, 4], { ...CHORD_MASK, events: [] }), sustain);
+  assert.deepEqual(generateChordEventsFromPattern(voiced, [4, 4], { ...CHORD_MASK, loopBeats: 0 }), sustain);
+  assert.deepEqual(generateChordEventsFromPattern(voiced, [4, 4], { ...CHORD_MASK, part: 'drums' }), sustain);
+  assert.deepEqual(generateChordEventsFromPattern([], [], CHORD_MASK), []);
+});
+
+test('generateChordEventsFromPattern never leaves a chord slot silent', () => {
+  const sparse: ImportedPattern = {
+    ...CHORD_MASK,
+    loopBeats: 8,
+    events: [{ beat: 6, duration: 1, velocity: 0.7, chord: true }],
+  };
+  const notes = generateChordEventsFromPattern([[60, 64], [62, 65]], [2, 2], sparse);
+  assert.deepEqual([...new Set(notes.map((n) => n.time))], [0, 2]);
+});
+
+test('imported-pattern helpers are exported from the harmony barrel', () => {
+  assert.equal(harmony.generateChordEventsFromPattern, generateChordEventsFromPattern);
+  assert.equal(typeof harmony.renderImportedDrumPattern, 'function');
 });

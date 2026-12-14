@@ -30,6 +30,7 @@ import {
   arrangementToSequences,
   bankForSliceCount,
   clipSlicesToSlot,
+  cropSampleToTrimWithSlices,
   programToPadPatches,
 } from './engine/chop/programBridge';
 import type { ArrangeSlot } from './engine/chop/arrangement';
@@ -5332,23 +5333,29 @@ export default function App() {
   const applyChopProgram = useCallback(
     (req: ProgramRequest) => {
       ensureAudioReady();
-      const buffer = sampleToAudioBuffer(req.sample);
+      const trimmed = req.sample.trimStartFrame > 0 || req.sample.trimEndFrame < req.sample.totalFrames;
+      const { sample: progSample, slices: progSlices } =
+        req.autoCrop && trimmed ? cropSampleToTrimWithSlices(req.sample, req.slices) : { sample: req.sample, slices: req.slices };
+      const buffer = sampleToAudioBuffer(progSample);
       if (!buffer) {
         notify('Audio is not ready yet. Tap any pad once, then try again.', 'error');
         return null;
       }
-      const program = slicesToDrumProgram(req.sample, req.slices, {
+      const program = slicesToDrumProgram(progSample, progSlices, {
         name: req.name,
         attackMs: req.attackMs,
         releaseMs: req.releaseMs,
       });
-      const patches = programToPadPatches(req.sample, program, req.startBank);
+      const patches = programToPadPatches(progSample, program, req.startBank, { chokeGroup: req.chokeGroup });
       if (patches.length === 0) {
         notify('No slices to convert.', 'error');
         return null;
       }
       const byId = new Map(patches.map((p) => [p.padId, p.patch]));
-      patches.forEach((p) => mpcAudio.setPadBuffer(p.padId, buffer));
+      patches.forEach((p) => {
+        mpcAudio.stopPadVoices(p.padId);
+        mpcAudio.setPadBuffer(p.padId, buffer);
+      });
       const nextBanks = { ...padBanksRef.current };
       (Object.keys(nextBanks) as PadBankId[]).forEach((bank) => {
         if (!patches.some((p) => p.bank === bank)) return;

@@ -6,7 +6,9 @@
 import type { PadBankId, PadConfig, SequencePattern, SequenceTrack } from '../sequencerLogic';
 import type { ArrangeSlot } from './arrangement';
 import { programPadId } from './drumProgram';
-import type { AudioSample, DrumProgram } from './types';
+import { normalizeMarkers } from './markers';
+import { cropToTrim } from './regionDsp';
+import type { AudioSample, DrumProgram, SliceMarker } from './types';
 
 const PALETTE: PadConfig['color'][] = ['rose', 'amber', 'sky', 'emerald', 'violet'];
 
@@ -16,8 +18,30 @@ export interface ProgramPadPatch {
   patch: Partial<PadConfig>;
 }
 
+/**
+ * Crops a sample to its trim region and shifts the slice markers to match.
+ * Untrimmed samples are returned unchanged (same references).
+ */
+export function cropSampleToTrimWithSlices(
+  sample: AudioSample,
+  slices: SliceMarker[]
+): { sample: AudioSample; slices: SliceMarker[] } {
+  if (sample.trimStartFrame === 0 && sample.trimEndFrame === sample.totalFrames) return { sample, slices };
+  const cropped = cropToTrim(sample);
+  const shift = sample.trimStartFrame;
+  const shifted = slices.map((s) => ({ ...s, startFrame: s.startFrame - shift, endFrame: s.endFrame - shift }));
+  return { sample: cropped, slices: normalizeMarkers(shifted, 0, cropped.totalFrames) };
+}
+
 /** Pad patches for each program pad (pads past bank D are dropped). */
-export function programToPadPatches(sample: AudioSample, program: DrumProgram, startBank: PadBankId): ProgramPadPatch[] {
+export function programToPadPatches(
+  sample: AudioSample,
+  program: DrumProgram,
+  startBank: PadBankId,
+  opts?: { chokeGroup?: number }
+): ProgramPadPatch[] {
+  const rawChoke = opts?.chokeGroup ?? 3;
+  const chokeGroup = Number.isFinite(rawChoke) ? Math.max(0, Math.min(4, Math.round(rawChoke))) : 3;
   const total = Math.max(1, sample.totalFrames);
   const out: ProgramPadPatch[] = [];
   for (const pa of program.pads) {
@@ -44,7 +68,7 @@ export function programToPadPatches(sample: AudioSample, program: DrumProgram, s
         tune: 0,
         fineTune: 0,
         triggerMode: 'oneshot',
-        chokeGroup: 3,
+        chokeGroup,
         muted: false,
         color: PALETTE[pa.padIndex % PALETTE.length],
       },

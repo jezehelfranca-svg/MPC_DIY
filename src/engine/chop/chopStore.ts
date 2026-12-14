@@ -18,6 +18,24 @@ export interface ChopState {
 }
 
 const MAX_UNDO = 10;
+export const MAX_UNDO_BYTES = 256 * 1024 * 1024;
+
+/** Approximate heap bytes held by a sample's Float32 channel data. */
+export function estimateSampleBytes(sample: AudioSample): number {
+  return sample.channels.length * sample.totalFrames * 4;
+}
+
+/** Keeps at most MAX_UNDO entries within MAX_UNDO_BYTES, always retaining the newest one. */
+function capUndo(undo: AudioSample[]): AudioSample[] {
+  let out = undo.slice(-MAX_UNDO);
+  let bytes = out.reduce((n, s) => n + estimateSampleBytes(s), 0);
+  while (out.length > 1 && bytes > MAX_UNDO_BYTES) {
+    bytes -= estimateSampleBytes(out[0]);
+    out = out.slice(1);
+  }
+  return out;
+}
+
 let state: ChopState = { pool: [], selectedId: null };
 const listeners = new Set<() => void>();
 
@@ -101,7 +119,7 @@ export function commitSampleEdit(id: string, next: AudioSample, opts?: { pushUnd
     const prev = e.sample;
     const lengthChanged = prev.totalFrames !== next.totalFrames;
     const slices = lengthChanged ? fullSlice(next) : renormalize(e.slices, next);
-    const undo = push ? [...e.undo, prev].slice(-MAX_UNDO) : e.undo;
+    const undo = push ? capUndo([...e.undo, prev]) : e.undo;
     return {
       ...e,
       sample: next,

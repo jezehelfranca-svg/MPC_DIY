@@ -1,6 +1,8 @@
 /** Harmony Lab: drum groove generator. Pure and seeded. */
 import type { NoteEvent } from './types';
 import { createRng } from './random';
+import { applySwingToBeat } from './chordRhythms';
+import type { ImportedPattern } from './patternManifest';
 import {
   MAGENTA_GROOVES,
   MAGENTA_GROOVE_BY_ID,
@@ -692,5 +694,64 @@ export function generateDrums(
       velocity: Math.min(1, velocity),
     });
   }
+  return applyHatChokeAndCollisions(notes, loopBeats);
+}
+
+/** Hard cap on notes emitted by renderImportedDrumPattern, guaranteeing O(cap) time/memory on degenerate loops. */
+const MAX_RENDERED_DRUM_NOTES = 4096;
+
+export interface RenderImportedDrumOptions {
+  /** Swing (0..0.5) applied only to hits seated on an odd 16th grid position; off-grid microtiming is preserved. */
+  swing?: number;
+  /** Include the rim/percussion lane (default true). */
+  perc?: boolean;
+}
+
+/**
+ * Renders an imported drum ImportedPattern (part === 'drums') across [0, loopBeats), tiling the pattern's own loop.
+ * Maps lanes through DRUM_MIDI, drops rim hits when `perc === false`, and resolves hat collisions/choke exactly
+ * like built-in grooves. Returns [] for non-drum patterns or invalid loop lengths.
+ */
+export function renderImportedDrumPattern(
+  pattern: ImportedPattern,
+  loopBeats: number,
+  options: RenderImportedDrumOptions = {},
+): NoteEvent[] {
+  if (pattern.part !== 'drums') return [];
+  if (!(loopBeats > 0) || !Number.isFinite(loopBeats)) return [];
+  if (!(pattern.loopBeats > 0) || !Number.isFinite(pattern.loopBeats)) return [];
+  const perc = options.perc !== false;
+  const swing = Math.min(0.5, Math.max(0, options.swing ?? 0));
+  const notes: NoteEvent[] = [];
+  // Pre-filter once so ineligible/empty patterns never scan tiled cycles.
+  const eligible: { ev: (typeof pattern.events)[number]; lane: keyof typeof DRUM_MIDI; local: number }[] = [];
+  for (const ev of pattern.events) {
+    if (!ev.lane || !(ev.lane in DRUM_MIDI)) continue;
+    if (ev.lane === 'rim' && !perc) continue;
+    const local = ev.beat + (ev.offsetBeats ?? 0);
+    if (!Number.isFinite(local) || local < 0 || local >= pattern.loopBeats) continue;
+    eligible.push({ ev, lane: ev.lane as keyof typeof DRUM_MIDI, local });
+  }
+  if (eligible.length === 0) return [];
+  // Bound the number of tiled cycles so a tiny pattern.loopBeats cannot spin millions of empty iterations.
+  const maxCycles = Math.min(MAX_RENDERED_DRUM_NOTES, Math.ceil(loopBeats / pattern.loopBeats));
+
+  outer: for (let c = 0; c < maxCycles; c++) {
+    const cycleStart = c * pattern.loopBeats;
+    if (cycleStart >= loopBeats) break;
+    for (const { ev, lane, local } of eligible) {
+      if (notes.length >= MAX_RENDERED_DRUM_NOTES) break outer;
+      const time = applySwingToBeat(cycleStart + local, swing);
+      if (time < 0 || time >= loopBeats) continue;
+      const rawDur = Number.isFinite(ev.duration) && ev.duration > 0 ? ev.duration : HIT_LENGTH;
+      notes.push({
+        midi: DRUM_MIDI[lane],
+        time,
+        duration: Math.max(0.01, Math.min(rawDur, HIT_LENGTH, loopBeats - time)),
+        velocity: Math.min(1, Math.max(0.05, Number.isFinite(ev.velocity) ? ev.velocity : 0.7)),
+      });
+    }
+  }
+
   return applyHatChokeAndCollisions(notes, loopBeats);
 }
