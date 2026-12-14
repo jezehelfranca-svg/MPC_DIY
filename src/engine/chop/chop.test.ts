@@ -7,6 +7,11 @@ import {
 import {
   cloneSample, normalizeRegion, reverseRegion, fadeRegion, cropToTrim, replaceRegion, regionPeak,
 } from './regionDsp';
+import { slicesToDrumProgram } from './drumProgram';
+import { bankForSliceCount, cropSampleToTrimWithSlices, programToPadPatches } from './programBridge';
+import {
+  MAX_UNDO_BYTES, addSamples, commitSampleEdit, estimateSampleBytes, getChopState, removeSample, undoSampleEdit,
+} from './chopStore';
 import type { AudioSample, SliceMarker } from './types';
 import { MAX_SLICES } from './types';
 
@@ -171,4 +176,87 @@ test('crop and replaceRegion', () => {
   assert.deepEqual(Array.from(r.channels[1]), [1, 2, 9, 9, 9, 5, 6]);
   assert.equal(r.channels[0].length, 7);
   assert.equal(st.totalFrames, 6);
+});
+
+// ---- Milestone 2: choke group, auto-crop, undo byte budget ----
+test('programToPadPatches honors custom chokeGroup (0, clamp, default)', () => {
+  const s = mk([Array.from({ length: 100 }, (_, i) => i / 100)]);
+  const slices = [{ id: 'a', startFrame: 0, endFrame: 50 }, { id: 'b', startFrame: 50, endFrame: 100 }];
+  const prog = slicesToDrumProgram(s, slices);
+  const groups = (opts?: { chokeGroup?: number }) =>
+    programToPadPatches(s, prog, 'C', opts).map((p) => p.patch.chokeGroup);
+  assert.deepEqual(groups(), [3, 3]);
+  assert.deepEqual(groups({ chokeGroup: 0 }), [0, 0]);
+  assert.deepEqual(groups({ chokeGroup: 2 }), [2, 2]);
+  assert.deepEqual(groups({ chokeGroup: 9 }), [4, 4]);
+  assert.deepEqual(groups({ chokeGroup: -3 }), [0, 0]);
+  assert.deepEqual(groups({ chokeGroup: 1.6 }), [2, 2]);
+});
+
+test('cropSampleToTrimWithSlices leaves untrimmed samples unchanged', () => {
+  const s = mk([[1, 2, 3, 4, 5, 6, 7, 8]]);
+  const slices = [{ id: 'a', startFrame: 0, endFrame: 8 }];
+  const r = cropSampleToTrimWithSlices(s, slices);
+  assert.equal(r.sample, s);
+  assert.equal(r.slices, slices);
+});
+
+test('cropSampleToTrimWithSlices crops audio and shifts slices', () => {
+  const s = mk([[0, 1, 2, 3, 4, 5, 6, 7, 8, 9]], 2, 8);
+  const slices = [
+    { id: 'a', startFrame: 2, endFrame: 5 },
+    { id: 'b', startFrame: 5, endFrame: 8 },
+  ];
+  const r = cropSampleToTrimWithSlices(s, slices);
+  assert.equal(r.sample.totalFrames, 6);
+  assert.equal(r.sample.trimStartFrame, 0);
+  assert.equal(r.sample.trimEndFrame, 6);
+  assert.deepEqual(Array.from(r.sample.channels[0]), [2, 3, 4, 5, 6, 7]);
+  assert.deepEqual(r.slices, [
+    { id: 'a', startFrame: 0, endFrame: 3 },
+    { id: 'b', startFrame: 3, endFrame: 6 },
+  ]);
+  // slices outside the trim region are clamped / dropped
+  const r2 = cropSampleToTrimWithSlices(s, [
+    { id: 'x', startFrame: 0, endFrame: 4 },
+    { id: 'y', startFrame: 8, endFrame: 10 },
+  ]);
+  assert.deepEqual(r2.slices, [{ id: 'x', startFrame: 0, endFrame: 2 }]);
+});
+
+test('chopStore undo is capped by byte budget but keeps the latest state', () => {
+  assert.equal(MAX_UNDO_BYTES, 256 * 1024 * 1024);
+  assert.equal(estimateSampleBytes(mk([[0, 0, 0], [0, 0, 0]])), 24);
+
+  // "Large" samples: tiny real buffers that claim 40M frames (~160MB mono each).
+  const big = (name: string): AudioSample => ({
+    id: 'bytes-test', name, sampleRate: 44100,
+    channels: [new Float32Array(4)],
+    totalFrames: 40_000_000, trimStartFrame: 0, trimEndFrame: 40_000_000,
+  });
+  try {
+    addSamples([big('v-base')]);
+    for (let i = 0; i < 5; i++) commitSampleEdit('bytes-test', big(`v${i}`));
+    let entry = getChopState().pool.find((e) => e.sample.id === 'bytes-test')!;
+    assert.equal(entry.undo.length, 1); // 2 x 160MB > 256MB -> only the newest survives
+    assert.equal(entry.undo[0].name, 'v3');
+    assert.ok(undoSampleEdit('bytes-test'));
+    entry = getChopState().pool.find((e) => e.sample.id === 'bytes-test')!;
+    assert.equal(entry.sample.name, 'v3');
+    removeSample('bytes-test');
+
+    // Small samples still obey the 10-entry count cap.
+    addSamples([mk([[1, 2, 3, 4]])]);
+    for (let i = 0; i < 15; i++) commitSampleEdit('a', { ...mk([[1, 2, 3, 4]]), name: `s${i}` });
+    assert.equal(getChopState().pool.find((e) => e.sample.id === 'a')!.undo.length, 10);
+  } finally {
+    // Always clean shared store state, even when an assertion above throws.
+    removeSample('bytes-test');
+    removeSample('a');
+  }
+});
+
+test('bankForSliceCount shifts Bank D to Bank C when 17+ slices need two banks', () => {
+  assert.equal(bankForSliceCount(16, 'D'), 'D');
+  assert.equal(bankForSliceCount(17, 'D'), 'C');
 });

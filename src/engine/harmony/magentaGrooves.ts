@@ -15,7 +15,7 @@ export interface PatternProvenance {
   url: string;
   version: string;
   item: string;
-  license: 'CC BY 4.0';
+  license: 'CC BY 4.0' | 'User Import';
   attribution: string;
   changes: string;
 }

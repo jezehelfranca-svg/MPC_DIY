@@ -22,6 +22,9 @@ export interface ParsedMidiTrack {
   index: number;
   name: string;
   notes: ParsedMidiNote[];
+  /** Final tick of the track (End-of-Track position). Optional so hand-built fixtures stay valid. */
+  endTick?: number;
+  endBeats?: number;
 }
 
 export interface ParsedMidiFile {
@@ -69,7 +72,7 @@ function readVlq(bytes: Uint8Array, start: number, end: number): { value: number
  * Parses a Standard MIDI File (SMF Format 0 or 1).
  * Rejects SMPTE timing divisions as required by docs/HARMONY_LAB_PATTERN_SOURCES.md.
  */
-export function parseMidiFile(bytes: Uint8Array): ParsedMidiFile {
+export function parseMidiFile(bytes: Uint8Array, opts?: { maxNotes?: number }): ParsedMidiFile {
   if (bytes.length < 14 || readAscii(bytes, 0, 4) !== 'MThd') {
     throw new Error('Invalid MIDI file: missing MThd header');
   }
@@ -93,6 +96,7 @@ export function parseMidiFile(bytes: Uint8Array): ParsedMidiFile {
   let bpm = 120;
   let timeSignature: [number, number] = [4, 4];
   const tracks: ParsedMidiTrack[] = [];
+  let totalNotes = 0;
 
   let offset = 8 + headerLen;
   for (let t = 0; t < numTracks && offset + 8 <= bytes.length; t++) {
@@ -110,6 +114,31 @@ export function parseMidiFile(bytes: Uint8Array): ParsedMidiFile {
     let trackName = `Track ${t + 1}`;
     const active = new Map<string, { startTick: number; velocity: number }[]>();
     const notes: ParsedMidiNote[] = [];
+    let activeCount = 0;
+
+    const pushNote = (
+      channel: number,
+      midi: number,
+      started: { startTick: number; velocity: number },
+      endTick: number,
+    ) => {
+      const durationTicks = Math.max(1, endTick - started.startTick);
+      notes.push({
+        trackIndex: t,
+        trackName,
+        channel,
+        midi,
+        startTick: started.startTick,
+        durationTicks,
+        timeBeats: started.startTick / ppq,
+        durationBeats: durationTicks / ppq,
+        velocity: Math.min(1, Math.max(0.05, started.velocity)),
+      });
+      totalNotes++;
+      if (opts?.maxNotes !== undefined && totalNotes > opts.maxNotes) {
+        throw new Error(`MIDI file is too dense (>${opts.maxNotes.toLocaleString()} notes) to import safely.`);
+      }
+    };
 
     while (pos < chunkEnd) {
       const vlq = readVlq(bytes, pos, chunkEnd);
@@ -140,7 +169,9 @@ export function parseMidiFile(bytes: Uint8Array): ParsedMidiFile {
           if (usPerQuarter > 0) bpm = Math.round((60_000_000 / usPerQuarter) * 100) / 100;
         } else if (metaType === 0x58 && lenInfo.value >= 2) {
           const num = bytes[dataStart];
-          const den = 1 << bytes[dataStart + 1];
+          const exp = bytes[dataStart + 1];
+          if (exp > 8) throw new Error(`Unsupported MIDI time signature denominator (2^${exp}).`);
+          const den = 2 ** exp;
           if (num > 0 && den > 0) timeSignature = [num, den];
         } else if (metaType === 0x2f) {
           pos = dataEnd;
@@ -169,40 +200,68 @@ export function parseMidiFile(bytes: Uint8Array): ParsedMidiFile {
       const d2 = bytes[pos++];
 
       if (kind === 0x90 && d2 > 0) {
+        // Enforce the note budget on Note On so unclosed notes can't pile up unbounded.
+        if (opts?.maxNotes !== undefined && totalNotes + activeCount + 1 > opts.maxNotes) {
+          throw new Error(`MIDI file is too dense (>${opts.maxNotes.toLocaleString()} notes) to import safely.`);
+        }
         const key = `${channel}:${d1}`;
         const stack = active.get(key) ?? [];
         stack.push({ startTick: tick, velocity: d2 / 127 });
         active.set(key, stack);
+        activeCount++;
       } else if (kind === 0x80 || (kind === 0x90 && d2 === 0)) {
         const key = `${channel}:${d1}`;
         const stack = active.get(key);
         const started = stack?.shift();
         if (started) {
-          const durationTicks = Math.max(1, tick - started.startTick);
-          notes.push({
-            trackIndex: t,
-            trackName,
-            channel,
-            midi: d1,
-            startTick: started.startTick,
-            durationTicks,
-            timeBeats: started.startTick / ppq,
-            durationBeats: durationTicks / ppq,
-            velocity: Math.min(1, Math.max(0.05, started.velocity)),
-          });
+          activeCount--;
+          pushNote(channel, d1, started, tick);
         }
       }
     }
 
+    // Flush notes left open at track end (e.g. GM drum files that omit Note Off events).
+    for (const [key, stack] of active) {
+      const [chStr, midiStr] = key.split(':');
+      for (const entry of stack) {
+        const flushEndTick = tick > entry.startTick ? tick : entry.startTick + 1;
+        pushNote(Number(chStr), Number(midiStr), entry, flushEndTick);
+      }
+    }
+    active.clear();
+
     notes.sort((a, b) => a.startTick - b.startTick || a.midi - b.midi);
-    tracks.push({ index: t, name: trackName, notes });
+    tracks.push({ index: t, name: trackName, notes, endTick: tick, endBeats: tick / ppq });
   }
 
   return { format, ppq, bpm, timeSignature, tracks };
 }
 
 /** Standard General MIDI drum pitch mapping to MPC Key Studio's 6 drum lanes. */
-export const GM_TO_DRUM_LANE: Readonly<Record<number, DrumLaneName>> = {
+/**
+ * Loop length in quarter-note beats: whole bars covering the latest note END (onset + duration)
+ * across all tracks, so sustained chords keep their full length. Minimum 1 bar, capped at `maxBars`.
+ */
+export function deriveImportLoopBeats(parsed: ParsedMidiFile, maxBars = 8): number {
+  const [num, den] = parsed.timeSignature;
+  const beatsPerBar = num > 0 && den > 0 ? (num * 4) / den : 4;
+  let lastEnd = 0;
+  for (const track of parsed.tracks) {
+    const hasEnd = track.endBeats !== undefined && Number.isFinite(track.endBeats) && track.endBeats > 0;
+    for (const note of track.notes) {
+      // An unclosed hit flushed at End-of-Track (+1 tick) must not push a bar-aligned track into an extra bar.
+      const noteEnd = hasEnd ? Math.min(note.timeBeats + note.durationBeats, track.endBeats as number) : note.timeBeats + note.durationBeats;
+      lastEnd = Math.max(lastEnd, noteEnd);
+    }
+    if (track.endBeats !== undefined && Number.isFinite(track.endBeats)) lastEnd = Math.max(lastEnd, track.endBeats);
+  }
+  if (lastEnd <= 0) return Math.min(Math.max(1, maxBars), 1) * beatsPerBar;
+  // Epsilon keeps a note ending exactly on a bar line from spilling into an extra bar.
+  const bars = Math.min(Math.max(1, maxBars), Math.max(1, Math.ceil((lastEnd - 1e-6) / beatsPerBar)));
+  return bars * beatsPerBar;
+}
+
+export const GM_TO_DRUM_LANE:Readonly<Record<number, DrumLaneName>> = {
   // Kick
   35: 'kick',
   36: 'kick',

@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { ArrowLeft, ArrowRight, Download, Dices, Info, Layers, Lock, Piano, Play, Plus, Sparkles, Square, Trash2, Unlock, X } from 'lucide-react';
+import { ArrowLeft, ArrowRight, Download, Dices, Info, Layers, Lock, Piano, Play, Plus, Sparkles, Square, Trash2, Unlock, Upload, X } from 'lucide-react';
 import { mpcAudio } from '../engine/audioEngine';
 import {
   ARP_PATTERNS,
@@ -24,12 +24,16 @@ import {
   applyGenrePreset,
   colorChords,
   diatonicChords,
+  extractChordRhythmFromMidi,
+  extractDrumPatternFromMidi,
   generateArp,
   generateBass,
   generateChordEvents,
+  generateChordEventsFromPattern,
   generateDrums,
   generateProgression,
   getArpPattern,
+  deriveImportLoopBeats,
   getBassStyle,
   getChordRhythm,
   getDrumStyle,
@@ -38,7 +42,9 @@ import {
   getStyle,
   isMagentaDrumStyle,
   keyPrefersFlats,
+  parseMidiFile,
   pitchName,
+  renderImportedDrumPattern,
   resolveToken,
   suggestNext,
   voiceProgression,
@@ -49,7 +55,9 @@ import {
   type DrumInstrumentId,
   type DrumStyleId,
   type GenrePreset,
+  type ImportedPattern,
   type InstrumentId,
+  type PatternProvenance,
   type NoteEvent,
   type PartId,
   type PartLocks,
@@ -138,6 +146,37 @@ function pressedCls(on: boolean): string {
 
 const EXT_LABEL: Record<string, string> = Object.fromEntries(EXTENSIONS.map((e) => [e.id, e.label]));
 
+/** Select values for imported MIDI patterns; the `imported:` prefix never collides with built-in ids. */
+const IMPORTED_DRUMS_VALUE = 'imported:drums';
+const IMPORTED_CHORDS_VALUE = 'imported:chords';
+const MAX_IMPORT_BYTES = 8 * 1024 * 1024;
+const MAX_IMPORT_MIDI_NOTES = 25000;
+
+interface ImportedMidiState {
+  fileName: string;
+  drums: ImportedPattern | null;
+  chords: ImportedPattern | null;
+}
+
+/** Provenance for a user-supplied local file (not a shipped dataset, so no external URL or CC BY attribution). */
+function userImportSource(fileName: string): PatternProvenance {
+  return {
+    dataset: 'User MIDI import',
+    url: 'local-file',
+    version: 'n/a',
+    item: fileName,
+    license: 'User Import',
+    attribution: `User-imported file ${fileName}`,
+    changes: 'Rhythm extracted locally in the browser; original pitches discarded for chords.',
+  };
+}
+
+function patternBars(pattern: ImportedPattern): number {
+  const [num, den] = pattern.meter;
+  const beatsPerBar = num > 0 && den > 0 ? (num * 4) / den : 4;
+  return Math.round((pattern.loopBeats / beatsPerBar) * 100) / 100;
+}
+
 function initialProgression(): { items: ProgItem[]; nextId: number } {
   const style = getStyle('neoSoul');
   const gen = generateProgression({
@@ -202,10 +241,30 @@ export const HarmonyLabScreen: React.FC<HarmonyLabScreenProps> = ({
     drums: false,
   });
   const [showCredits, setShowCredits] = useState(false);
+  // Imported MIDI patterns live beside (never inside) drumStyle / chordRhythmId so Clear restores the prior built-in pick.
+  const [importedMidi, setImportedMidi] = useState<ImportedMidiState | null>(null);
+  const [useImportedDrums, setUseImportedDrums] = useState(false);
+  const [useImportedChords, setUseImportedChords] = useState(false);
+  const [importMessage, setImportMessage] = useState<{ tone: 'info' | 'error'; text: string } | null>(null);
+  const midiInputRef = useRef<HTMLInputElement | null>(null);
+  const importRequestIdRef = useRef(0);
   const selectDrumStyle = useCallback((nextStyle: DrumStyleId) => {
+    setUseImportedDrums(false);
     setDrumStyle(nextStyle);
     setDrumFills(!isMagentaDrumStyle(nextStyle));
   }, []);
+  const selectChordRhythm = useCallback((nextId: ChordRhythmId) => {
+    setUseImportedChords(false);
+    setChordRhythmId(nextId);
+  }, []);
+  const handleDrumSelect = (value: string) => {
+    if (value === IMPORTED_DRUMS_VALUE) setUseImportedDrums(true);
+    else selectDrumStyle(value as DrumStyleId);
+  };
+  const handleChordRhythmSelect = (value: string) => {
+    if (value === IMPORTED_CHORDS_VALUE) setUseImportedChords(true);
+    else selectChordRhythm(value as ChordRhythmId);
+  };
   const [parts, setParts] = useState<Record<PartId, PartState>>({
     chords: { on: true, instrument: 'pad', volume: 0.7 },
     arp: { on: true, instrument: 'pluck', volume: 0.6 },
@@ -314,9 +373,15 @@ export const HarmonyLabScreen: React.FC<HarmonyLabScreenProps> = ({
     () => (activeGenrePresetId ? getGenrePreset(activeGenrePresetId) : undefined),
     [activeGenrePresetId],
   );
+  const importedDrums = importedMidi?.drums ?? null;
+  const importedChords = importedMidi?.chords ?? null;
+  const activeImportedDrums = useImportedDrums ? importedDrums : null;
+  const activeImportedChords = useImportedChords ? importedChords : null;
+  const hasImportedDrums = activeImportedDrums !== null;
+  const hasImportedChords = activeImportedChords !== null;
   const overriddenPresetParts = useMemo(() => {
     if (!activeGenrePreset) return [] as PartId[];
-    return getPresetOverriddenParts(
+    const overridden = getPresetOverriddenParts(
       {
         voicingStyle,
         chordRhythmId,
@@ -329,10 +394,33 @@ export const HarmonyLabScreen: React.FC<HarmonyLabScreenProps> = ({
       },
       activeGenrePreset,
     );
-  }, [activeGenrePreset, voicingStyle, chordRhythmId, arpPatternId, bassStyle, drumStyle, drumFills, parts.drums.instrument, swing]);
+    // An active imported groove/rhythm replaces the preset's own drums/chords even if the built-in picks still match.
+    if (hasImportedDrums && !overridden.includes('drums')) overridden.push('drums');
+    if (hasImportedChords && !overridden.includes('chords')) overridden.push('chords');
+    return overridden;
+  }, [activeGenrePreset, voicingStyle, chordRhythmId, arpPatternId, bassStyle, drumStyle, drumFills, parts.drums.instrument, swing, hasImportedDrums, hasImportedChords]);
+  const drumSelectValue = activeImportedDrums ? IMPORTED_DRUMS_VALUE : drumStyle;
+  const chordRhythmSelectValue = activeImportedChords ? IMPORTED_CHORDS_VALUE : chordRhythmId;
+  const importedDrumOptgroup = importedDrums ? (
+    <optgroup label="Imported MIDI">
+      <option value={IMPORTED_DRUMS_VALUE} title={`Drum groove from ${importedMidi?.fileName ?? 'imported file'}`}>
+        {importedDrums.name}
+      </option>
+    </optgroup>
+  ) : null;
+  const importedChordOptgroup = importedChords ? (
+    <optgroup label="Imported MIDI">
+      <option value={IMPORTED_CHORDS_VALUE} title={`Chord rhythm from ${importedMidi?.fileName ?? 'imported file'}`}>
+        {importedChords.name}
+      </option>
+    </optgroup>
+  ) : null;
   const chordNotes: NoteEvent[] = useMemo(
-    () => generateChordEvents(voiced, beats, chordRhythmId, { swing }),
-    [voiced, beats, chordRhythmId, swing]
+    () =>
+      activeImportedChords
+        ? generateChordEventsFromPattern(voiced, beats, activeImportedChords, { swing })
+        : generateChordEvents(voiced, beats, chordRhythmId, { swing }),
+    [voiced, beats, chordRhythmId, swing, activeImportedChords]
   );
   const arpNotes: NoteEvent[] = useMemo(
     () =>
@@ -353,8 +441,11 @@ export const HarmonyLabScreen: React.FC<HarmonyLabScreenProps> = ({
     [chords, beats, bassStyle, seed, swing]
   );
   const drumNotes: NoteEvent[] = useMemo(
-    () => generateDrums(loopBeats, drumStyle, { swing, perc: drumPerc, fills: drumFills, seed }),
-    [loopBeats, drumStyle, swing, drumPerc, drumFills, seed]
+    () =>
+      activeImportedDrums
+        ? renderImportedDrumPattern(activeImportedDrums, loopBeats, { swing, perc: drumPerc })
+        : generateDrums(loopBeats, drumStyle, { swing, perc: drumPerc, fills: drumFills, seed }),
+    [loopBeats, drumStyle, swing, drumPerc, drumFills, seed, activeImportedDrums]
   );
   const notesByPart: Record<PartId, NoteEvent[]> = useMemo(
     () => ({ chords: chordNotes, arp: arpNotes, bass: bassNotes, drums: drumNotes }),
@@ -679,12 +770,83 @@ export const HarmonyLabScreen: React.FC<HarmonyLabScreenProps> = ({
         swing,
         humanize,
         voicingStyle,
-        chordRhythmId,
+        chordRhythmId: chordRhythmSelectValue,
         bassStyle,
-        drumStyle,
+        drumStyle: drumSelectValue,
         progression: progression.map((p) => ({ token: p.token, beats: p.beats })),
       },
     });
+  };
+
+  /** Parses a user-chosen .mid/.midi file and extracts a drum groove and/or chord rhythm mask from it. */
+  const handleImportMidiFile = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const input = e.target;
+    const file = input.files?.[0];
+    input.value = ''; // allow re-importing the same file
+    if (!file) return;
+    const reqId = ++importRequestIdRef.current;
+    if (!/\.midi?$/i.test(file.name)) {
+      setImportMessage({ tone: 'error', text: `"${file.name}" is not a .mid or .midi file.` });
+      return;
+    }
+    if (file.size > MAX_IMPORT_BYTES) {
+      setImportMessage({ tone: 'error', text: `"${file.name}" is too large to import (max 8 MB).` });
+      return;
+    }
+    try {
+      const bytes = new Uint8Array(await file.arrayBuffer());
+      if (reqId !== importRequestIdRef.current) return; // superseded or cleared while reading
+      const parsed = parseMidiFile(bytes, { maxNotes: MAX_IMPORT_MIDI_NOTES });
+      const importLoopBeats = deriveImportLoopBeats(parsed);
+      const baseName = file.name.replace(/\.midi?$/i, '');
+      const source = userImportSource(file.name);
+      const drumResult = extractDrumPatternFromMidi(parsed, {
+        id: IMPORTED_DRUMS_VALUE,
+        name: `${baseName} (drums)`,
+        genre: 'Imported',
+        loopBeats: importLoopBeats,
+        source,
+      });
+      const chordResult = extractChordRhythmFromMidi(parsed, {
+        id: IMPORTED_CHORDS_VALUE,
+        name: `${baseName} (chords)`,
+        genre: 'Imported',
+        loopBeats: importLoopBeats,
+        source,
+      });
+      const drums = drumResult.pattern.events.length > 0 ? drumResult.pattern : null;
+      const chords = chordResult.pattern.events.length > 0 ? chordResult.pattern : null;
+      if (!drums && !chords) {
+        setImportMessage({
+          tone: 'error',
+          text: `No drum (channel 10) or melodic note events found in "${file.name}".`,
+        });
+        return;
+      }
+      setImportedMidi({ fileName: file.name, drums, chords });
+      setUseImportedDrums(drums !== null);
+      setUseImportedChords(chords !== null);
+      const found = [
+        drums ? `${drums.events.length} drum hits` : null,
+        chords ? `${chords.events.length} chord hits` : null,
+      ].filter(Boolean);
+      const dropped = drums && drumResult.droppedCount > 0 ? ` (${drumResult.droppedCount} unmapped drum notes skipped)` : '';
+      setImportMessage({ tone: 'info', text: `Imported ${file.name}: ${found.join(' + ')}, ${patternBars(drums ?? chords!)} bars${dropped}` });
+      onNotify(`Imported ${file.name}: ${found.join(' + ')}`, 'success');
+    } catch (err) {
+      if (reqId !== importRequestIdRef.current) return;
+      const reason = err instanceof Error ? err.message : 'Unknown error';
+      setImportMessage({ tone: 'error', text: `Could not import "${file.name}": ${reason}` });
+    }
+  };
+
+  /** Drops imported patterns; the previous built-in drum style / chord rhythm picks are still held in state. */
+  const clearImportedMidi = () => {
+    importRequestIdRef.current += 1; // invalidate any in-flight import
+    setImportedMidi(null);
+    setUseImportedDrums(false);
+    setUseImportedChords(false);
+    setImportMessage(null);
   };
 
   /** One-click 9-section Full Song Template using the current Key, Scale, Style/Genre, and BPM. */
@@ -748,6 +910,9 @@ export const HarmonyLabScreen: React.FC<HarmonyLabScreenProps> = ({
     setDrumStyle(next.drumStyle);
     setDrumFills(next.drumFills);
     setSwing(next.swing);
+    // A preset's unlocked drum / chord picks replace any imported MIDI selection.
+    if (!partLocks.chords) setUseImportedChords(false);
+    if (!partLocks.drums) setUseImportedDrums(false);
     if (!partLocks.drums) {
       setPart('drums', { instrument: next.drumKit });
     }
@@ -940,7 +1105,53 @@ export const HarmonyLabScreen: React.FC<HarmonyLabScreenProps> = ({
           <button type="button" data-testid="harmony-export" onClick={() => exportMidi()} className={btnCls}>
             <Download size={13} /> Export MIDI
           </button>
+          <button
+            type="button"
+            data-testid="harmony-import-midi"
+            onClick={() => midiInputRef.current?.click()}
+            title="Import a .mid file to extract its drum groove (channel 10) and chord rhythm"
+            className={btnCls}
+          >
+            <Upload size={13} /> Import MIDI
+          </button>
+          <input
+            ref={midiInputRef}
+            type="file"
+            accept=".mid,.midi,audio/midi,audio/x-midi"
+            aria-label="Import MIDI pattern"
+            data-testid="harmony-import-midi-input"
+            className="hidden"
+            onChange={handleImportMidiFile}
+          />
+          {importedMidi && (
+            <span
+              data-testid="harmony-imported-badge"
+              className="inline-flex items-center gap-1 max-w-[16rem] px-1.5 py-0.5 rounded border border-emerald-500/50 bg-emerald-500/10 text-[11px] text-emerald-200"
+              title={`Imported MIDI: ${importedMidi.fileName}`}
+            >
+              <span className="truncate">{importedMidi.fileName}</span>
+              <button
+                type="button"
+                data-testid="harmony-import-clear"
+                onClick={clearImportedMidi}
+                aria-label="Clear imported MIDI"
+                title="Clear imported MIDI and return to the built-in drum style and chord rhythm"
+                className="shrink-0 text-emerald-300 hover:text-white cursor-pointer"
+              >
+                Clear
+              </button>
+            </span>
+          )}
         </div>
+        {importMessage && (
+          <p
+            role={importMessage.tone === 'error' ? 'alert' : 'status'}
+            data-testid="harmony-import-message"
+            className={`text-[11px] ${importMessage.tone === 'error' ? 'text-rose-300' : 'text-emerald-300'}`}
+          >
+            {importMessage.text}
+          </p>
+        )}
         {onSendToScene && (
           <div
             data-testid="harmony-send-to-scene-bar"
@@ -1366,10 +1577,11 @@ export const HarmonyLabScreen: React.FC<HarmonyLabScreenProps> = ({
               <span>Rhythm</span>
               <select
                 className={`${selectCls} flex-1 w-full`}
-                value={chordRhythmId}
-                onChange={(e) => setChordRhythmId(e.target.value as ChordRhythmId)}
+                value={chordRhythmSelectValue}
+                onChange={(e) => handleChordRhythmSelect(e.target.value)}
                 aria-label="Chord comping rhythm"
               >
+                {importedChordOptgroup}
                 {CHORD_RHYTHM_CATEGORIES.map((category) => (
                   <optgroup key={category} label={category}>
                     {CHORD_RHYTHMS.filter((r) => r.category === category).map((r) => (
@@ -1384,9 +1596,9 @@ export const HarmonyLabScreen: React.FC<HarmonyLabScreenProps> = ({
             <button
               type="button"
               onClick={() => {
-                const others = CHORD_RHYTHMS.filter((r) => r.id !== chordRhythmId);
+                const others = CHORD_RHYTHMS.filter((r) => r.id !== chordRhythmId || activeImportedChords);
                 const pick = others[Math.floor(Math.random() * others.length)];
-                if (pick) setChordRhythmId(pick.id);
+                if (pick) selectChordRhythm(pick.id);
               }}
               aria-label="Random chord rhythm"
               title="Random chord rhythm"
@@ -1426,8 +1638,15 @@ export const HarmonyLabScreen: React.FC<HarmonyLabScreenProps> = ({
           >
             Voice leading {voiceLeading ? 'on' : 'off'}
           </button>
-          <p className="text-[11px] text-[#8e9ab0]">{activeChordRhythm.description}</p>
-          {activeChordRhythm.source && (
+          {activeImportedChords ? (
+            <p className="text-[11px] text-[#8e9ab0]" data-testid="chord-rhythm-imported-note">
+              Imported chord rhythm from {importedMidi?.fileName} · {activeImportedChords.events.length} hits over{' '}
+              {patternBars(activeImportedChords)} bars · applied to your progression.
+            </p>
+          ) : (
+            <p className="text-[11px] text-[#8e9ab0]">{activeChordRhythm.description}</p>
+          )}
+          {!activeImportedChords && activeChordRhythm.source && (
             <p className="text-[10px] text-[#6d7a94]" data-testid="chord-rhythm-credit">
               {activeChordRhythm.source.attribution} · {activeChordRhythm.source.license}
             </p>
@@ -1619,10 +1838,11 @@ export const HarmonyLabScreen: React.FC<HarmonyLabScreenProps> = ({
               <span>Beat</span>
               <select
                 className={`${selectCls} flex-1 w-full`}
-                value={drumStyle}
-                onChange={(e) => selectDrumStyle(e.target.value as DrumStyleId)}
+                value={drumSelectValue}
+                onChange={(e) => handleDrumSelect(e.target.value)}
                 aria-label="Drum beat style"
               >
+                {importedDrumOptgroup}
                 {DRUM_CATEGORIES.map((category) => (
                   <optgroup key={category} label={category}>
                     {DRUM_STYLES.filter((d) => d.category === category).map((d) => (
@@ -1637,7 +1857,7 @@ export const HarmonyLabScreen: React.FC<HarmonyLabScreenProps> = ({
             <button
               type="button"
               onClick={() => {
-                const others = DRUM_STYLES.filter((d) => d.id !== drumStyle);
+                const others = DRUM_STYLES.filter((d) => d.id !== drumStyle || activeImportedDrums);
                 const pick = others[Math.floor(Math.random() * others.length)];
                 if (pick) selectDrumStyle(pick.id);
               }}
@@ -1667,8 +1887,18 @@ export const HarmonyLabScreen: React.FC<HarmonyLabScreenProps> = ({
               Fills {drumFills ? 'on' : 'off'}
             </button>
           </div>
-          <p className="text-[11px] text-[#8e9ab0]">{activeDrumStyle.description}</p>
-          {activeDrumStyle.source ? (
+          {activeImportedDrums ? (
+            <>
+              <p className="text-[11px] text-[#8e9ab0]" data-testid="drum-imported-note">
+                Imported drum groove from {importedMidi?.fileName} · {activeImportedDrums.events.length} hits over{' '}
+                {patternBars(activeImportedDrums)} bars.
+              </p>
+              <p className="text-[10px] text-[#6d7a94]">Native timing preserved · Hi-hat choke active · Fills not applied.</p>
+            </>
+          ) : (
+            <p className="text-[11px] text-[#8e9ab0]">{activeDrumStyle.description}</p>
+          )}
+          {activeImportedDrums ? null : activeDrumStyle.source ? (
             <p className="text-[10px] text-[#6d7a94]" data-testid="drum-groove-credit">
               {activeDrumStyle.source.attribution} · {activeDrumStyle.source.license} · Native human timing
             </p>
@@ -1815,10 +2045,11 @@ export const HarmonyLabScreen: React.FC<HarmonyLabScreenProps> = ({
                       <span>Rhythm</span>
                       <select
                         className={`${selectCls} flex-1 w-full`}
-                        value={chordRhythmId}
-                        onChange={(e) => setChordRhythmId(e.target.value as ChordRhythmId)}
+                        value={chordRhythmSelectValue}
+                        onChange={(e) => handleChordRhythmSelect(e.target.value)}
                         aria-label="Chords rhythm pattern"
                       >
+                        {importedChordOptgroup}
                         {CHORD_RHYTHM_CATEGORIES.map((category) => (
                           <optgroup key={category} label={category}>
                             {CHORD_RHYTHMS.filter((r) => r.category === category).map((r) => (
@@ -1833,9 +2064,9 @@ export const HarmonyLabScreen: React.FC<HarmonyLabScreenProps> = ({
                     <button
                       type="button"
                       onClick={() => {
-                        const others = CHORD_RHYTHMS.filter((r) => r.id !== chordRhythmId);
+                        const others = CHORD_RHYTHMS.filter((r) => r.id !== chordRhythmId || activeImportedChords);
                         const pick = others[Math.floor(Math.random() * others.length)];
-                        if (pick) setChordRhythmId(pick.id);
+                        if (pick) selectChordRhythm(pick.id);
                       }}
                       aria-label="Random Chords rhythm"
                       title="Random Chords rhythm"
@@ -1887,10 +2118,11 @@ export const HarmonyLabScreen: React.FC<HarmonyLabScreenProps> = ({
                       <span>Beat</span>
                       <select
                         className={`${selectCls} flex-1 w-full`}
-                        value={drumStyle}
-                        onChange={(e) => selectDrumStyle(e.target.value as DrumStyleId)}
+                        value={drumSelectValue}
+                        onChange={(e) => handleDrumSelect(e.target.value)}
                         aria-label="Drums beat pattern"
                       >
+                        {importedDrumOptgroup}
                         {DRUM_CATEGORIES.map((category) => (
                           <optgroup key={category} label={category}>
                             {DRUM_STYLES.filter((d) => d.category === category).map((d) => (
@@ -1905,7 +2137,7 @@ export const HarmonyLabScreen: React.FC<HarmonyLabScreenProps> = ({
                     <button
                       type="button"
                       onClick={() => {
-                        const others = DRUM_STYLES.filter((d) => d.id !== drumStyle);
+                        const others = DRUM_STYLES.filter((d) => d.id !== drumStyle || activeImportedDrums);
                         const pick = others[Math.floor(Math.random() * others.length)];
                         if (pick) selectDrumStyle(pick.id);
                       }}

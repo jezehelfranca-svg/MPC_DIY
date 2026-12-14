@@ -5,6 +5,7 @@
  */
 import type { NoteEvent } from './types';
 import type { PatternProvenance } from './magentaGrooves';
+import type { ImportedPattern } from './patternManifest';
 import { WAIVOPS_CHORD_RHYTHMS, type ChordRhythmHit, type WaivopsRhythmId } from './waivopsRhythms';
 
 export type ChordRhythmCategory = 'Default' | 'Studio Comping' | 'WaivOps NRG-CP (CC BY)';
@@ -182,7 +183,8 @@ export interface ChordRhythmOptions {
 
 const STEP_16TH = 0.25;
 
-function applySwingToBeat(beat: number, swing: number): number {
+/** Delays hits seated on an odd 16th-note grid position by `swing` of a 16th. Off-grid (humanized) hits are untouched. */
+export function applySwingToBeat(beat: number, swing: number): number {
   if (swing <= 0) return beat;
   const stepIndex = Math.round(beat / STEP_16TH);
   // Only swing hits seated near an odd 16th grid position.
@@ -192,41 +194,50 @@ function applySwingToBeat(beat: number, swing: number): number {
   return beat;
 }
 
+/** Legacy exact sustained block chords (one full-length chord per slot). */
+function sustainChordEvents(voiced: number[][], beats: number[], count: number): NoteEvent[] {
+  const out: NoteEvent[] = [];
+  let cursor = 0;
+  for (let i = 0; i < count; i++) {
+    const dur = beats[i];
+    if (dur > 0 && Number.isFinite(dur)) {
+      for (const midi of voiced[i]) {
+        out.push({ midi, time: cursor, duration: dur, velocity: 0.6 });
+      }
+      cursor += dur;
+    }
+  }
+  return out.sort((a, b) => a.time - b.time || a.midi - b.midi);
+}
+
+/** Hard caps guaranteeing bounded time/memory when a tiny loop is tiled across very long progressions. */
+const MAX_CHORD_CYCLES = 4096;
+const MAX_CHORD_EVENTS = 4096;
+
 /**
- * Generates timed chord NoteEvents across a voiced progression using the selected chord rhythm.
- * Preserves global 2-bar phase across chords, clamps durations at chord and next-hit boundaries,
- * and falls back to exact legacy sustained chords for 'sustain'.
+ * Shared loop scheduler: tiles a rhythm mask of [beat, duration, velocity] hits across a voiced progression.
+ * Preserves global loop phase across chords, applies swing, clamps durations at chord and next-hit
+ * boundaries, and guarantees no chord slot is left silent.
  */
-export function generateChordEvents(
+function scheduleChordHits(
   voiced: number[][],
   beats: number[],
-  rhythmId: ChordRhythmId = 'sustain',
-  options: ChordRhythmOptions = {},
+  count: number,
+  loopBeats: number,
+  hits: readonly ChordRhythmHit[],
+  options: ChordRhythmOptions,
+  maxEvents: number = Infinity,
 ): NoteEvent[] {
-  const count = Math.min(voiced.length, beats.length);
-  if (count === 0) return [];
-
-  if (rhythmId === 'sustain') {
-    const out: NoteEvent[] = [];
-    let cursor = 0;
-    for (let i = 0; i < count; i++) {
-      const dur = beats[i];
-      if (dur > 0 && Number.isFinite(dur)) {
-        for (const midi of voiced[i]) {
-          out.push({ midi, time: cursor, duration: dur, velocity: 0.6 });
-        }
-        cursor += dur;
-      }
-    }
-    return out.sort((a, b) => a.time - b.time || a.midi - b.midi);
+  if (!(loopBeats > 0) || !Number.isFinite(loopBeats) || hits.length === 0) {
+    return sustainChordEvents(voiced, beats, count);
   }
-
-  const pattern = getChordRhythm(rhythmId);
+  const capped = Number.isFinite(maxEvents);
   const swing = Math.min(0.5, Math.max(0, options.swing ?? 0));
   const out: NoteEvent[] = [];
   let cursor = 0;
 
   for (let i = 0; i < count; i++) {
+    if (capped && out.length >= maxEvents) break;
     const chordDur = beats[i];
     if (!(chordDur > 0) || !Number.isFinite(chordDur)) continue;
     const chordStart = cursor;
@@ -236,13 +247,19 @@ export function generateChordEvents(
     if (pitches.length === 0) continue;
 
     // Gather pattern hits falling inside [chordStart, chordEnd) preserving global loop phase.
-    const firstCycle = Math.floor(chordStart / pattern.loopBeats);
-    const lastCycle = Math.floor((chordEnd - 1e-6) / pattern.loopBeats);
+    const firstCycle = Math.floor(chordStart / loopBeats);
+    const lastCycle = Math.floor((chordEnd - 1e-6) / loopBeats);
+    // Zero-based integer counter: immune to IEEE-754 precision loss at huge firstCycle (cycle++ could stall).
+    // The cycle cap applies only when an event cap is requested; built-in rhythms are never truncated.
+    const rawCycleCount = Math.max(0, lastCycle - firstCycle + 1);
+    const cycleCount = capped ? Math.min(MAX_CHORD_CYCLES, rawCycleCount) : rawCycleCount;
     const scheduled: { time: number; duration: number; velocity: number }[] = [];
 
-    for (let cycle = firstCycle; cycle <= lastCycle; cycle++) {
-      const cycleStart = cycle * pattern.loopBeats;
-      for (const [beatOffset, rawDur, velocity] of pattern.hits) {
+    cycles: for (let c = 0; c < cycleCount; c++) {
+      const cycle = firstCycle + c;
+      const cycleStart = cycle * loopBeats;
+      for (const [beatOffset, rawDur, velocity] of hits) {
+        if (capped && scheduled.length >= maxEvents) break cycles;
         const rawTime = cycleStart + beatOffset;
         if (rawTime < chordStart - 1e-6 || rawTime >= chordEnd - 1e-6) continue;
         const swungTime = Math.min(chordEnd - 0.02, Math.max(chordStart, applySwingToBeat(rawTime, swing)));
@@ -272,6 +289,7 @@ export function generateChordEvents(
       const clampedDur = Math.min(hit.duration, chordEnd - hit.time, gapLimit);
       if (clampedDur <= 0.005) continue;
       for (const midi of pitches) {
+        if (capped && out.length >= maxEvents) break;
         out.push({
           midi,
           time: hit.time,
@@ -283,4 +301,52 @@ export function generateChordEvents(
   }
 
   return out.sort((a, b) => a.time - b.time || a.midi - b.midi);
+}
+
+/**
+ * Generates timed chord NoteEvents across a voiced progression using the selected chord rhythm.
+ * Preserves global 2-bar phase across chords, clamps durations at chord and next-hit boundaries,
+ * and falls back to exact legacy sustained chords for 'sustain'.
+ */
+export function generateChordEvents(
+  voiced: number[][],
+  beats: number[],
+  rhythmId: ChordRhythmId = 'sustain',
+  options: ChordRhythmOptions = {},
+): NoteEvent[] {
+  const count = Math.min(voiced.length, beats.length);
+  if (count === 0) return [];
+  if (rhythmId === 'sustain') return sustainChordEvents(voiced, beats, count);
+
+  const pattern = getChordRhythm(rhythmId);
+  return scheduleChordHits(voiced, beats, count, pattern.loopBeats, pattern.hits, options);
+}
+
+/**
+ * Drives a voiced progression with an imported chord rhythm mask (e.g. extracted from a user MIDI file).
+ * Uses the same loop scheduling, swing and clamping as built-in rhythms. Falls back to sustained block
+ * chords when the pattern is not a usable chords pattern (wrong part, invalid loop, or no valid events).
+ */
+export function generateChordEventsFromPattern(
+  voiced: number[][],
+  beats: number[],
+  pattern: ImportedPattern,
+  options: ChordRhythmOptions = {},
+): NoteEvent[] {
+  const count = Math.min(voiced.length, beats.length);
+  if (count === 0) return [];
+
+  const loopBeats = pattern.loopBeats;
+  const hits: ChordRhythmHit[] = [];
+  if (pattern.part === 'chords' && Number.isFinite(loopBeats) && loopBeats > 0) {
+    for (const ev of pattern.events) {
+      const beat = ev.beat + (ev.offsetBeats ?? 0);
+      if (!Number.isFinite(beat) || beat < 0 || beat >= loopBeats) continue;
+      if (!Number.isFinite(ev.duration) || ev.duration <= 0) continue;
+      hits.push([beat, ev.duration, Number.isFinite(ev.velocity) ? ev.velocity : 0.6]);
+    }
+  }
+  if (hits.length === 0) return sustainChordEvents(voiced, beats, count);
+
+  return scheduleChordHits(voiced, beats, count, loopBeats, hits, options, MAX_CHORD_EVENTS);
 }
