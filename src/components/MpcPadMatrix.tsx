@@ -11,12 +11,19 @@ import {
 } from '../engine/sequencerLogic';
 import { resolvePadZoneIndex } from '../engine/padLayers';
 import {
+  resolveLiveLoopTapAction,
+  type LiveLoopCaptureSource,
+  type LiveLoopLengthBars,
+  type LiveLoopPadState,
+  type LiveLoopPadStatus,
+} from '../engine/liveLoop';
+import {
   CHORD_PAD_BANK,
   getSixteenLevelsOverride,
   type SixteenLevelsMode,
 } from '../engine/musicTheory';
 
-export type PadPerformMode = 'drums' | '16levels' | 'chords' | 'mute';
+export type PadPerformMode = 'drums' | '16levels' | 'chords' | 'mute' | 'liveloop';
 
 type PadUtilityKind = 'copy' | 'swap' | 'clear';
 interface PendingPadUtility {
@@ -48,7 +55,7 @@ interface MpcPadMatrixProps {
   onNoteRepeatDivChange: (div: NoteRepeatDivision) => void;
   onKeyFocusChange: (focus: 'pads' | 'piano') => void;
   onToggleChordStepRec: () => void;
-  onPadDown: (padIndex: number, velocity: number, zoneIndex?: number) => void;
+  onPadDown: (padIndex: number, velocity: number, zoneIndex?: number, shiftKey?: boolean) => void;
   onPadUp: (padIndex: number) => void;
   /** Total muted pads across all banks; falls back to the visible bank's count. */
   mutedPadCount?: number;
@@ -77,7 +84,66 @@ interface MpcPadMatrixProps {
   onDuplicateProgram?: () => void;
   onRenameProgram?: (id: string, name: string) => void;
   onDeleteProgram?: (id: string) => void;
+  /** One-Tap Live Loop mode (Task 6.2): capture source, loop length and per-pad loop state. */
+  liveLoopSource?: LiveLoopCaptureSource;
+  onLiveLoopSourceChange?: (src: LiveLoopCaptureSource) => void;
+  liveLoopBars?: LiveLoopLengthBars;
+  onLiveLoopBarsChange?: (bars: LiveLoopLengthBars) => void;
+  liveLoopStates?: Record<string, LiveLoopPadState>;
+  onStopAllLiveLoops?: () => void;
 }
+
+const LIVE_LOOP_SOURCES: { id: LiveLoopCaptureSource; label: string }[] = [
+  { id: 'synth', label: 'Keys/Synth' },
+  { id: 'drums', label: 'Drums' },
+  { id: 'mic', label: 'Mic' },
+  { id: 'usb', label: 'USB' },
+];
+
+const LIVE_LOOP_BAR_OPTIONS: { id: LiveLoopLengthBars; label: string }[] = [
+  { id: 1, label: '1B' },
+  { id: 2, label: '2B' },
+  { id: 4, label: '4B' },
+  { id: 8, label: '8B' },
+  { id: 0, label: 'Free' },
+];
+
+const LIVE_LOOP_STATUS_LABEL: Record<LiveLoopPadStatus, string> = {
+  empty: 'EMPTY',
+  armed: 'ARMED',
+  recording: 'REC',
+  playing: 'PLAY',
+  stopped: 'STOP',
+  'queued-start': 'QUEUE ▶',
+  'queued-stop': 'QUEUE ■',
+};
+
+const LIVE_LOOP_STATUS_STYLE: Record<LiveLoopPadStatus, string> = {
+  empty: '',
+  armed: 'bg-amber-950/50 border-amber-400 animate-pulse',
+  recording: 'bg-red-900/60 border-red-500 animate-pulse shadow-[inset_0_0_18px_rgba(239,68,68,0.55)]',
+  playing: 'bg-emerald-900/40 border-cyan-300 shadow-[inset_0_0_18px_rgba(52,211,153,0.4)]',
+  stopped: 'bg-[#1b202c] border-cyan-700/60',
+  'queued-start': 'bg-cyan-950/40 border-amber-400 animate-pulse',
+  'queued-stop': 'bg-amber-900/40 border-cyan-400 animate-pulse',
+};
+
+/** Corner badge text + style for loop-trigger pads (null = no badge). */
+const LOOP_BADGE: Record<LiveLoopPadStatus, { text: string; className: string } | null> = {
+  empty: null,
+  armed: { text: 'ARM', className: 'bg-amber-500/30 text-amber-200 animate-pulse' },
+  recording: { text: 'REC', className: 'bg-red-600/35 text-red-100 animate-pulse' },
+  playing: { text: 'LOOP', className: 'bg-emerald-500/30 text-cyan-100' },
+  stopped: { text: 'LOOP', className: 'bg-cyan-900/40 text-cyan-300/80' },
+  'queued-start': { text: 'NEXT', className: 'bg-amber-500/30 text-amber-100 animate-pulse' },
+  'queued-stop': { text: 'NEXT', className: 'bg-cyan-500/30 text-cyan-100 animate-pulse' },
+};
+
+const LOOP_PROGRESS_COLOR: Partial<Record<LiveLoopPadStatus, string>> = {
+  armed: 'bg-amber-400',
+  recording: 'bg-red-400',
+  playing: 'bg-emerald-400',
+};
 
 const PAD_COLOR_ORDER: PadAccentColor[] = ['rose', 'amber', 'sky', 'emerald', 'violet'];
 
@@ -196,6 +262,12 @@ export const MpcPadMatrix: React.FC<MpcPadMatrixProps> = ({
   onDuplicateProgram,
   onRenameProgram,
   onDeleteProgram,
+  liveLoopSource = 'synth',
+  onLiveLoopSourceChange,
+  liveLoopBars = 4,
+  onLiveLoopBarsChange,
+  liveLoopStates,
+  onStopAllLiveLoops,
 }) => {
   const [pendingUtility, setPendingUtility] = useState<PendingPadUtility | null>(null);
   const [paintMode, setPaintMode] = useState(false);
@@ -209,6 +281,11 @@ export const MpcPadMatrix: React.FC<MpcPadMatrixProps> = ({
   const mutedCount = mutedPadCount ?? pads.filter((p) => p.muted).length;
   const muteModeAvailable = typeof onTogglePadMute === 'function';
   const cancelUtility = useCallback(() => setPendingUtility(null), []);
+  const liveLoopStateList = Object.values(liveLoopStates ?? {});
+  const liveLoopActiveCount = liveLoopStateList.filter(
+    (st) => st.status === 'playing' || st.status === 'recording' || st.status === 'armed'
+  ).length;
+  const liveLoopAnyRunning = liveLoopStateList.some((st) => st.status !== 'empty' && st.status !== 'stopped');
 
   // Pad utilities only target real pads, so drop a pending op when leaving drum mode.
   useEffect(() => {
@@ -362,11 +439,13 @@ export const MpcPadMatrix: React.FC<MpcPadMatrixProps> = ({
               { id: 'drums', label: 'Pads' },
               { id: '16levels', label: '16 Levels' },
               { id: 'chords', label: 'Chords' },
+              { id: 'liveloop', label: 'Live Loop' },
             ] as { id: PadPerformMode; label: string }[]
           ).map((mode) => (
             <button
               key={mode.id}
               type="button"
+              data-testid={`pad-mode-${mode.id}`}
               onClick={() => onPerformModeChange(mode.id)}
               aria-pressed={performMode === mode.id}
               className={`px-2 py-1 rounded text-[11px] font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
@@ -718,6 +797,61 @@ export const MpcPadMatrix: React.FC<MpcPadMatrixProps> = ({
         </div>
       )}
 
+      {/* Live Loop Toolbar: capture source, loop length and Stop Loops (directly above the grid) */}
+      {performMode === 'liveloop' && (
+        <div
+          data-testid="liveloop-toolbar"
+          role="group"
+          aria-label="Live Loop Toolbar"
+          className="flex flex-wrap items-center gap-x-2 gap-y-1 rounded border border-emerald-500/40 bg-emerald-950/20 px-2 py-1 text-[11px]"
+        >
+          <div data-testid="liveloop-source" role="group" aria-label="Live Loop Source" className="flex items-center gap-0.5">
+            {LIVE_LOOP_SOURCES.map((src) => (
+              <button
+                key={src.id}
+                type="button"
+                onClick={() => onLiveLoopSourceChange?.(src.id)}
+                aria-pressed={liveLoopSource === src.id}
+                className={`px-1.5 py-0.5 rounded font-mono text-[10px] font-semibold whitespace-nowrap shrink-0 cursor-pointer transition-colors ${
+                  liveLoopSource === src.id
+                    ? 'bg-emerald-500 text-slate-950'
+                    : 'bg-[#1a1f2b] hover:bg-[#232a3b] text-[#b4bfd3] border border-[#2a3142]'
+                }`}
+              >
+                {src.label}
+              </button>
+            ))}
+          </div>
+          <div data-testid="liveloop-bars" role="group" aria-label="Live Loop Length" className="flex items-center gap-0.5">
+            {LIVE_LOOP_BAR_OPTIONS.map((opt) => (
+              <button
+                key={opt.id}
+                type="button"
+                onClick={() => onLiveLoopBarsChange?.(opt.id)}
+                aria-pressed={liveLoopBars === opt.id}
+                className={`px-1.5 py-0.5 rounded font-mono text-[10px] font-semibold whitespace-nowrap shrink-0 cursor-pointer transition-colors ${
+                  liveLoopBars === opt.id
+                    ? 'bg-amber-500 text-slate-950'
+                    : 'bg-[#1a1f2b] hover:bg-[#232a3b] text-[#b4bfd3] border border-[#2a3142]'
+                }`}
+              >
+                {opt.label}
+              </button>
+            ))}
+          </div>
+          <button
+            type="button"
+            data-testid="liveloop-stop-all"
+            onClick={onStopAllLiveLoops}
+            disabled={!onStopAllLiveLoops || !liveLoopAnyRunning}
+            title="Stop every live loop and cancel any capture in progress"
+            className="ml-auto px-2 py-0.5 rounded font-mono text-[10px] font-semibold whitespace-nowrap shrink-0 cursor-pointer bg-red-600/25 hover:bg-red-600/40 text-red-100 border border-red-500/50 disabled:opacity-40 disabled:cursor-not-allowed"
+          >
+            Stop Loops ({liveLoopActiveCount})
+          </button>
+        </div>
+      )}
+
       {/* 4x4 Iconic MPC Tactile Pad Grid (Bottom-Left = Pad 01, Top-Right = Pad 16) */}
       <div
         data-testid="mpc-pad-grid"
@@ -727,8 +861,19 @@ export const MpcPadMatrix: React.FC<MpcPadMatrixProps> = ({
           const pad = pads[padIndex];
           if (!pad) return null;
 
-          const isPadMode = performMode === 'drums' || performMode === 'mute';
+          const isLiveLoopMode = performMode === 'liveloop';
+          const isPadMode = performMode === 'drums' || performMode === 'mute' || isLiveLoopMode;
           const isMuteMode = performMode === 'mute';
+          const isLoopPad = pad.triggerMode === 'loop';
+          const loopState = liveLoopStates?.[pad.id];
+          const loopHasAudio = isLoopPad && !!pad.hasCustomSample;
+          // Loop-trigger pads read 'stopped' (not 'empty') outside Live Loop mode, where TAP = REC still applies.
+          const loopStatus: LiveLoopPadStatus =
+            loopState?.status ?? (loopHasAudio || (isLoopPad && !isLiveLoopMode) ? 'stopped' : 'empty');
+          const loopProgress = Math.min(1, Math.max(0, loopState?.progress ?? 0));
+          const showLoopVisuals = (isLiveLoopMode || isLoopPad) && isPadMode && loopStatus !== 'empty';
+          const loopBadge = showLoopVisuals ? LOOP_BADGE[loopStatus] : null;
+          const loopProgressColor = showLoopVisuals ? LOOP_PROGRESS_COLOR[loopStatus] : undefined;
           const flashKey = isPadMode ? pad.id : `${performMode}-${padIndex}`;
           const isFlashing = flashingPads.has(flashKey);
           const isSelected = performMode === 'drums' && pad.id === selectedPadId;
@@ -770,6 +915,12 @@ export const MpcPadMatrix: React.FC<MpcPadMatrixProps> = ({
           }
 
           if (isMuteMode) secondaryLabel = chokeBadge;
+          if (isLiveLoopMode) {
+            secondaryLabel =
+              resolveLiveLoopTapAction(loopStatus, loopHasAudio) === 'arm-record' && loopStatus === 'empty'
+                ? 'TAP = REC'
+                : LIVE_LOOP_STATUS_LABEL[loopStatus];
+          }
 
           const accessibleName = isPaintActive
             ? `Paint Pad ${pad.id} ${paintColor}`
@@ -779,6 +930,8 @@ export const MpcPadMatrix: React.FC<MpcPadMatrixProps> = ({
             ? `Mute Pad ${pad.id} ${pad.name}, ${pad.muted ? 'muted' : 'live'}`
             : isUtilityTarget
               ? `${pendingUtility?.kind === 'copy' ? 'Copy' : 'Swap'} ${pendingUtility?.sourcePadId} to Pad ${pad.id} ${pad.name}`
+              : isLiveLoopMode
+                ? `Live Loop Pad ${pad.id} ${LIVE_LOOP_STATUS_LABEL[loopStatus]}`
               : performMode === 'drums'
                 ? `Pad ${pad.id} ${pad.name}`
                 : performMode === '16levels'
@@ -793,6 +946,7 @@ export const MpcPadMatrix: React.FC<MpcPadMatrixProps> = ({
               data-pad-id={pad.id}
               data-active={isFlashing ? 'true' : 'false'}
               data-muted={pad.muted ? 'true' : 'false'}
+              data-loop-status={loopStatus}
               aria-pressed={isMuteMode ? pad.muted : undefined}
               onPointerDown={(e) => {
                 if (awaitingDestination) {
@@ -828,11 +982,11 @@ export const MpcPadMatrix: React.FC<MpcPadMatrixProps> = ({
                   const relY = Math.max(0, Math.min(1, (e.clientY - rect.top) / Math.max(1, rect.height)));
                   const zoneIndex = resolvePadZoneIndex(pad.zoneLayout, relX, relY);
                   if (zoneIndex !== undefined) {
-                    onPadDown(padIndex, vel, zoneIndex);
+                    onPadDown(padIndex, vel, zoneIndex, e.shiftKey);
                     return;
                   }
                 }
-                onPadDown(padIndex, vel);
+                onPadDown(padIndex, vel, undefined, e.shiftKey);
               }}
               onPointerUp={() => releasePad(padIndex)}
               onPointerLeave={() => releasePad(padIndex)}
@@ -840,6 +994,8 @@ export const MpcPadMatrix: React.FC<MpcPadMatrixProps> = ({
               className={`relative h-[68px] sm:h-[74px] rounded-md border-2 p-2 flex flex-col justify-between text-left transition-all duration-75 select-none cursor-pointer focus-visible:outline-2 focus-visible:outline-amber-400 ${
                 isFlashing
                   ? `${rim.active} scale-[0.97]`
+                  : showLoopVisuals && (isLiveLoopMode || loopStatus !== 'stopped')
+                    ? LIVE_LOOP_STATUS_STYLE[loopStatus]
                   : isUtilitySource
                     ? 'bg-sky-950/50 border-sky-400 ring-1 ring-sky-400/70'
                     : isUtilityTarget
@@ -851,8 +1007,18 @@ export const MpcPadMatrix: React.FC<MpcPadMatrixProps> = ({
                           : isSelected
                             ? `bg-[#212737] ${rim.selected}`
                             : `bg-[#1b202c] hover:bg-[#222838] ${rim.idle}`
-              } ${pad.muted && performMode === 'drums' ? 'opacity-45' : ''}`}
+              } ${showLoopVisuals && !isLiveLoopMode && loopStatus === 'stopped' ? 'ring-1 ring-cyan-500/40' : ''} ${
+                pad.muted && performMode === 'drums' ? 'opacity-45' : ''
+              }`}
             >
+              {loopProgressColor && (
+                <span
+                  aria-hidden="true"
+                  data-testid="liveloop-progress"
+                  className={`pointer-events-none absolute left-0 bottom-0 h-1 rounded-b-[4px] transition-[width] duration-100 ease-linear ${loopProgressColor}`}
+                  style={{ width: `${(loopProgress * 100).toFixed(1)}%` }}
+                />
+              )}
               {showZones && (
                 <span
                   aria-hidden="true"
@@ -888,6 +1054,13 @@ export const MpcPadMatrix: React.FC<MpcPadMatrixProps> = ({
                   </span>
                 ) : isUtilitySource ? (
                   <span className="font-mono text-[9px] font-bold text-sky-300">SRC</span>
+                ) : loopBadge ? (
+                  <span
+                    data-testid="pad-loop-badge"
+                    className={`shrink-0 rounded-sm px-1 font-mono text-[9px] font-bold leading-[14px] tracking-wider ${loopBadge.className}`}
+                  >
+                    {loopBadge.text}
+                  </span>
                 ) : (
                   keyFocus === 'pads' &&
                   keyHint && (
@@ -941,6 +1114,13 @@ export const MpcPadMatrix: React.FC<MpcPadMatrixProps> = ({
               Pad Mute ·{' '}
               <strong className="text-red-300 font-medium">Tap pads to mute / unmute</strong>
             </>
+          ) : performMode === 'liveloop' ? (
+            <>
+              Live Loop ·{' '}
+              <strong className="text-emerald-300 font-medium">
+                Tap a pad to record · tap again to stop / restart on the bar
+              </strong>
+            </>
           ) : performMode === 'chords' ? (
             <>
               Chord Mode ·{' '}
@@ -976,6 +1156,8 @@ export const MpcPadMatrix: React.FC<MpcPadMatrixProps> = ({
               ? `16 Levels (${sixteenLevelsMode})`
               : performMode === 'mute'
                 ? `${mutedCount} muted`
+                : performMode === 'liveloop'
+                  ? `${liveLoopActiveCount} loop${liveLoopActiveCount === 1 ? '' : 's'} active`
                 : 'Velocity Pads'}
           </span>
         )}

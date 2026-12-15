@@ -85,3 +85,20 @@ Roadmap for adding multi-channel audio I/O, modular community FX plugins, multim
 
 ### Task 5.5 — Instant Multi-Program Song Switching
 - [x] Add a **Program Switcher** (`Prog` select with `+ New`, `Dup`, `Rename`, `Del`) that keeps each drum program's pad banks and sample buffers (`snapshotPadBuffers` / `restorePadBuffers`) so programs switch instantly, persist via `projectStore` (`drumPrograms`, `activeProgramId`), and reset on New Project.
+
+## Epic 6: Live Loop Pads (Ableton-Style Clip Looping)
+
+### Task 6.1 — Pad Loop Trigger Mode & Bar-Quantized Launch (`src/engine/sequencerLogic.ts`, `src/engine/audioEngine.ts`, `src/components/SampleEditorScreen.tsx`)
+- [x] Extend `PadTriggerMode` from `'oneshot' | 'noteon'` to `'oneshot' | 'noteon' | 'loop'` and add a `Loop (Toggle)` option in `SampleEditorScreen.tsx`.
+- [x] Update `triggerPadImmediate` in `audioEngine.ts` to support `source.loop = true` with `loopStart` / `loopEnd` slice bounds and bar-quantized start/stop toggling synced to the master transport clock.
+
+### Task 6.2 — One-Tap Keys/Audio-to-Loop-Pad Capture (`src/App.tsx`, `src/engine/audioEngine.ts`, `src/components/MpcPadMatrix.tsx`)
+- [x] Add `'liveloop'` to `PadPerformMode` in `MpcPadMatrix.tsx` alongside `'drums' | '16levels' | 'chords' | 'mute'`.
+- [x] Implement a 3-state live-loop pad lifecycle:
+  - **Tap empty pad**: arms bar-quantized recording from live **keys/synth** (`synthBus`), **drums**, or **mic/USB input** for a chosen bar length (`1 / 2 / 4 / 8` bars or free bar-quantized stop).
+  - **Tap again (or reach bar end)**: commits the recorded `AudioBuffer` onto the pad with `triggerMode: 'loop'` and immediately begins looping in sync so you can layer Drums, Bass, E. Piano, and Synth on adjacent pads.
+  - **Tap playing pad**: queues a bar-quantized stop/start toggle to drop parts in and out live.
+
+### Task 6.3 — Loop State Visuals & MIDI Controller Feedback (`src/components/MpcPadMatrix.tsx`, `src/hooks/useMidiInputs.ts`)
+- [x] Display live pad loop states on-screen (pulsing red/amber = armed or recording, solid cyan/green = playing loop, dim = stopped/loaded, flashing = queued) with a bar-progress indicator.
+- [x] Support optional MIDI output LED feedback so compatible pad controllers mirror recording, playing, and stopped loop states.

@@ -476,7 +476,7 @@ function oneOf<T extends string>(v: unknown, allowed: readonly T[], fallback: T)
 }
 
 const PAD_COLORS: readonly PadAccentColor[] = ['rose', 'amber', 'sky', 'emerald', 'violet'];
-const TRIGGER_MODES: readonly PadTriggerMode[] = ['oneshot', 'noteon'];
+const TRIGGER_MODES: readonly PadTriggerMode[] = ['oneshot', 'noteon', 'loop'];
 const TRACK_TYPES: readonly SequenceTrack['type'][] = ['pad', 'synth', 'chordProg'];
 const STEP_COUNTS = [16, 32, 64] as const;
 
@@ -591,6 +591,10 @@ function sanitizePad(saved: Raw, base: PadConfig, validPadIds: ReadonlySet<strin
   if (VALID_ZONE_LAYOUTS.includes(saved.zoneLayout as never)) {
     pad.zoneLayout = saved.zoneLayout as PadConfig['zoneLayout'];
   }
+  const loopBpm = optionalNum(saved.loopBpm, 20, 400);
+  if (loopBpm !== undefined) pad.loopBpm = loopBpm;
+  const loopBars = optionalNum(saved.loopBars, 0, 64);
+  if (loopBars !== undefined && loopBars > 0) pad.loopBars = Math.round(loopBars);
   // chopSampleId is intentionally never restored: Chop Studio samples are not persisted.
   return pad;
 }

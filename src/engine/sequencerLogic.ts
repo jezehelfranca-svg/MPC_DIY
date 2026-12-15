@@ -1,7 +1,7 @@
 import { midiNumberToNoteName } from './musicTheory';
 
 export type PadBankId = 'A' | 'B' | 'C' | 'D';
-export type PadTriggerMode = 'oneshot' | 'noteon';
+export type PadTriggerMode = 'oneshot' | 'noteon' | 'loop';
 export type NoteRepeatDivision = '4n' | '8n' | '8t' | '16n' | '16t' | '32n';
 
 export type PadAccentColor = 'rose' | 'amber' | 'sky' | 'emerald' | 'violet';
@@ -64,6 +64,8 @@ export interface PadConfig {
   linkedPadIds?: string[]; // pads that also fire when this pad is hit (simultaneous trigger)
   submix?: PadSubmixId; // drum sub-mix routing; undefined = 'drum'
   zoneLayout?: PadZoneLayout; // finger-drumming pad zones; undefined = 'off'
+  loopBpm?: number; // tempo the loop sample was captured at; loop pads follow project tempo via bpm / loopBpm
+  loopBars?: number; // captured loop length in bars (UI label)
 }
 
 const ROOT_NOTE_MIN_MIDI = 24; // C1

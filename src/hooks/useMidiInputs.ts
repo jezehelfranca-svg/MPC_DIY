@@ -6,7 +6,9 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   autoPickPorts,
+  isLoopbackMidiPortName,
   loadSavedControllerProfile,
+  resolveMidiNoteForPadIndex,
   saveControllerProfile,
   updateTransportBinding,
   type ControllerProfile,
@@ -27,6 +29,7 @@ import {
   MidiClockReceiver,
   MidiClockSender,
   detectClockFeedbackRisk,
+  isLoopbackPortName,
   isSystemRealtimeMessage,
   loadSavedMidiSyncConfig,
   parseSongPositionPointer,
@@ -65,6 +68,12 @@ export interface UseMidiInputsResult {
   resolvedCtrlPortId: string | null;
   resolvedClockOutPortId: string | null;
   resolvedClockInPortId: string | null;
+  /** Connected, non-loopback output port used for optional pad LED feedback (null = off). */
+  resolvedLedOutPortId: string | null;
+  /** Sends a pad LED velocity (0 = off) for a pad index, only when LED feedback is enabled. */
+  sendPadLedState: (padIndex: number, velocity: number) => void;
+  /** Turns off every pad LED this hook has lit. */
+  clearPadLeds: () => void;
   profile: ControllerProfile;
   setProfile: (next: ControllerProfile | ((prev: ControllerProfile) => ControllerProfile)) => void;
   syncConfig: MidiSyncConfig;
@@ -92,6 +101,33 @@ const DEFAULT_SYNC_STATUS: MidiSyncRuntimeStatus = {
   warning: null,
   clockLostAtMs: null,
 };
+
+function isLedSafePort(port: MidiPortSummary): boolean {
+  return port.state !== 'disconnected' && !isLoopbackMidiPortName(port.name) && !isLoopbackPortName(port.name);
+}
+
+/**
+ * Picks the LED output port. Explicit selections (id, then unique name) must still be connected and
+ * non-loopback; with no selection ('Auto / Off') it returns null so no unintended MIDI port receives LED notes.
+ */
+function resolveLedOutputPort(
+  outputPorts: MidiPortSummary[],
+  selectedId: string,
+  selectedName: string
+): string | null {
+  const candidates = outputPorts.filter(isLedSafePort);
+  if (selectedId === '__none__' || candidates.length === 0) return null;
+  const uniqueByName = (name: string): string | null => {
+    const matches = candidates.filter((p) => p.name === name);
+    return matches.length === 1 ? matches[0].id : null;
+  };
+  if (selectedId) {
+    if (candidates.some((p) => p.id === selectedId)) return selectedId;
+    return selectedName ? uniqueByName(selectedName) : null;
+  }
+  if (selectedName) return uniqueByName(selectedName);
+  return null;
+}
 
 export function useMidiInputs(
   callbacks: Omit<MidiRouterCallbacks, 'onLearnedBinding' | 'onMonitor'> & MidiSyncCallbacks
@@ -121,6 +157,11 @@ export function useMidiInputs(
   const resolvedClockInPortIdRef = useRef<string | null>(null);
   const clockInPortNameRef = useRef<string>('');
   const monitorSeqRef = useRef(100_000);
+  const resolvedLedOutPortIdRef = useRef<string | null>(null);
+  /** Last velocity sent per `portId|channel|note`; only lit (non-zero) entries are kept. */
+  const ledSentRef = useRef<Map<string, { portId: string; channel: number; note: number; velocity: number }>>(
+    new Map()
+  );
 
   const pushSyncMonitor = useCallback((portName: string, summary: string, action: string) => {
     setMonitorLog((prev) => [
@@ -248,6 +289,15 @@ export function useMidiInputs(
   resolvedClockInPortIdRef.current = resolvedClockInPortId;
   clockInPortNameRef.current =
     ports.find((p) => p.id === resolvedClockInPortId)?.name || syncConfig.clockInPortName || '';
+
+  const resolvedLedOutPortId = useMemo(() => {
+    const ledId = profile.ledOutputPortId ?? '';
+    const ledName = profile.ledOutputPortName ?? '';
+    // Auto / Off: no explicit port chosen → never guess a destination by name
+    if (!ledId && !ledName) return null;
+    return resolveLedOutputPort(outputPorts, ledId, ledName);
+  }, [outputPorts, profile.ledOutputPortId, profile.ledOutputPortName]);
+  resolvedLedOutPortIdRef.current = resolvedLedOutPortId;
 
   const syncFeedbackWarning = useMemo(
     () =>
@@ -448,6 +498,55 @@ export function useMidiInputs(
 
   const clearMonitor = useCallback(() => setMonitorLog([]), []);
 
+  const clearPadLeds = useCallback(() => {
+    const sent = ledSentRef.current;
+    for (const entry of sent.values()) {
+      const output = outputsMapRef.current.get(entry.portId);
+      if (!output || output.state !== 'connected') continue;
+      try {
+        output.send([0x80 | (entry.channel - 1), entry.note, 0]);
+      } catch {
+        // ignore transient send errors on hot-unplug
+      }
+    }
+    sent.clear();
+  }, []);
+
+  const sendPadLedState = useCallback((padIndex: number, velocity: number) => {
+    const current = profileRef.current;
+    if (current.ledFeedbackEnabled !== true) return;
+    const portId = resolvedLedOutPortIdRef.current;
+    if (!portId) return;
+    const output = outputsMapRef.current.get(portId);
+    if (!output || output.state !== 'connected') return;
+    const note = resolveMidiNoteForPadIndex(current.padMapPreset, padIndex, current.bankBMode);
+    if (note === null) return;
+    const channel = Math.max(1, Math.min(16, Math.round(current.padChannel)));
+    const vel = Math.max(0, Math.min(127, Math.round(velocity)));
+    const key = `${portId}|${channel}|${note}`;
+    const previous = ledSentRef.current.get(key)?.velocity ?? 0;
+    if (previous === vel) return;
+    try {
+      output.send(vel > 0 ? [0x90 | (channel - 1), note, vel] : [0x80 | (channel - 1), note, 0]);
+    } catch {
+      return;
+    }
+    if (vel > 0) ledSentRef.current.set(key, { portId, channel, note, velocity: vel });
+    else ledSentRef.current.delete(key);
+  }, []);
+
+  // Switch lit LEDs off whenever the feedback target changes (disable, port swap, remap, channel change),
+  // on unmount, and when the page unloads. Cleanup runs before the next effect pass re-sends state.
+  const ledEnabled = profile.ledFeedbackEnabled === true;
+  useEffect(() => {
+    const onUnload = () => clearPadLeds();
+    window.addEventListener('beforeunload', onUnload);
+    return () => {
+      window.removeEventListener('beforeunload', onUnload);
+      clearPadLeds();
+    };
+  }, [clearPadLeds, ledEnabled, resolvedLedOutPortId, profile.padMapPreset, profile.bankBMode, profile.padChannel]);
+
   const panicMidi = useCallback(() => {
     routerRef.current?.panic();
     if (syncConfigRef.current.role === 'send') {
@@ -476,6 +575,10 @@ export function useMidiInputs(
       }
       for (const output of midiAccess.outputs.values()) {
         if (output.state === 'connected') currentOutputs.set(output.id, output);
+      }
+      // Forget LEDs on any output that just vanished (nothing can be sent to it any more).
+      for (const [key, entry] of ledSentRef.current.entries()) {
+        if (!currentOutputs.has(entry.portId)) ledSentRef.current.delete(key);
       }
       outputsMapRef.current = currentOutputs;
 
@@ -625,6 +728,9 @@ export function useMidiInputs(
     resolvedCtrlPortId: resolved.controlPortId,
     resolvedClockOutPortId,
     resolvedClockInPortId,
+    resolvedLedOutPortId,
+    sendPadLedState,
+    clearPadLeds,
     profile,
     setProfile,
     syncConfig,
