@@ -65,6 +65,31 @@ export interface ControllerProfile {
   pickupMode: KnobPickupMode;
   /** Learned transport bindings (Software Control Port). */
   transportBindings: Partial<Record<TransportActionId, MidiTransportBinding>>;
+  /** 'specific' (default) accepts only the Performance Port; 'all' accepts every non-excluded input port. */
+  midiInPortMode?: MidiInPortMode;
+  /** 'all' (default) or 1-based channel 1..16 accepted from performance input. */
+  midiInChannelFilter?: MidiInChannelFilter;
+  /** Whether 0xC0 Program Change messages switch kits / patches (default true). */
+  programChangeEnabled?: boolean;
+  /** Optional pad LED feedback to a controller output port (default false; controller-dependent). */
+  ledFeedbackEnabled?: boolean;
+  /** Selected LED output port id ('' = auto / off). */
+  ledOutputPortId?: string;
+  /** Selected LED output port name, used to re-resolve after port id changes. */
+  ledOutputPortName?: string;
+}
+
+export type MidiInPortMode = 'all' | 'specific';
+export type MidiInChannelFilter = 'all' | number;
+
+/** True for obvious virtual / loopback MIDI port names that must never feed back into performance input. */
+export function isLoopbackMidiPortName(name: string): boolean {
+  return /\bloopmidi\b|\biac\s*driver\b|\bthrough\b|\bvirtual\b/i.test(name);
+}
+
+export function sanitizeMidiInChannelFilter(value: unknown): MidiInChannelFilter {
+  if (typeof value === 'number' && Number.isInteger(value) && value >= 1 && value <= 16) return value;
+  return 'all';
 }
 
 /**
@@ -110,6 +135,27 @@ export function resolvePadIndexForNote(preset: PadMapPresetId, midiNote: number)
   return BANK_B_KIT_MAP[offset - 8];
 }
 
+/**
+ * Inverse of resolvePadIndexForNote: the MIDI note whose press triggers `padIndex`
+ * (and therefore the note an LED-capable controller expects for that pad).
+ * Returns null for pads with no physical note, and for Bank B in 'perform' mode
+ * (notes 44..51 launch scenes there, so lighting them would mislead the player).
+ */
+export function resolveMidiNoteForPadIndex(
+  preset: PadMapPresetId,
+  padIndex: number,
+  bankBMode: BankBMode
+): number | null {
+  if (!Number.isInteger(padIndex) || padIndex < 0 || padIndex > 15) return null;
+  if (preset === 'legacy-16') return 36 + padIndex;
+  if (padIndex >= 8) {
+    return bankBMode === 'kit' ? 44 + (padIndex - 8) : null;
+  }
+  const map = preset === 'mpk-stock-a' ? BANK_A_STOCK_MAP : BANK_A_CUSTOM_MAP;
+  const slot = map.indexOf(padIndex);
+  return slot >= 0 ? 36 + slot : null;
+}
+
 export function createDefaultControllerProfile(preset: PadMapPresetId = 'legacy-16'): ControllerProfile {
   return {
     id: preset === 'legacy-16' ? 'profile-legacy-16' : `profile-${preset}`,
@@ -130,6 +176,12 @@ export function createDefaultControllerProfile(preset: PadMapPresetId = 'legacy-
     fxCcStart: 20,
     pickupMode: 'immediate',
     transportBindings: {},
+    midiInPortMode: 'specific',
+    midiInChannelFilter: 'all',
+    programChangeEnabled: true,
+    ledFeedbackEnabled: false,
+    ledOutputPortId: '',
+    ledOutputPortName: '',
   };
 }
 
@@ -220,6 +272,12 @@ export function loadSavedControllerProfile(): ControllerProfile {
       transportBindings: parsed.transportBindings && typeof parsed.transportBindings === 'object'
         ? parsed.transportBindings
         : {},
+      midiInPortMode: parsed.midiInPortMode === 'all' ? 'all' : 'specific',
+      midiInChannelFilter: sanitizeMidiInChannelFilter(parsed.midiInChannelFilter),
+      programChangeEnabled: typeof parsed.programChangeEnabled === 'boolean' ? parsed.programChangeEnabled : true,
+      ledFeedbackEnabled: typeof parsed.ledFeedbackEnabled === 'boolean' ? parsed.ledFeedbackEnabled : false,
+      ledOutputPortId: typeof parsed.ledOutputPortId === 'string' ? parsed.ledOutputPortId : '',
+      ledOutputPortName: typeof parsed.ledOutputPortName === 'string' ? parsed.ledOutputPortName : '',
     };
   } catch {
     return createDefaultControllerProfile('legacy-16');

@@ -3,7 +3,7 @@ import { Volume2 } from 'lucide-react';
 import { TransportBar } from './components/TransportBar';
 import { MpcPadMatrix, type PadPerformMode } from './components/MpcPadMatrix';
 import { QLinkPanel, type QLinkBank, type QLinkParam } from './components/QLinkPanel';
-import { PadLayersPanel, SampleEditorScreen } from './components/SampleEditorScreen';
+import { PadLayersPanel, SampleEditorScreen, type PadCaptureSource } from './components/SampleEditorScreen';
 import { SequencerScreen } from './components/SequencerScreen';
 import { SynthAiScreen } from './components/SynthAiScreen';
 import { TorusMatrixScreen } from './components/TorusMatrixScreen';
@@ -36,6 +36,19 @@ import {
 import type { ArrangeSlot } from './engine/chop/arrangement';
 import { MpcKeybed, type KeybedTarget } from './components/MpcKeybed';
 import { mpcAudio, type PadBufferSnapshot } from './engine/audioEngine';
+import {
+  barDurationSec,
+  computeBarProgress,
+  computeExactLoopFrames,
+  getLoopPadLedVelocity,
+  nextBarBoundaryTime,
+  resolveLiveLoopTapAction,
+  type LiveLoopCaptureSource,
+  type LiveLoopLengthBars,
+  type LiveLoopPadState,
+  type LiveLoopPadStatus,
+} from './engine/liveLoop';
+import { isValidAudioOutputMode, type AudioOutputMode } from './engine/audioRouting';
 import { PerformFxStrip } from './components/PerformFxStrip';
 import { EMPTY_PERFORM_FX, PERFORM_FX, type PerformFxId, type PerformFxValues } from './engine/performFx';
 import {
@@ -62,6 +75,7 @@ import {
   type SynthPatch,
 } from './engine/patchDesigner';
 import {
+  SOUND_DESIGN_CATALOG,
   findSoundDesignByName,
   getSoundDesignPatchById,
 } from './engine/soundDesignCatalog';
@@ -521,6 +535,44 @@ const PIANO_KEY_MAP_OFFSETS: Record<string, { note: string; octaveAdd: number }>
   ';': { note: 'E', octaveAdd: 1 },
 };
 
+const AUDIO_OUTPUT_MODE_STORAGE_KEY = 'mpc_audio_output_mode';
+const AUDIO_OUTPUT_DEVICE_STORAGE_KEY = 'mpc_audio_output_device_id';
+
+function readStoredAudioOutputMode(): AudioOutputMode {
+  try {
+    const raw = window.localStorage.getItem(AUDIO_OUTPUT_MODE_STORAGE_KEY);
+    return isValidAudioOutputMode(raw) ? raw : 'main-and-tracks';
+  } catch (_) {
+    return 'main-and-tracks';
+  }
+}
+
+function readStoredAudioOutputDeviceId(): string {
+  try {
+    return window.localStorage.getItem(AUDIO_OUTPUT_DEVICE_STORAGE_KEY) ?? '';
+  } catch (_) {
+    return '';
+  }
+}
+
+/** Push the effective per-track mix (plus each track's output route) to the audio engine. */
+function syncTrackMixToAudio(
+  session: TimelineSession,
+  mixMap: ReturnType<typeof resolveEffectiveTrackMixMap>
+): void {
+  const trackById = new Map(session.tracks.map((t) => [t.id, t]));
+  mpcAudio.syncTimelineTrackMix(
+    Array.from(mixMap.values(), (m) => {
+      const t = trackById.get(m.trackId);
+      return {
+        ...m,
+        outputRoute: t?.outputRoute,
+        routeRemoveFromMain: t?.routeRemoveFromMain,
+      };
+    })
+  );
+}
+
 export default function App() {
   // Navigation & Audio State
   const [activeScreen, setActiveScreen] = useState<ActiveScreen>('sampler');
@@ -701,6 +753,31 @@ export default function App() {
   // Sampling Recording & Chop Flip State
   const [isMicRecording, setIsMicRecording] = useState(false);
   const [isResampling, setIsResampling] = useState(false);
+  const [recordSource, setRecordSource] = useState<PadCaptureSource>('mic');
+  const [extCaptureSource, setExtCaptureSource] = useState<'system' | 'usb' | null>(null);
+  const extCaptureSourceRef = useRef<'system' | 'usb' | null>(null);
+  const extCapturePadRef = useRef<string>('');
+  /** True while startRecordingToPad() is awaiting capture permission (guards against a second click). */
+  const extCapturePendingRef = useRef(false);
+  const [usbAudioInputs, setUsbAudioInputs] = useState<{ deviceId: string; label: string }[]>([]);
+  const [selectedUsbInputId, setSelectedUsbInputId] = useState('');
+  // One-Tap Live Loop (Task 6.2)
+  const [liveLoopSource, setLiveLoopSource] = useState<LiveLoopCaptureSource>('synth');
+  const [liveLoopBars, setLiveLoopBars] = useState<LiveLoopLengthBars>(4);
+  const [liveLoopStates, setLiveLoopStates] = useState<Record<string, LiveLoopPadState>>({});
+  const liveLoopStatesRef = useRef<Record<string, LiveLoopPadState>>({});
+  /** Audio time of the transport's bar 1 downbeat; every loop launch / stop is quantized to this grid. */
+  const barAnchorAudioTimeRef = useRef<number | null>(null);
+  /** Bar-1 time reserved for a transport auto-started by a Live Loop tap (the scheduler adopts it). */
+  const pendingBarAnchorRef = useRef<number | null>(null);
+  /** Tempo each capture was armed at, locked so a mid-take tempo change cannot skew the quantization. */
+  const liveLoopLockedBpmRef = useRef<Map<string, number>>(new Map());
+  /** Pads whose capture is being finalized (guards against a second commit while finishing). */
+  const liveLoopCommittingRef = useRef<Set<string>>(new Set());
+  /** Monotonic source of per-pad transition tokens: a stale async task can never match a fresh token. */
+  const liveLoopTokenCounterRef = useRef(0);
+  const liveLoopDeadlineTimersRef = useRef<Map<string, number>>(new Map());
+  const liveLoopTapRef = useRef<(pad: PadConfig, toggleOnly?: boolean, shiftKey?: boolean) => void>(() => {});
   const [isFlipPlaying, setIsFlipPlaying] = useState(false);
   const [playingFlipSlotIndex, setPlayingFlipSlotIndex] = useState(-1);
   const [isBouncingFlip, setIsBouncingFlip] = useState(false);
@@ -920,6 +997,47 @@ export default function App() {
     }
     return undefined;
   }, []);
+
+  const publishLiveLoopStates = useCallback((next: Record<string, LiveLoopPadState>) => {
+    liveLoopStatesRef.current = next;
+    setLiveLoopStates(next);
+  }, []);
+
+  /**
+   * Stop All / New Project / program switch: invalidates every pending loop transition, cancels the
+   * capture, silences all loops and rebuilds the per-pad states ('stopped' for loop pads that hold a
+   * sample, otherwise 'empty' i.e. absent).
+   */
+  const resetLiveLoops = useCallback(
+    (banks?: Record<PadBankId, PadConfig[]>) => {
+      liveLoopTokenCounterRef.current += 1;
+      liveLoopDeadlineTimersRef.current.forEach((id) => window.clearTimeout(id));
+      liveLoopDeadlineTimersRef.current.clear();
+      liveLoopCommittingRef.current.clear();
+      liveLoopLockedBpmRef.current.clear();
+      mpcAudio.cancelLiveLoopCapture();
+      mpcAudio.stopAllLoopingPads();
+      const prev = liveLoopStatesRef.current;
+      const source = banks ?? padBanksRef.current;
+      const next: Record<string, LiveLoopPadState> = {};
+      for (const b of PAD_BANK_IDS) {
+        for (const p of source[b]) {
+          if (p.triggerMode !== 'loop' || !p.hasCustomSample) continue;
+          next[p.id] = {
+            padId: p.id,
+            status: 'stopped',
+            lengthBars: prev[p.id]?.lengthBars ?? 4,
+            recordedBars: p.loopBars ?? 0,
+            progress: 0,
+            captureSource: prev[p.id]?.captureSource ?? 'synth',
+            token: ++liveLoopTokenCounterRef.current,
+          };
+        }
+      }
+      publishLiveLoopStates(next);
+    },
+    [publishLiveLoopStates]
+  );
 
   const selectedPadConfig = useMemo(() => {
     for (const b of ['A', 'B', 'C', 'D'] as PadBankId[]) {
@@ -1167,6 +1285,7 @@ export default function App() {
     (programs: DrumProgramSlot[], target: DrumProgramSlot) => {
       // Silence the previous program's voices before its buffers are swapped out
       mpcAudio.stopAll();
+      resetLiveLoops(target.padBanks);
       const snapshot = programBufferSnapshotsRef.current.get(target.id);
       // Programs without a stored snapshot (loaded from a project) start from factory sounds
       mpcAudio.restorePadBuffers(snapshot ?? { buffers: new Map(), pendingPcm: new Map() });
@@ -1183,7 +1302,7 @@ export default function App() {
       projectGenerationRef.current += 1;
       resetHistory();
     },
-    [replacePadBanks, resetHistory]
+    [replacePadBanks, resetHistory, resetLiveLoops]
   );
 
   const handleSelectProgram = useCallback(
@@ -1530,7 +1649,7 @@ export default function App() {
         automationLanesRef.current,
         automationModeRef.current !== 'off'
       );
-      mpcAudio.syncTimelineTrackMix(mixMap.values());
+      syncTrackMixToAudio(next, mixMap);
 
       // If clips, instruments, or loop settings changed while playing Timeline, immediately resync lookahead
       if (
@@ -1565,7 +1684,7 @@ export default function App() {
         automationLanesRef.current,
         automationModeRef.current !== 'off'
       );
-      mpcAudio.syncTimelineTrackMix(mixMap.values());
+      syncTrackMixToAudio(next, mixMap);
 
       if (patchTrack.monitor !== undefined && isAudioRecordingRef.current && audioRecordingTrackIdRef.current === trackId) {
         mpcAudio.setTimelineAudioMonitor(Boolean(patchTrack.monitor));
@@ -1657,6 +1776,96 @@ export default function App() {
   const [isAudioRecording, setIsAudioRecording] = useState<boolean>(false);
   const [audioRecordingTrackId, setAudioRecordingTrackId] = useState<string | null>(null);
   const [audioInputLevel, setAudioInputLevel] = useState<number>(0);
+
+  // Machine-local multichannel output settings (not part of the project file).
+  const [audioOutputMode, setAudioOutputMode] = useState<AudioOutputMode>(readStoredAudioOutputMode);
+  const [audioOutputDeviceId, setAudioOutputDeviceId] = useState<string>(readStoredAudioOutputDeviceId);
+  const [audioOutputDevices, setAudioOutputDevices] = useState<{ deviceId: string; label: string }[]>([]);
+  const [maxOutputChannels, setMaxOutputChannels] = useState<number>(() => mpcAudio.getMaxOutputChannels());
+  const [outputStatusMessage, setOutputStatusMessage] = useState<string | null>(null);
+  // Last device the engine actually switched to ('' = system default), and a requested-but-not-yet-applied id.
+  const appliedOutputDeviceRef = useRef<string>('');
+  const pendingOutputDeviceIdRef = useRef<string | null>(audioOutputDeviceId !== '' ? audioOutputDeviceId : null);
+
+  const refreshAudioOutputs = useCallback(async () => {
+    const devices = await mpcAudio.enumerateAudioOutputs();
+    setAudioOutputDevices(devices);
+    setMaxOutputChannels(mpcAudio.getMaxOutputChannels());
+  }, []);
+
+  // Persist the device id only after the engine confirms the switch (ok === true).
+  const applyAudioOutputDevice = useCallback(async (deviceId: string) => {
+    const result = await mpcAudio.setOutputDevice(deviceId);
+    setMaxOutputChannels(result.maxChannels);
+    if (result.ok) {
+      appliedOutputDeviceRef.current = deviceId;
+      if (pendingOutputDeviceIdRef.current === deviceId) pendingOutputDeviceIdRef.current = null;
+      try {
+        window.localStorage.setItem(AUDIO_OUTPUT_DEVICE_STORAGE_KEY, deviceId);
+      } catch (_) {
+        // storage unavailable: setting stays session-only
+      }
+      setOutputStatusMessage(null);
+    } else if (!result.reason?.startsWith('superseded')) {
+      // Real failure: show the device that is actually in use again and drop the stale request.
+      if (pendingOutputDeviceIdRef.current === deviceId) pendingOutputDeviceIdRef.current = null;
+      setAudioOutputDeviceId(appliedOutputDeviceRef.current);
+      setOutputStatusMessage(result.reason ?? 'Could not switch output device.');
+    }
+  }, []);
+
+  const handleAudioOutputDeviceChange = useCallback(
+    (deviceId: string) => {
+      setAudioOutputDeviceId(deviceId);
+      pendingOutputDeviceIdRef.current = deviceId;
+      // Without a running AudioContext there is nothing to switch yet: the effect below retries once running.
+      if (audioState === 'running') void applyAudioOutputDevice(deviceId);
+    },
+    [applyAudioOutputDevice, audioState]
+  );
+
+  useEffect(() => {
+    try {
+      window.localStorage.setItem(AUDIO_OUTPUT_MODE_STORAGE_KEY, audioOutputMode);
+    } catch (_) {
+      // storage unavailable: setting stays session-only
+    }
+    mpcAudio.setAudioOutputMode(audioOutputMode);
+    setMaxOutputChannels(mpcAudio.getMaxOutputChannels());
+  }, [audioOutputMode, audioState]);
+
+  // Apply the remembered / requested output device as soon as the AudioContext is running.
+  useEffect(() => {
+    if (audioState !== 'running') return;
+    const pending = pendingOutputDeviceIdRef.current;
+    if (pending === null || pending === appliedOutputDeviceRef.current) {
+      pendingOutputDeviceIdRef.current = null;
+      return;
+    }
+    void applyAudioOutputDevice(pending);
+  }, [audioState, applyAudioOutputDevice]);
+
+  useEffect(() => {
+    if (activeScreen === 'mixer') void refreshAudioOutputs();
+  }, [activeScreen, refreshAudioOutputs]);
+
+  // Drop channel strips for removed tracks (delete / project load / new project) and re-apply routes.
+  const timelineTracksForRouting = timelineSession?.tracks;
+  useEffect(() => {
+    mpcAudio.cleanupRemovedTimelineTrackBuses(new Set((timelineTracksForRouting ?? []).map((t) => t.id)));
+    const session = timelineSessionRef.current;
+    if (session && session.tracks.length > 0) {
+      syncTrackMixToAudio(
+        session,
+        resolveEffectiveTrackMixMap(
+          session,
+          timelinePlayheadTickRef.current,
+          automationLanesRef.current,
+          automationModeRef.current !== 'off'
+        )
+      );
+    }
+  }, [timelineTracksForRouting]);
 
   const isAudioRecordingRef = useRef<boolean>(false);
   const audioRecordingTrackIdRef = useRef<string | null>(null);
@@ -2670,7 +2879,7 @@ export default function App() {
   ]);
 
   const firePadOnce = useCallback(
-    (padIndex: number, velocity: number, zoneIndex?: number) => {
+    (padIndex: number, velocity: number, zoneIndex?: number, shiftKey?: boolean) => {
       ensureAudioReady();
 
       if (performMode === 'chords') {
@@ -2742,6 +2951,13 @@ export default function App() {
 
       setSelectedPadId(pad.id);
 
+      // One-Tap Live Loop mode: taps arm / record / queue loops on bar lines instead of playing hits
+      if (performMode === 'liveloop') {
+        flashPadVisual(pad.id);
+        liveLoopTapRef.current(pad, false, shiftKey);
+        return;
+      }
+
       // Hold-to-Erase while playing: erase this pad's hit at the playhead instead of playing it
       if (eraseActiveRef.current && isPlayingRef.current) {
         erasingPadsRef.current.set(padIndex, pad.id);
@@ -2749,6 +2965,13 @@ export default function App() {
         const step = countingInRef.current ? null : getRecordStep();
         if (step !== null) eraseStepForPad(pad.id, step);
         flashPadVisual(pad.id);
+        return;
+      }
+
+      // Loop pads in standard Pads mode toggle their loop on / off
+      if (performMode === 'drums' && pad.triggerMode === 'loop') {
+        flashPadVisual(pad.id);
+        liveLoopTapRef.current(pad, true);
         return;
       }
 
@@ -2801,15 +3024,15 @@ export default function App() {
   );
 
   const handlePadDown = useCallback(
-    (padIndex: number, velocity: number, zoneIndex?: number) => {
+    (padIndex: number, velocity: number, zoneIndex?: number, shiftKey?: boolean) => {
       if (chopTapRef.current) {
         chopTapRef.current();
         return;
       }
-      firePadOnce(padIndex, velocity, zoneIndex);
+      firePadOnce(padIndex, velocity, zoneIndex, shiftKey);
       // Mute toggles and erase holds must not retrigger: the scheduler erases a held pad's hits.
       const erasing = eraseActiveRef.current && isPlayingRef.current;
-      if (noteRepeatOn && performMode !== 'chords' && performMode !== 'mute' && !erasing) {
+      if (noteRepeatOn && performMode !== 'chords' && performMode !== 'mute' && performMode !== 'liveloop' && !erasing) {
         const existing = noteRepeatTimersRef.current.get(padIndex);
         if (existing) window.clearInterval(existing);
         const intervalMs = Math.max(45, Math.round(getNoteRepeatIntervalMs(bpmRef.current, noteRepeatDiv)));
@@ -3480,6 +3703,11 @@ export default function App() {
 
       let scheduledTick = Math.max(0, Math.round(timelinePlayheadTickRef.current));
       let scheduledAudioTime = ctx.currentTime + START_OFFSET_SEC;
+      const reservedTimelineAnchor = pendingBarAnchorRef.current;
+      pendingBarAnchorRef.current = null;
+      if (reservedTimelineAnchor !== null && reservedTimelineAnchor >= scheduledAudioTime) {
+        scheduledAudioTime = reservedTimelineAnchor;
+      }
       let resyncSeen = timelineResyncRef.current;
       let runFinished = false;
       let isBoundaryStart = true;
@@ -3489,6 +3717,7 @@ export default function App() {
       const queueUi = (time: number, run: () => void) => uiQueue.push({ time, run });
 
       mpcAudio.setTransportAnchor(scheduledAudioTime);
+      barAnchorAudioTimeRef.current = scheduledAudioTime;
 
       const computeAudibleTick = (now: number): number => {
         while (playheadSegments.length > 1 && playheadSegments[0].endTime <= now) {
@@ -3594,7 +3823,7 @@ export default function App() {
               automationLanesRef.current,
               autoEnabled
             );
-            mpcAudio.syncTimelineTrackMix(mixMap.values());
+            syncTrackMixToAudio(liveSession, mixMap);
 
             const fxValues = resolveTimelineFxAutomationAtTick(
               seg.fromTick,
@@ -3732,6 +3961,10 @@ export default function App() {
     const runSwing = () => takeToPlay?.swing ?? swingRef.current;
     let stepIdx = stackStepRef.current;
     let gridTime = ctx.currentTime + START_OFFSET_SEC;
+    // A Live Loop tap that auto-started the transport already armed its capture on this downbeat
+    const reservedAnchor = pendingBarAnchorRef.current;
+    pendingBarAnchorRef.current = null;
+    if (stepIdx === 0 && reservedAnchor !== null && reservedAnchor >= gridTime) gridTime = reservedAnchor;
 
     // Count-in pre-roll (Record / Overdub from stop): quarter-note clicks on the audio clock,
     // then bar 1 beat 1 lands exactly where the pre-roll ends.
@@ -3749,7 +3982,10 @@ export default function App() {
     }
 
     // Lock stutter/cutter gates to beat 1 of this run (only when starting from the top)
-    if (stepIdx === 0) mpcAudio.setTransportAnchor(gridTime);
+    if (stepIdx === 0) {
+      mpcAudio.setTransportAnchor(gridTime);
+      barAnchorAudioTimeRef.current = gridTime;
+    }
 
     // Song position lives here while playing: the refs are rewritten from React state on
     // every render, and that state only catches up when a scheduled step actually sounds.
@@ -4538,8 +4774,9 @@ export default function App() {
     activeChordPadRef.current.clear();
     midiPanicRef.current();
     mpcAudio.stopAll();
+    resetLiveLoops();
     setActiveNotes(new Set());
-  }, [clearLydian, stopAum, stopChopFlip, stopSequencer]);
+  }, [clearLydian, resetLiveLoops, stopAum, stopChopFlip, stopSequencer]);
 
   const handlePanic = useCallback(() => {
     haltAllPlayback();
@@ -4775,6 +5012,7 @@ export default function App() {
       sequencesRef.current = seqs;
       activeSeqIndexRef.current = seqIdx;
       setPadBanks(project.padBanks);
+      resetLiveLoops(project.padBanks);
       setSequences(seqs);
       setActiveSeqIndex(seqIdx);
       setBpm(seqs[seqIdx].bpm);
@@ -4822,7 +5060,7 @@ export default function App() {
       setPlaybackSource(project.flowArrangement?.enabled ? 'flow' : 'pattern');
       setBufferRevision((r) => r + 1);
     },
-    [haltAllPlayback]
+    [haltAllPlayback, resetLiveLoops]
   );
 
   const handleLoadNightLine = useCallback(() => {
@@ -5455,6 +5693,593 @@ export default function App() {
     }
   }, [ensureAudioReady, handleUpdatePad, isResampling, notify]);
 
+  const refreshUsbAudioInputs = useCallback(async () => {
+    const info = await mpcAudio.enumerateAudioInputs();
+    setUsbAudioInputs(info.devices);
+    setSelectedUsbInputId((prev) => (prev && !info.devices.some((d) => d.deviceId === prev) ? '' : prev));
+    if (info.permission === 'unsupported') {
+      notify('Audio input enumeration is not supported in this browser.', 'error');
+    }
+  }, [notify]);
+
+  useEffect(() => {
+    if (recordSource === 'usb') void refreshUsbAudioInputs();
+  }, [recordSource, refreshUsbAudioInputs]);
+
+  const describeCaptureError = (err: any, source: 'system' | 'usb'): string => {
+    const name = err?.name as string | undefined;
+    if (name === 'NotAllowedError' || name === 'SecurityError') {
+      return source === 'system'
+        ? 'System/tab audio capture was cancelled or permission was denied.'
+        : 'USB audio input permission was denied.';
+    }
+    if (name === 'NotFoundError' || name === 'OverconstrainedError') {
+      return 'Selected USB audio input was not found. Press Refresh and pick another input.';
+    }
+    if (name === 'NotReadableError') {
+      return 'Audio input is busy or unavailable (in use by another application?).';
+    }
+    return err?.message || 'Audio capture failed.';
+  };
+
+  const finalizeExtCapture = useCallback(
+    async (source: 'system' | 'usb', unexpected: boolean) => {
+      if (extCaptureSourceRef.current !== source) return;
+      extCaptureSourceRef.current = null;
+      const padId = extCapturePadRef.current;
+      const label = source === 'system' ? 'System Audio' : 'USB Audio';
+      try {
+        await mpcAudio.stopRecordingToPad(padId);
+        handleUpdatePad(padId, {
+          name: `${label} ${padId}`,
+          shortLabel: source === 'system' ? 'SYS REC' : 'USB REC',
+          recipeId: 'custom',
+          startNorm: 0,
+          endNorm: 1,
+          hasCustomSample: true,
+        });
+        setBufferRevision((r) => r + 1);
+        notify(
+          unexpected
+            ? `Sharing stopped. Captured ${label.toLowerCase()} into ${padId}.`
+            : `Captured ${label.toLowerCase()} into ${padId}.`,
+          'success'
+        );
+      } catch (err: any) {
+        mpcAudio.cancelRecordingToPad();
+        notify(
+          unexpected
+            ? 'Sharing stopped before any audio was captured; the pad was left unchanged.'
+            : err?.message || `Could not save ${label.toLowerCase()} recording.`,
+          unexpected ? 'info' : 'error'
+        );
+      } finally {
+        setExtCaptureSource(null);
+      }
+    },
+    [handleUpdatePad, notify]
+  );
+
+  const handleTogglePadCapture = useCallback(() => {
+    const active: PadCaptureSource | null = isMicRecording
+      ? 'mic'
+      : isResampling
+        ? 'resample'
+        : extCaptureSource;
+    const source = active ?? recordSource;
+    if (source === 'mic') {
+      void handleToggleMicRecord();
+      return;
+    }
+    if (source === 'resample') {
+      void handleToggleResample();
+      return;
+    }
+    if (active) {
+      void finalizeExtCapture(source, false);
+      return;
+    }
+
+    // Start: no `await` before getDisplayMedia so the click's user activation is preserved.
+    const padId = selectedPadIdRef.current;
+    try {
+      ensureAudioReady();
+    } catch (err: any) {
+      notify(err?.message || 'Audio engine unavailable.', 'error');
+      return;
+    }
+    // Capture lock: a second click while permission is pending, recording or finalizing must not
+    // overwrite extCapturePadRef before the engine would reject it.
+    if (extCapturePendingRef.current || mpcAudio.isPadRecordingActive()) {
+      notify('A pad capture is already starting or finishing. Wait a moment and try again.', 'info');
+      return;
+    }
+    extCapturePendingRef.current = true;
+    extCapturePadRef.current = padId;
+    mpcAudio
+      .startRecordingToPad(source, {
+        deviceId: source === 'usb' && selectedUsbInputId ? selectedUsbInputId : undefined,
+        onUnexpectedEnd: () => void finalizeExtCapture(source, true),
+      })
+      .then(() => {
+        extCapturePendingRef.current = false;
+        extCaptureSourceRef.current = source;
+        setExtCaptureSource(source);
+        notify(
+          source === 'system'
+            ? `Capturing system/tab audio to ${padId}... Click Stop System when done.`
+            : `Capturing USB audio input to ${padId}... Click Stop USB when done.`,
+          'info'
+        );
+        if (source === 'usb') void refreshUsbAudioInputs();
+      })
+      .catch((err: any) => {
+        extCapturePendingRef.current = false;
+        notify(describeCaptureError(err, source), 'error');
+      });
+  }, [
+    ensureAudioReady,
+    extCaptureSource,
+    finalizeExtCapture,
+    handleToggleMicRecord,
+    handleToggleResample,
+    isMicRecording,
+    isResampling,
+    notify,
+    recordSource,
+    refreshUsbAudioInputs,
+    selectedUsbInputId,
+  ]);
+
+  // -------------------------
+  // ONE-TAP LIVE LOOP (Task 6.2): bar-quantized arm / record / loop / queue on the pads
+  // -------------------------
+  /** Pads whose capture node is live (startLiveLoopCapture resolved); recording cannot commit before this. */
+  const liveLoopCaptureReadyRef = useRef<Set<string>>(new Set());
+
+  const setLiveLoopPadState = useCallback(
+    (padId: string, next: LiveLoopPadState | null) => {
+      const copy = { ...liveLoopStatesRef.current };
+      if (next) copy[padId] = next;
+      else delete copy[padId];
+      publishLiveLoopStates(copy);
+    },
+    [publishLiveLoopStates]
+  );
+
+  const clearLiveLoopDeadline = useCallback((padId?: string) => {
+    if (padId) {
+      const id = liveLoopDeadlineTimersRef.current.get(padId);
+      if (id !== undefined) {
+        window.clearTimeout(id);
+        liveLoopDeadlineTimersRef.current.delete(padId);
+      }
+      return;
+    }
+    liveLoopDeadlineTimersRef.current.forEach((id) => window.clearTimeout(id));
+    liveLoopDeadlineTimersRef.current.clear();
+  }, []);
+
+  /** Finalizes the active capture into `padId`: quantize, persist as the pad's sample, start looping. */
+  const commitLiveLoopCapture = useCallback(
+    async (padId: string) => {
+      const st = liveLoopStatesRef.current[padId];
+      if (!st || st.status !== 'recording' || liveLoopCommittingRef.current.has(padId)) return;
+      clearLiveLoopDeadline(padId);
+      // Claim the commit: a fresh token means Stop All / cancel during the await is detectable below.
+      const claimToken = ++liveLoopTokenCounterRef.current;
+      liveLoopCommittingRef.current.add(padId);
+      liveLoopCaptureReadyRef.current.delete(padId);
+      const lockedBpm = liveLoopLockedBpmRef.current.get(padId) ?? bpmRef.current;
+      const loopStartAt = st.loopStartAt ?? 0;
+      const fullLoopSec = barDurationSec(lockedBpm) * st.lengthBars;
+      const stopAt = st.transitionAt;
+      // An early stop on a fixed-length take closes at the bar line, so round to the recorded bars
+      const requestedBars: LiveLoopLengthBars =
+        st.lengthBars > 0 && (stopAt === undefined || stopAt - loopStartAt >= fullLoopSec - 1e-3) ? st.lengthBars : 0;
+      setLiveLoopPadState(padId, { ...st, token: claimToken });
+      const previousBuffer = mpcAudio.getPadBuffer(padId);
+      try {
+        const { buffer, bars } = await mpcAudio.finishLiveLoopCapture(padId, { bpm: lockedBpm, requestedBars });
+        if (liveLoopStatesRef.current[padId]?.token !== claimToken) {
+          // Cancelled (Stop All / program switch) while finishing: leave the pad's old sample untouched
+          if (previousBuffer) mpcAudio.setPadBuffer(padId, previousBuffer);
+          return;
+        }
+        const patch: Partial<PadConfig> = {
+          name: `Live Loop ${padId}`,
+          shortLabel: `LOOP ${bars}B`,
+          recipeId: 'custom',
+          triggerMode: 'loop',
+          hasCustomSample: true,
+          startNorm: 0,
+          endNorm: 1,
+          loopBpm: lockedBpm,
+          loopBars: bars,
+        };
+        // Same persistence path as mic / resample captures: the pad config marks the sample as custom,
+        // so autosave / .mpc.json serialize the engine buffer and Program switching snapshots it.
+        handleUpdatePad(padId, patch);
+        setBufferRevision((r) => r + 1);
+        setProjectAudioRev((r) => r + 1);
+        const updatedPad: PadConfig = { ...findPadById(padId), ...patch };
+        const ctx = mpcAudio.ctx;
+        const closingDownbeatAt = loopStartAt + bars * barDurationSec(lockedBpm);
+        const nowSec = ctx?.currentTime ?? closingDownbeatAt;
+        const phaseSec = buffer.duration > 0.05 ? Math.max(0, nowSec - closingDownbeatAt) % buffer.duration : 0;
+        const launchAtTime = nowSec + 0.008;
+        mpcAudio.startLoopingPad(updatedPad, 0.95, launchAtTime, {
+          padLookup: lookupPadById,
+          loopPhaseOffsetSec: phaseSec,
+        });
+        setLiveLoopPadState(padId, {
+          ...st,
+          status: 'playing',
+          recordedBars: bars,
+          progress: computeBarProgress(nowSec, closingDownbeatAt, barDurationSec(lockedBpm), Math.max(1, bars)),
+          transitionAt: undefined,
+          loopStartAt: closingDownbeatAt,
+          token: claimToken,
+        });
+        notify(`Live loop captured on ${padId} (${bars} bar${bars === 1 ? '' : 's'}).`, 'success');
+      } catch (err: any) {
+        if (liveLoopStatesRef.current[padId]?.token === claimToken) {
+          mpcAudio.cancelLiveLoopCapture();
+          setLiveLoopPadState(padId, null);
+          notify(err?.message || 'Could not finish the live loop capture.', 'error');
+        }
+      } finally {
+        liveLoopCommittingRef.current.delete(padId);
+      }
+    },
+    [clearLiveLoopDeadline, findPadById, handleUpdatePad, lookupPadById, notify, setLiveLoopPadState]
+  );
+
+  const scheduleLiveLoopDeadline = useCallback(
+    (padId: string, token: number, targetEndAtAudioSec: number) => {
+      clearLiveLoopDeadline(padId);
+      const nowSec = mpcAudio.ctx?.currentTime ?? targetEndAtAudioSec;
+      const delayMs = Math.max(50, Math.round((targetEndAtAudioSec - nowSec) * 1000));
+      const timerId = window.setTimeout(() => {
+        liveLoopDeadlineTimersRef.current.delete(padId);
+        const cur = liveLoopStatesRef.current[padId];
+        if (!cur || cur.token !== token) return;
+        if (cur.status === 'armed' && cur.loopStartAt !== undefined && (mpcAudio.ctx?.currentTime ?? 0) >= cur.loopStartAt) {
+          setLiveLoopPadState(padId, { ...cur, status: 'recording', transitionAt: undefined, progress: 0 });
+        }
+        if (liveLoopStatesRef.current[padId]?.status === 'recording') {
+          void commitLiveLoopCapture(padId);
+        }
+      }, delayMs);
+      liveLoopDeadlineTimersRef.current.set(padId, timerId);
+    },
+    [clearLiveLoopDeadline, commitLiveLoopCapture, setLiveLoopPadState]
+  );
+
+  const handleLiveLoopPadTap = useCallback(
+    (pad: PadConfig, toggleOnly = false, shiftKey = false) => {
+      if (!ensureAudioReady()) {
+        notify('Audio engine unavailable.', 'error');
+        return;
+      }
+      mpcAudio.unlockFromGesture();
+      const ctx = mpcAudio.ctx;
+      if (!ctx) return;
+      const now = ctx.currentTime;
+      const existing = liveLoopStatesRef.current[pad.id];
+      const hasAudio = pad.triggerMode === 'loop' && !!pad.hasCustomSample;
+      const status: LiveLoopPadStatus = existing?.status ?? (hasAudio ? 'stopped' : 'empty');
+      const base: LiveLoopPadState = existing ?? {
+        padId: pad.id,
+        status,
+        lengthBars: liveLoopBars,
+        recordedBars: pad.loopBars ?? 0,
+        progress: 0,
+        captureSource: liveLoopSource,
+        token: ++liveLoopTokenCounterRef.current,
+      };
+      const bpmNow = bpmRef.current;
+      if (barAnchorAudioTimeRef.current === null) barAnchorAudioTimeRef.current = now;
+      const anchor = barAnchorAudioTimeRef.current;
+
+      // Standard Pads mode: a loop pad simply toggles its loop on / off
+      if (toggleOnly) {
+        if (pad.muted) {
+          notify(`Pad ${pad.id} is muted.`, 'info');
+          return;
+        }
+        if (mpcAudio.isPadLooping(pad.id)) {
+          mpcAudio.stopLoopingPad(pad.id);
+          setLiveLoopPadState(pad.id, { ...base, status: 'stopped', progress: 0, transitionAt: undefined, token: ++liveLoopTokenCounterRef.current });
+        } else {
+          const startAt = now + 0.01;
+          mpcAudio.startLoopingPad(pad, 0.95, startAt, { padLookup: lookupPadById });
+          setLiveLoopPadState(pad.id, {
+            ...base,
+            status: 'playing',
+            recordedBars: pad.loopBars ?? base.recordedBars,
+            progress: 0,
+            loopStartAt: startAt,
+            transitionAt: undefined,
+            token: ++liveLoopTokenCounterRef.current,
+          });
+        }
+        return;
+      }
+
+      const action = resolveLiveLoopTapAction(status, hasAudio);
+      switch (action) {
+        case 'arm-record': {
+          if (pad.hasCustomSample && pad.triggerMode !== 'loop' && !shiftKey) {
+            notify(`Pad ${pad.id} has a sample — Shift+Tap to overwrite with Live Loop.`, 'info');
+            return;
+          }
+          const busy =
+            liveLoopCommittingRef.current.size > 0 ||
+            Object.values(liveLoopStatesRef.current).some(
+              (s) => s.padId !== pad.id && (s.status === 'armed' || s.status === 'recording')
+            );
+          if (busy || mpcAudio.isLiveLoopCaptureActive()) {
+            notify('Another pad is capturing a loop. Tap it to finish, or press Stop Loops.', 'info');
+            return;
+          }
+          const lockedBpm = bpmNow;
+          if (!isPlayingRef.current) {
+            // Start the transport so the bar grid exists; the scheduler adopts this reserved downbeat.
+            const reserved = now + START_OFFSET_SEC + 0.08;
+            pendingBarAnchorRef.current = reserved;
+            barAnchorAudioTimeRef.current = reserved;
+            setIsPlaying(true);
+          }
+          const external = liveLoopSource === 'mic' || liveLoopSource === 'usb';
+          const targetStartAt = nextBarBoundaryTime(
+            now,
+            barAnchorAudioTimeRef.current ?? anchor ?? now,
+            lockedBpm,
+            4,
+            external ? 0.3 : 0.05
+          );
+          const token = ++liveLoopTokenCounterRef.current;
+          liveLoopLockedBpmRef.current.set(pad.id, lockedBpm);
+          liveLoopCaptureReadyRef.current.delete(pad.id);
+          setLiveLoopPadState(pad.id, {
+            padId: pad.id,
+            status: 'armed',
+            lengthBars: liveLoopBars,
+            recordedBars: 0,
+            progress: 0,
+            captureSource: liveLoopSource,
+            transitionAt: targetStartAt,
+            loopStartAt: targetStartAt,
+            token,
+          });
+          const maxBars = liveLoopBars > 0 ? liveLoopBars : 32;
+          scheduleLiveLoopDeadline(pad.id, token, targetStartAt + barDurationSec(lockedBpm) * maxBars + 0.14);
+          mpcAudio
+            .startLiveLoopCapture(liveLoopSource, {
+              startAtTime: targetStartAt,
+              deviceId: selectedUsbInputId || undefined,
+            })
+            .then(() => {
+              if (liveLoopStatesRef.current[pad.id]?.token === token) liveLoopCaptureReadyRef.current.add(pad.id);
+              else mpcAudio.cancelLiveLoopCapture();
+            })
+            .catch((err: any) => {
+              if (liveLoopStatesRef.current[pad.id]?.token !== token) return; // cancelled on purpose
+              clearLiveLoopDeadline(pad.id);
+              setLiveLoopPadState(pad.id, null);
+              const denied = err?.name === 'NotAllowedError' || err?.name === 'SecurityError';
+              notify(
+                denied
+                  ? `${liveLoopSource === 'usb' ? 'USB audio input' : 'Microphone'} permission was denied. Live loop not armed.`
+                  : err?.message || 'Could not start the live loop capture.',
+                'error'
+              );
+            });
+          notify(`Armed ${pad.id}: recording starts on the next bar.`, 'info');
+          return;
+        }
+        case 'cancel-arm': {
+          liveLoopTokenCounterRef.current += 1;
+          clearLiveLoopDeadline(pad.id);
+          mpcAudio.cancelLiveLoopCapture();
+          liveLoopCaptureReadyRef.current.delete(pad.id);
+          liveLoopLockedBpmRef.current.delete(pad.id);
+          setLiveLoopPadState(pad.id, null);
+          return;
+        }
+        case 'queue-stop-record': {
+          if (base.transitionAt !== undefined) return; // stop already queued
+          const lockedBpm = liveLoopLockedBpmRef.current.get(pad.id) ?? bpmNow;
+          const stopAt = nextBarBoundaryTime(now, base.loopStartAt ?? now, lockedBpm);
+          setLiveLoopPadState(pad.id, { ...base, transitionAt: stopAt });
+          scheduleLiveLoopDeadline(pad.id, base.token, stopAt + 0.14);
+          notify(`Loop ${pad.id} closes on the next bar.`, 'info');
+          return;
+        }
+        case 'queue-stop': {
+          const stopAt = nextBarBoundaryTime(now, anchor ?? now, bpmNow);
+          mpcAudio.stopLoopingPad(pad.id, stopAt);
+          setLiveLoopPadState(pad.id, { ...base, status: 'queued-stop', transitionAt: stopAt, token: ++liveLoopTokenCounterRef.current });
+          return;
+        }
+        case 'queue-start': {
+          if (pad.muted) {
+            notify(`Pad ${pad.id} is muted.`, 'info');
+            return;
+          }
+          const startAt = nextBarBoundaryTime(now, anchor ?? now, bpmNow);
+          mpcAudio.startLoopingPad(pad, 0.95, startAt, { padLookup: lookupPadById });
+          setLiveLoopPadState(pad.id, {
+            ...base,
+            status: 'queued-start',
+            recordedBars: pad.loopBars ?? base.recordedBars,
+            transitionAt: startAt,
+            loopStartAt: startAt,
+            progress: 0,
+            token: ++liveLoopTokenCounterRef.current,
+          });
+          return;
+        }
+        case 'cancel-queue': {
+          if (status === 'queued-start') {
+            mpcAudio.stopLoopingPad(pad.id); // scheduled voice that has not started never sounds
+            setLiveLoopPadState(pad.id, {
+              ...base,
+              status: 'stopped',
+              progress: 0,
+              transitionAt: undefined,
+              token: ++liveLoopTokenCounterRef.current,
+            });
+          } else {
+            // queued-stop: the running voice is already scheduled to fade out, so re-launch the loop
+            // from the top on that same bar line (or the next one if it already passed).
+            const pendingStopAt = base.transitionAt ?? 0;
+            const relaunchAt =
+              pendingStopAt > now + 0.02 ? pendingStopAt : nextBarBoundaryTime(now, anchor ?? now, bpmNow);
+            mpcAudio.startLoopingPad(pad, 0.95, relaunchAt, { padLookup: lookupPadById });
+            setLiveLoopPadState(pad.id, {
+              ...base,
+              status: 'playing',
+              transitionAt: undefined,
+              loopStartAt: relaunchAt,
+              progress: 0,
+              token: ++liveLoopTokenCounterRef.current,
+            });
+          }
+          return;
+        }
+      }
+    },
+    [
+      clearLiveLoopDeadline,
+      ensureAudioReady,
+      liveLoopBars,
+      liveLoopSource,
+      lookupPadById,
+      notify,
+      scheduleLiveLoopDeadline,
+      selectedUsbInputId,
+      setLiveLoopPadState,
+    ]
+  );
+
+  useEffect(() => {
+    liveLoopTapRef.current = handleLiveLoopPadTap;
+  }, [handleLiveLoopPadTap]);
+
+  const handleStopAllLiveLoops = useCallback(() => {
+    resetLiveLoops();
+    notify('All live loops stopped.', 'info');
+  }, [notify, resetLiveLoops]);
+
+  const liveLoopBusy = useMemo(
+    () =>
+      Object.values(liveLoopStates).some(
+        (s) =>
+          s.status === 'armed' ||
+          s.status === 'recording' ||
+          s.status === 'playing' ||
+          s.status === 'queued-start' ||
+          s.status === 'queued-stop'
+      ),
+    [liveLoopStates]
+  );
+
+  // Single audio-clock UI loop: every transition is decided from ctx.currentTime, never setTimeout.
+  useEffect(() => {
+    if (!liveLoopBusy) return;
+    let rafId = 0;
+    let cancelled = false;
+    let lastPublishAt = 0;
+    const COMMIT_TAIL_SEC = 0.06;
+
+    const tick = () => {
+      if (cancelled) return;
+      const ctx = mpcAudio.ctx;
+      if (ctx) {
+        const now = ctx.currentTime;
+        const current = liveLoopStatesRef.current;
+        const next: Record<string, LiveLoopPadState> = { ...current };
+        const commits: string[] = [];
+        let structural = false;
+        let progressed = false;
+        const barNow = barDurationSec(bpmRef.current);
+
+        for (const st of Object.values(current)) {
+          let upd: LiveLoopPadState = st;
+          switch (st.status) {
+            case 'armed':
+              if (st.transitionAt !== undefined && now >= st.transitionAt) {
+                upd = { ...st, status: 'recording', transitionAt: undefined, progress: 0 };
+              }
+              break;
+            case 'recording': {
+              const lockedBpm = liveLoopLockedBpmRef.current.get(st.padId) ?? bpmRef.current;
+              const lockedBar = barDurationSec(lockedBpm);
+              const start = st.loopStartAt ?? now;
+              const stopRequested = st.transitionAt !== undefined;
+              const progress = computeBarProgress(now, start, lockedBar, Math.max(1, st.lengthBars));
+              if (progress !== st.progress) upd = { ...st, progress };
+              if (liveLoopCommittingRef.current.has(st.padId) || !liveLoopCaptureReadyRef.current.has(st.padId)) break;
+              if (stopRequested && now >= (st.transitionAt as number) + COMMIT_TAIL_SEC) {
+                commits.push(st.padId);
+              } else if (st.lengthBars > 0) {
+                const sr = ctx.sampleRate;
+                const needFrames = computeExactLoopFrames(sr, lockedBpm, st.lengthBars) + Math.round(COMMIT_TAIL_SEC * sr);
+                const captured = mpcAudio.getLiveLoopCapturedFrames(start);
+                // Time guard: a stalled worklet must not leave the pad recording forever
+                const overdue = now >= start + lockedBar * st.lengthBars + COMMIT_TAIL_SEC + 0.4;
+                if (captured >= needFrames || overdue) commits.push(st.padId);
+              } else if (!stopRequested && now - start > lockedBar * 32) {
+                // Free take that was never closed: end it on the next bar rather than grow without bound
+                upd = { ...upd, transitionAt: nextBarBoundaryTime(now, start, lockedBpm) };
+              }
+              break;
+            }
+            case 'playing': {
+              const progress = computeBarProgress(now, st.loopStartAt ?? now, barNow, Math.max(1, st.recordedBars));
+              if (progress !== st.progress) upd = { ...st, progress };
+              break;
+            }
+            case 'queued-start':
+              if (st.transitionAt !== undefined && now >= st.transitionAt) {
+                upd = { ...st, status: 'playing', loopStartAt: st.transitionAt, transitionAt: undefined, progress: 0 };
+              }
+              break;
+            case 'queued-stop':
+              if (st.transitionAt !== undefined && now >= st.transitionAt) {
+                upd = { ...st, status: 'stopped', loopStartAt: undefined, transitionAt: undefined, progress: 0 };
+              } else {
+                const progress = computeBarProgress(now, st.loopStartAt ?? now, barNow, Math.max(1, st.recordedBars));
+                if (progress !== st.progress) upd = { ...st, progress };
+              }
+              break;
+            default:
+              break;
+          }
+          if (upd !== st) {
+            next[st.padId] = upd;
+            if (upd.status !== st.status || upd.transitionAt !== st.transitionAt) structural = true;
+            else progressed = true;
+          }
+        }
+
+        if (structural || (progressed && now - lastPublishAt >= 0.05)) {
+          lastPublishAt = now;
+          publishLiveLoopStates(next);
+        }
+        for (const padId of commits) void commitLiveLoopCapture(padId);
+      }
+      rafId = window.requestAnimationFrame(tick);
+    };
+    rafId = window.requestAnimationFrame(tick);
+    return () => {
+      cancelled = true;
+      window.cancelAnimationFrame(rafId);
+    };
+  }, [commitLiveLoopCapture, liveLoopBusy, publishLiveLoopStates]);
+
   const handleSliceToBankC = useCallback(
     (slices: SampleSlice[], modeLabel: string) => {
       ensureAudioReady();
@@ -5910,6 +6735,24 @@ export default function App() {
   // -------------------------
   // WEB MIDI HARDWARE ROUTER & EXTERNAL SYNC (PR 02 + PR 13)
   // -------------------------
+  // Program Change bursts (e.g. knob sweeps) coalesce: only the newest request is applied ("last one wins")
+  // so a slow kit/buffer swap can never leave stale audio from an earlier program behind.
+  // Drum (padChannel) and Synth (keyChannel) Program Changes use independent counters so a
+  // simultaneous pair in the same event-loop turn never suppresses each other.
+  const drumProgramChangeSeqRef = useRef(0);
+  const synthProgramChangeSeqRef = useRef(0);
+  const padChannelForProgramChangeRef = useRef(10);
+  const applyProgramChangeRef = useRef<(program: number, channel: number) => void>(() => {});
+  const handleMidiProgramChange = useCallback((program: number, channel: number) => {
+    const isDrum = channel === padChannelForProgramChangeRef.current;
+    const seqRef = isDrum ? drumProgramChangeSeqRef : synthProgramChangeSeqRef;
+    const seq = ++seqRef.current;
+    window.setTimeout(() => {
+      if (seq !== seqRef.current) return;
+      applyProgramChangeRef.current(program, channel);
+    }, 0);
+  }, []);
+
   const midi = useMidiInputs({
     bpm,
     onNoteOn: (noteName, velocity) => {
@@ -6035,8 +6878,78 @@ export default function App() {
       }
       notify(reason, 'error');
     },
+    onProgramChange: handleMidiProgramChange,
   });
   midiPanicRef.current = midi.panicMidi;
+  // Always applies with the latest render's closures (the debounce below fires after a tick)
+  padChannelForProgramChangeRef.current = midi.profile.padChannel;
+  applyProgramChangeRef.current = (program, channel) => {
+    if (channel === midi.profile.padChannel) {
+      const programs = getSyncedPrograms();
+      if (programs.length === 0) return;
+      const target = programs[program % programs.length];
+      ensureAudioReady();
+      handleSelectProgram(target.id);
+      notify(`PC ${program} → Kit "${target.name}"`, 'info');
+      return;
+    }
+    const entry = SOUND_DESIGN_CATALOG[program % SOUND_DESIGN_CATALOG.length];
+    const preset = entry ? getSoundDesignPatchById(entry.id) : null;
+    if (!entry || !preset) return;
+    ensureAudioReady();
+    applyNewPatch(JSON.parse(JSON.stringify(preset)));
+    notify(`PC ${program} → Patch "${entry.name}"`, 'info');
+  };
+
+  // Sync visible bank's loop-pad LEDs to the selected MIDI LED output port (controller-dependent)
+  const [ledBlinkOn, setLedBlinkOn] = useState(true);
+  const hasQueuedVisiblePad = useMemo(
+    () =>
+      padBanks[activeBank].some((p) => {
+        const st = liveLoopStates[p.id]?.status;
+        return st === 'queued-start' || st === 'queued-stop';
+      }),
+    [activeBank, liveLoopStates, padBanks]
+  );
+
+  useEffect(() => {
+    if (!midi.profile.ledFeedbackEnabled || !midi.resolvedLedOutPortId || !hasQueuedVisiblePad) {
+      setLedBlinkOn(true);
+      return;
+    }
+    const id = window.setInterval(() => setLedBlinkOn((v) => !v), 250);
+    return () => window.clearInterval(id);
+  }, [hasQueuedVisiblePad, midi.profile.ledFeedbackEnabled, midi.resolvedLedOutPortId]);
+
+  const sendPadLedStateRef = useRef(midi.sendPadLedState);
+  sendPadLedStateRef.current = midi.sendPadLedState;
+  const clearPadLedsRef = useRef(midi.clearPadLeds);
+  clearPadLedsRef.current = midi.clearPadLeds;
+
+  useEffect(() => {
+    if (!midi.profile.ledFeedbackEnabled || !midi.resolvedLedOutPortId) {
+      clearPadLedsRef.current();
+      return;
+    }
+    const bankPads = padBanks[activeBank];
+    for (const pad of bankPads) {
+      const hasAudio = pad.triggerMode === 'loop' && !!pad.hasCustomSample;
+      const status: LiveLoopPadStatus = liveLoopStates[pad.id]?.status ?? (hasAudio ? 'stopped' : 'empty');
+      const isQueued = status === 'queued-start' || status === 'queued-stop';
+      const velocity = isQueued && !ledBlinkOn ? 0 : getLoopPadLedVelocity(status, hasAudio);
+      sendPadLedStateRef.current(pad.index, velocity);
+    }
+  }, [
+    activeBank,
+    ledBlinkOn,
+    liveLoopStates,
+    midi.profile.bankBMode,
+    midi.profile.ledFeedbackEnabled,
+    midi.profile.padChannel,
+    midi.profile.padMapPreset,
+    midi.resolvedLedOutPortId,
+    padBanks,
+  ]);
 
   // Transmit MIDI Start (0xFA) / Continue (0xFB) / Stop (0xFC) when role === 'send'
   const prevSyncPlayingRef = useRef(false);
@@ -6973,6 +7886,12 @@ export default function App() {
               onDuplicateProgram={handleDuplicateProgram}
               onRenameProgram={handleRenameProgram}
               onDeleteProgram={handleDeleteProgram}
+              liveLoopSource={liveLoopSource}
+              onLiveLoopSourceChange={setLiveLoopSource}
+              liveLoopBars={liveLoopBars}
+              onLiveLoopBarsChange={setLiveLoopBars}
+              liveLoopStates={liveLoopStates}
+              onStopAllLiveLoops={handleStopAllLiveLoops}
             />
           </div>
 
@@ -7010,6 +7929,16 @@ export default function App() {
                 onUploadFile={handleUploadFile}
                 onToggleMicRecord={handleToggleMicRecord}
                 onToggleResample={handleToggleResample}
+                recordSource={recordSource}
+                onRecordSourceChange={setRecordSource}
+                activeCaptureSource={
+                  isMicRecording ? 'mic' : isResampling ? 'resample' : extCaptureSource
+                }
+                onTogglePadCapture={handleTogglePadCapture}
+                usbAudioInputs={usbAudioInputs}
+                selectedUsbInputId={selectedUsbInputId}
+                onSelectUsbInput={setSelectedUsbInputId}
+                onRefreshUsbInputs={() => void refreshUsbAudioInputs()}
                 onNormalize={() => {
                   ensureAudioReady();
                   mpcAudio.ensurePadBuffer(selectedPadConfig);
@@ -7547,6 +8476,14 @@ export default function App() {
                 onAutomationModeChange={setAutomationMode}
                 automationLanes={automationLanes}
                 onClearAutomationLane={handleClearAutomationLane}
+                audioOutputMode={audioOutputMode}
+                onAudioOutputModeChange={setAudioOutputMode}
+                audioOutputDevices={audioOutputDevices}
+                audioOutputDeviceId={audioOutputDeviceId}
+                onAudioOutputDeviceChange={handleAudioOutputDeviceChange}
+                onRefreshAudioOutputs={() => void refreshAudioOutputs()}
+                outputStatusMessage={outputStatusMessage}
+                maxOutputChannels={maxOutputChannels}
               />
             )}
 

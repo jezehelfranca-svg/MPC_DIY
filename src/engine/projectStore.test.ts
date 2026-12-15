@@ -585,6 +585,63 @@ test('Release 2: V2 projects round-trip timelineSession and automationLanes with
   assert.equal(restored.project.automationLanes?.[0].points[0].value, 0.72);
 });
 
+function makeRoutedTimelineSnapshot() {
+  const nlSnap = createNightLineProjectSnapshot({ includeFlow: true });
+  const arr = createNightLineFlowArrangement();
+  const compiled = compileFlowPlan(arr, nlSnap.sequences);
+  assert.ok(compiled.ok);
+  if (!compiled.ok) throw new Error('compile failed');
+  const session = createTimelineFromSpans({
+    name: 'Routed',
+    sourceType: 'plan',
+    bpm: 96,
+    swing: 54,
+    spans: compiled.spans,
+    scenes: arr.scenes,
+    sequences: nlSnap.sequences,
+  });
+  return { nlSnap, session };
+}
+
+test('Milestone 1: TimelineTrack outputRoute and routeRemoveFromMain round-trip cleanly', () => {
+  const { nlSnap, session } = makeRoutedTimelineSnapshot();
+  session.tracks[0].outputRoute = 'mono-5';
+  session.tracks[0].routeRemoveFromMain = true;
+  session.tracks[1].outputRoute = 'stereo-3-4';
+  session.tracks[1].routeRemoveFromMain = false;
+  const v2 = serializeProject({ ...nlSnap, timelineSession: session }, { includeAudio: false });
+  const restored = roundTrip(v2);
+  assert.deepEqual(restored.warnings, []);
+  const tracks = restored.project.timelineSession!.tracks;
+  assert.equal(tracks[0].outputRoute, 'mono-5');
+  assert.equal(tracks[0].routeRemoveFromMain, true);
+  assert.equal(tracks[1].outputRoute, 'stereo-3-4');
+  assert.equal(tracks[1].routeRemoveFromMain, false);
+  assert.equal(tracks[2].outputRoute, undefined);
+  // Machine-local device settings never leak into the project file.
+  assert.equal('audioOutputMode' in restored.project, false);
+  assert.equal('outputDeviceId' in restored.project, false);
+});
+
+test('Milestone 1: invalid timeline outputRoute is reset to main with a warning', () => {
+  const { nlSnap, session } = makeRoutedTimelineSnapshot();
+  const v2 = serializeProject({ ...nlSnap, timelineSession: session }, { includeAudio: false });
+  const raw = JSON.parse(projectToJsonString(v2));
+  raw.timelineSession.tracks[0].outputRoute = 'stereo-4-5'; // even-starting pair is invalid
+  raw.timelineSession.tracks[1].outputRoute = 'mono-99';
+  raw.timelineSession.tracks[2].outputRoute = 'mono-7';
+  raw.timelineSession.tracks[2].routeRemoveFromMain = 'yes'; // non-boolean coerces to false
+  const result = deserializeProject(raw);
+  assert.ok(result.ok);
+  if (!result.ok) return;
+  const tracks = result.project.timelineSession!.tracks;
+  assert.equal(tracks[0].outputRoute, 'main');
+  assert.equal(tracks[1].outputRoute, 'main');
+  assert.equal(tracks[2].outputRoute, 'mono-7');
+  assert.equal(tracks[2].routeRemoveFromMain, false);
+  assert.equal(result.warnings.filter((w) => w.includes('invalid output route')).length, 2);
+});
+
 
 
 test('New Project commits the replacement in the same transaction that clears old audio and sequences', async () => {
@@ -651,6 +708,33 @@ test('Epic 5 pad fields round-trip through .mpc.json', () => {
     assert.ok(!(key in project.padBanks.A[1]), `${key} stays absent on untouched pads`);
   }
   assert.deepEqual(project.padBanks.B, createDefaultPadConfigs().B);
+});
+
+test('Epic 6 loop trigger mode, loopBpm and loopBars round-trip through .mpc.json', () => {
+  const padBanks = createDefaultPadConfigs();
+  padBanks.A[2] = { ...padBanks.A[2], triggerMode: 'loop', loopBpm: 93.5, loopBars: 4 };
+  const { project, warnings } = roundTrip(serializeProject(makeSnapshot({ padBanks })));
+  assert.deepEqual(warnings, []);
+  assert.equal(project.padBanks.A[2].triggerMode, 'loop');
+  assert.equal(project.padBanks.A[2].loopBpm, 93.5);
+  assert.equal(project.padBanks.A[2].loopBars, 4);
+  for (const key of ['loopBpm', 'loopBars']) {
+    assert.ok(!(key in project.padBanks.A[3]), `${key} stays absent on untouched pads`);
+  }
+});
+
+test('Epic 6 loopBpm / loopBars are sanitized on load', () => {
+  const doc = JSON.parse(projectToJsonString(serializeProject(makeSnapshot())));
+  rawPad(doc, 'A01').loopBpm = 9999;
+  rawPad(doc, 'A01').loopBars = 2.4;
+  rawPad(doc, 'A02').loopBpm = 'fast';
+  rawPad(doc, 'A02').loopBars = -3;
+  const result = deserializeProject(doc);
+  assert.ok(result.ok);
+  assert.equal(result.project.padBanks.A[0].loopBpm, 400);
+  assert.equal(result.project.padBanks.A[0].loopBars, 2);
+  assert.ok(!('loopBpm' in result.project.padBanks.A[1]));
+  assert.ok(!('loopBars' in result.project.padBanks.A[1]));
 });
 
 test('Epic 5 pad fields are sanitized on load', () => {

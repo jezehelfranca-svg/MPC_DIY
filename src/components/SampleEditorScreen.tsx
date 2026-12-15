@@ -10,6 +10,7 @@ import {
   Disc,
   Dices,
   AudioLines,
+  FolderOpen,
 } from 'lucide-react';
 import {
   computeSampleSlices,
@@ -36,6 +37,7 @@ import {
 } from '../engine/chopArranger';
 import { extractWaveformPeaks, getPreviewPadBuffer } from '../engine/sampleFactory';
 import { ChopFlipPanel } from './ChopFlipPanel';
+import { UsbSampleBrowser } from './UsbSampleBrowser';
 
 const BANK_ORDER: PadBankId[] = ['A', 'B', 'C', 'D'];
 const PAD_COLORS: PadAccentColor[] = ['rose', 'amber', 'sky', 'emerald', 'violet'];
@@ -394,6 +396,15 @@ export const PadLayersPanel: React.FC<LayersPanelProps> = ({ pad, allPads, onUpd
   );
 };
 
+export type PadCaptureSource = 'mic' | 'resample' | 'system' | 'usb';
+
+const CAPTURE_SOURCE_LABELS: Record<PadCaptureSource, string> = {
+  mic: 'Mic',
+  resample: 'Resample',
+  system: 'System',
+  usb: 'USB',
+};
+
 interface SampleEditorScreenProps {
   pad: PadConfig;
   /** Every pad across banks A–D; enables layer source and Simultaneous Play pickers beyond the current pad. */
@@ -412,6 +423,16 @@ interface SampleEditorScreenProps {
   onUploadFile: (file: File) => void;
   onToggleMicRecord: () => void;
   onToggleResample: () => void;
+  /** Unified capture control (Mic / Resample / System / USB). Group is hidden when omitted. */
+  recordSource?: PadCaptureSource;
+  onRecordSourceChange?: (source: PadCaptureSource) => void;
+  /** Source currently being recorded, or null when idle. */
+  activeCaptureSource?: PadCaptureSource | null;
+  onTogglePadCapture?: () => void;
+  usbAudioInputs?: { deviceId: string; label: string }[];
+  selectedUsbInputId?: string;
+  onSelectUsbInput?: (deviceId: string) => void;
+  onRefreshUsbInputs?: () => void;
   onNormalize: () => void;
   onSliceToBankC: (slices: SampleSlice[], modeLabel: string) => void;
   onToggleChopFlipPlay: (slices: SampleSlice[], slots: ChopSlot[]) => void;
@@ -444,6 +465,14 @@ export const SampleEditorScreen: React.FC<SampleEditorScreenProps> = ({
   onUploadFile,
   onToggleMicRecord,
   onToggleResample,
+  recordSource = 'mic',
+  onRecordSourceChange,
+  activeCaptureSource = null,
+  onTogglePadCapture,
+  usbAudioInputs = [],
+  selectedUsbInputId = '',
+  onSelectUsbInput,
+  onRefreshUsbInputs,
   onNormalize,
   onSliceToBankC,
   onToggleChopFlipPlay,
@@ -458,6 +487,7 @@ export const SampleEditorScreen: React.FC<SampleEditorScreenProps> = ({
 }) => {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const [usbBrowserOpen, setUsbBrowserOpen] = useState(false);
   const [editorMode, setEditorMode] = useState<'edit' | 'flip' | 'layers'>('edit');
   const pickerPads = React.useMemo(() => {
     if (allPads && allPads.length > 0) return allPads;
@@ -800,6 +830,21 @@ export const SampleEditorScreen: React.FC<SampleEditorScreenProps> = ({
             <Upload className="w-3 h-3" />
             <span>Load Audio</span>
           </button>
+          <button
+            type="button"
+            data-testid="usb-sample-browser-btn"
+            onClick={() => setUsbBrowserOpen(true)}
+            className="px-2.5 py-1.5 rounded bg-[#1b202e] hover:bg-[#252d40] border border-[#2d3548] text-xs font-medium text-[#d4dceb] flex items-center gap-1 whitespace-nowrap shrink-0 cursor-pointer"
+          >
+            <FolderOpen className="w-3 h-3" />
+            <span>USB / Folder</span>
+          </button>
+          <UsbSampleBrowser
+            open={usbBrowserOpen}
+            onClose={() => setUsbBrowserOpen(false)}
+            onLoadFile={onUploadFile}
+            selectedPadLabel={pad.name}
+          />
 
           <button
             type="button"
@@ -828,6 +873,72 @@ export const SampleEditorScreen: React.FC<SampleEditorScreenProps> = ({
             <Disc className="w-3 h-3" />
             <span>{isResampling ? 'Stop Resample' : 'Resample'}</span>
           </button>
+
+          {onTogglePadCapture && (
+            <div className="flex items-center gap-1 shrink-0" data-testid="sample-capture-group">
+              <select
+                data-testid="sample-record-source"
+                aria-label="Capture source"
+                value={recordSource}
+                disabled={activeCaptureSource !== null}
+                onChange={(e) => onRecordSourceChange?.(e.target.value as PadCaptureSource)}
+                className="px-1.5 py-1.5 rounded bg-[#1b202e] border border-[#2d3548] text-xs text-[#d4dceb] cursor-pointer disabled:opacity-50"
+              >
+                <option value="mic">Mic</option>
+                <option value="resample">Resample</option>
+                <option value="system">System</option>
+                <option value="usb">USB</option>
+              </select>
+              {recordSource === 'usb' && activeCaptureSource === null && (
+                <>
+                  <select
+                    data-testid="sample-usb-input"
+                    aria-label="USB audio input"
+                    value={selectedUsbInputId}
+                    onChange={(e) => onSelectUsbInput?.(e.target.value)}
+                    className="max-w-[9rem] px-1.5 py-1.5 rounded bg-[#1b202e] border border-[#2d3548] text-xs text-[#d4dceb] cursor-pointer"
+                  >
+                    <option value="">Default input</option>
+                    {usbAudioInputs.map((d) => (
+                      <option key={d.deviceId} value={d.deviceId}>
+                        {d.label}
+                      </option>
+                    ))}
+                  </select>
+                  <button
+                    type="button"
+                    data-testid="sample-usb-refresh"
+                    onClick={() => onRefreshUsbInputs?.()}
+                    className="px-2 py-1.5 rounded bg-[#1b202e] hover:bg-[#252d40] border border-[#2d3548] text-xs text-[#d4dceb] cursor-pointer"
+                  >
+                    Refresh
+                  </button>
+                </>
+              )}
+              <button
+                type="button"
+                data-testid="sample-record-toggle"
+                onClick={onTogglePadCapture}
+                aria-pressed={activeCaptureSource !== null}
+                className={`px-2.5 py-1.5 rounded text-xs font-medium flex items-center gap-1 whitespace-nowrap cursor-pointer ${
+                  activeCaptureSource !== null
+                    ? 'bg-rose-600 text-white'
+                    : 'bg-[#1b202e] hover:bg-[#252d40] border border-[#2d3548] text-rose-300'
+                }`}
+              >
+                {activeCaptureSource !== null ? (
+                  <Square className="w-3 h-3 fill-current" />
+                ) : (
+                  <Mic className="w-3 h-3" />
+                )}
+                <span>
+                  {activeCaptureSource !== null
+                    ? `Stop ${CAPTURE_SOURCE_LABELS[activeCaptureSource]}`
+                    : 'Record'}
+                </span>
+              </button>
+            </div>
+          )}
         </div>
       </div>
 
@@ -1163,12 +1274,13 @@ export const SampleEditorScreen: React.FC<SampleEditorScreenProps> = ({
             id="pad-trigger"
             value={pad.triggerMode}
             onChange={(e) =>
-              onUpdatePad(pad.id, { triggerMode: e.target.value as 'oneshot' | 'noteon' })
+              onUpdatePad(pad.id, { triggerMode: e.target.value as 'oneshot' | 'noteon' | 'loop' })
             }
             className="bg-[#141824] border border-[#2a3142] rounded px-2 py-1 text-xs text-[#e2e8f0] focus:outline-none focus:border-amber-400 cursor-pointer"
           >
             <option value="oneshot">One-Shot</option>
             <option value="noteon">Note-On</option>
+            <option value="loop">Loop (Toggle)</option>
           </select>
         </div>
 

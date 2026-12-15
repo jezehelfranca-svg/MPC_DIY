@@ -5,25 +5,25 @@ Roadmap for adding multi-channel audio I/O, modular community FX plugins, multim
 ## Epic 1: Multi-Channel DAW Routing, Computer Audio Sampling & Host Polish
 
 ### Task 1.1 — Discrete Multi-Channel Audio Engine (`src/engine/audioEngine.ts`)
-- [ ] Configure `AudioContext.destination` in `MpcAudioEngine.init()` for discrete multi-channel output (`channelCountMode = 'explicit'`, `channelInterpretation = 'discrete'`, `channelCount = Math.min(26, ctx.destination.maxChannelCount)`).
-- [ ] Create a `ChannelMergerNode(ctx, channelCount)` feeding `ctx.destination` and route the final stereo master (`masterGain` chain) via `ChannelSplitterNode(2)` to channels `1–2` (`0`, `1`).
-- [ ] Add per-track output routing post-fader/post-pan (after each track's `StereoPannerNode`) into selectable mono (`ch3`–`ch26`) or stereo-pair (`ch3-4`–`ch25-26`) inputs on the merger, with an option to remove routed tracks from `masterGain`.
-- [ ] Add output device selection via `ctx.setSinkId(deviceId)` and `navigator.mediaDevices.enumerateDevices()` for multi-channel virtual loopback drivers (BlackHole 64ch, VB-Matrix, PipeWire) or hardware interfaces.
+- [x] Configure `AudioContext.destination` in `MpcAudioEngine.init()` for discrete multi-channel output (`channelCountMode = 'explicit'`, `channelInterpretation = 'discrete'`, `channelCount = Math.min(26, ctx.destination.maxChannelCount)`).
+- [x] Create a `ChannelMergerNode(ctx, channelCount)` feeding `ctx.destination` and route the final stereo master (`masterGain` chain) via `ChannelSplitterNode(2)` to channels `1–2` (`0`, `1`).
+- [x] Add per-track output routing post-fader/post-pan (after each track's `StereoPannerNode`) into selectable mono (`ch3`–`ch26`) or stereo-pair (`ch3-4`–`ch25-26`) inputs on the merger, with an option to remove routed tracks from `masterGain`.
+- [x] Add output device selection via `ctx.setSinkId(deviceId)` and `navigator.mediaDevices.enumerateDevices()` for multi-channel virtual loopback drivers (BlackHole 64ch, VB-Matrix, PipeWire) or hardware interfaces.
 
 ### Task 1.2 — Mixer I/O View (`src/components/MixerScreen.tsx`)
-- [ ] Add an `I/O` tab/toggle to the Mixer screen showing an `AUDIO OUT` selector on every track channel strip (`Main 1-2`, `USB 3 (mono)` … `USB 25-26`).
-- [ ] Display active output channel assignments and total active output channels in Settings (`Off`, `Main mix (1-2)`, `Main + tracks`).
+- [x] Add an `I/O` tab/toggle to the Mixer screen showing an `AUDIO OUT` selector on every track channel strip (`Main 1-2`, `USB 3 (mono)` … `USB 25-26`).
+- [x] Display active output channel assignments and total active output channels in Settings (`Off`, `Main mix (1-2)`, `Main + tracks`).
 
 ### Task 1.3 — Sample from Computer / USB Audio (`src/engine/audioEngine.ts`)
-- [ ] Extend `startRecordingToPad(source)` with two new sources alongside `'mic'` and `'resample'`:
+- [x] Extend `startRecordingToPad(source)` with two new sources alongside `'mic'` and `'resample'`:
   - `'system'`: capture desktop/browser-tab audio using `navigator.mediaDevices.getDisplayMedia({ audio: true, video: true })` (discarding the video track).
   - `'usb'`: capture raw stereo audio from a chosen input `deviceId` using `getUserMedia` with `echoCancellation: false`, `noiseSuppression: false`, and `autoGainControl: false`.
-- [ ] Expose the source selector (`Mic`, `Resample`, `System/USB`) in the Sampler recording UI.
+- [x] Expose the source selector (`Mic`, `Resample`, `System/USB`) in the Sampler recording UI.
 
 ### Task 1.4 — USB MIDI Filtering, Program Change & USB Drive Browser
-- [ ] Add `MIDI in` port filtering (`All ports` vs. specific port) and `MIDI in channel` (`All` or `1–16`) in Settings and apply them in `src/engine/midi/router.ts`.
-- [ ] Handle MIDI Program Change (`0xC0`) messages in `src/engine/midi/router.ts` to switch drum kits or synth patches.
-- [ ] Add a local/USB drive sample browser using the File System Access API (`window.showDirectoryPicker()`) wired into `decodeAudioFileToPad`.
+- [x] Add `MIDI in` port filtering (`All ports` vs. specific port) and `MIDI in channel` (`All` or `1–16`) in Settings and apply them in `src/engine/midi/router.ts`.
+- [x] Handle MIDI Program Change (`0xC0`) messages in `src/engine/midi/router.ts` to switch drum kits or synth patches.
+- [x] Add a local/USB drive sample browser using the File System Access API (`window.showDirectoryPicker()`) wired into `decodeAudioFileToPad`.
 
 ## Epic 2: Per-Pad FX Routing & Modular Community FX Plugins (`AudioWorklet`)
 
@@ -85,3 +85,20 @@ Roadmap for adding multi-channel audio I/O, modular community FX plugins, multim
 
 ### Task 5.5 — Instant Multi-Program Song Switching
 - [x] Add a **Program Switcher** (`Prog` select with `+ New`, `Dup`, `Rename`, `Del`) that keeps each drum program's pad banks and sample buffers (`snapshotPadBuffers` / `restorePadBuffers`) so programs switch instantly, persist via `projectStore` (`drumPrograms`, `activeProgramId`), and reset on New Project.
+
+## Epic 6: Live Loop Pads (Ableton-Style Clip Looping)
+
+### Task 6.1 — Pad Loop Trigger Mode & Bar-Quantized Launch (`src/engine/sequencerLogic.ts`, `src/engine/audioEngine.ts`, `src/components/SampleEditorScreen.tsx`)
+- [x] Extend `PadTriggerMode` from `'oneshot' | 'noteon'` to `'oneshot' | 'noteon' | 'loop'` and add a `Loop (Toggle)` option in `SampleEditorScreen.tsx`.
+- [x] Update `triggerPadImmediate` in `audioEngine.ts` to support `source.loop = true` with `loopStart` / `loopEnd` slice bounds and bar-quantized start/stop toggling synced to the master transport clock.
+
+### Task 6.2 — One-Tap Keys/Audio-to-Loop-Pad Capture (`src/App.tsx`, `src/engine/audioEngine.ts`, `src/components/MpcPadMatrix.tsx`)
+- [x] Add `'liveloop'` to `PadPerformMode` in `MpcPadMatrix.tsx` alongside `'drums' | '16levels' | 'chords' | 'mute'`.
+- [x] Implement a 3-state live-loop pad lifecycle:
+  - **Tap empty pad**: arms bar-quantized recording from live **keys/synth** (`synthBus`), **drums**, or **mic/USB input** for a chosen bar length (`1 / 2 / 4 / 8` bars or free bar-quantized stop).
+  - **Tap again (or reach bar end)**: commits the recorded `AudioBuffer` onto the pad with `triggerMode: 'loop'` and immediately begins looping in sync so you can layer Drums, Bass, E. Piano, and Synth on adjacent pads.
+  - **Tap playing pad**: queues a bar-quantized stop/start toggle to drop parts in and out live.
+
+### Task 6.3 — Loop State Visuals & MIDI Controller Feedback (`src/components/MpcPadMatrix.tsx`, `src/hooks/useMidiInputs.ts`)
+- [x] Display live pad loop states on-screen (pulsing red/amber = armed or recording, solid cyan/green = playing loop, dim = stopped/loaded, flashing = queued) with a bar-progress indicator.
+- [x] Support optional MIDI output LED feedback so compatible pad controllers mirror recording, playing, and stopped loop states.

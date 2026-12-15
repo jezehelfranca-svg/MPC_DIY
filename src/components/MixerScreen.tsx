@@ -1,8 +1,40 @@
-import React from 'react';
-import { Activity, Trash2, Volume2, VolumeX } from 'lucide-react';
+import React, { useState } from 'react';
+import { Activity, RefreshCw, Trash2, Volume2, VolumeX } from 'lucide-react';
 import type { PadBankId, PadConfig, PadSubmixId } from '../engine/sequencerLogic';
 import type { TimelineTrack } from '../engine/timeline';
 import type { AutomationLane, AutomationMode } from '../engine/automation';
+import {
+  TRACK_OUTPUT_ROUTES,
+  computeActiveOutputChannels,
+  getTrackOutputRouteInfo,
+  isRouteAvailableForChannelCount,
+  parseTrackOutputRoute,
+  type AudioOutputMode,
+  type TrackOutputRoute,
+} from '../engine/audioRouting';
+
+type MixerView = 'mix' | 'io';
+
+const OUTPUT_MODE_OPTIONS: { id: AudioOutputMode; label: string }[] = [
+  { id: 'off', label: 'Off' },
+  { id: 'main', label: 'Main mix (1-2)' },
+  { id: 'main-and-tracks', label: 'Main + tracks' },
+];
+
+/** Hardware-facing label for a route: `Main 1-2`, `USB 3 (mono)`, `USB 3-4`. */
+function describeRoute(route: TrackOutputRoute): string {
+  const info = getTrackOutputRouteInfo(route);
+  if (info.kind === 'main') return 'Main 1-2';
+  if (info.kind === 'mono') return `USB ${info.channels[0]} (mono)`;
+  return `USB ${info.channels[0]}-${info.channels[info.channels.length - 1]}`;
+}
+
+/** Compact strip badge: `USB 3` / `USB 3-4`. */
+function describeRouteBadge(route: TrackOutputRoute): string {
+  const info = getTrackOutputRouteInfo(route);
+  if (info.kind === 'mono') return `USB ${info.channels[0]}`;
+  return `USB ${info.channels[0]}-${info.channels[info.channels.length - 1]}`;
+}
 
 interface MixerScreenProps {
   activeBank: PadBankId;
@@ -36,6 +68,15 @@ interface MixerScreenProps {
   sub2Muted?: boolean;
   onSubmixVolumeChange?: (id: 'sub1' | 'sub2', v: number) => void;
   onToggleSubmixMute?: (id: 'sub1' | 'sub2') => void;
+  /** Milestone #2: multichannel hardware output (I/O view). */
+  audioOutputMode?: AudioOutputMode;
+  onAudioOutputModeChange?: (mode: AudioOutputMode) => void;
+  audioOutputDevices?: { deviceId: string; label: string }[];
+  audioOutputDeviceId?: string;
+  onAudioOutputDeviceChange?: (deviceId: string) => void;
+  onRefreshAudioOutputs?: () => void;
+  outputStatusMessage?: string | null;
+  maxOutputChannels?: number;
 }
 
 const PAD_SUBMIX_OPTIONS: { id: PadSubmixId; label: string; title: string }[] = [
@@ -74,8 +115,22 @@ export const MixerScreen: React.FC<MixerScreenProps> = ({
   sub2Muted = false,
   onSubmixVolumeChange,
   onToggleSubmixMute,
+  audioOutputMode = 'main-and-tracks',
+  onAudioOutputModeChange,
+  audioOutputDevices = [],
+  audioOutputDeviceId = '',
+  onAudioOutputDeviceChange,
+  onRefreshAudioOutputs,
+  outputStatusMessage = null,
+  maxOutputChannels = 2,
 }) => {
+  const [view, setView] = useState<MixerView>('mix');
   const anySolo = timelineTracks.some((t) => t.solo);
+  const { activeChannels, totalActive } = computeActiveOutputChannels(
+    audioOutputMode,
+    maxOutputChannels,
+    timelineTracks.map((t) => parseTrackOutputRoute(t.outputRoute))
+  );
 
   return (
     <div className="flex flex-col gap-3 h-full">
@@ -90,6 +145,31 @@ export const MixerScreen: React.FC<MixerScreenProps> = ({
         </div>
 
         <div className="flex flex-wrap items-center gap-1.5">
+          <div
+            role="group"
+            aria-label="Mixer View"
+            className="flex items-center bg-[#0b0e15] border border-[#222836] rounded p-0.5 text-[11px]"
+          >
+            {(
+              [
+                { id: 'mix', label: 'Mix' },
+                { id: 'io', label: 'I/O' },
+              ] as { id: MixerView; label: string }[]
+            ).map((v) => (
+              <button
+                key={v.id}
+                type="button"
+                data-testid={`mixer-view-${v.id}`}
+                aria-pressed={view === v.id}
+                onClick={() => setView(v.id)}
+                className={`px-2 py-1 rounded font-semibold cursor-pointer ${
+                  view === v.id ? 'bg-sky-600 text-white' : 'text-[#8e9ab0] hover:text-white'
+                }`}
+              >
+                {v.label}
+              </button>
+            ))}
+          </div>
           {onAutomationModeChange && (
             <div
               role="group"
@@ -155,6 +235,179 @@ export const MixerScreen: React.FC<MixerScreenProps> = ({
         </div>
       </div>
 
+      {view === 'io' && (
+        <div className="flex flex-col gap-3 overflow-y-auto">
+          <section
+            data-testid="mixer-io-settings"
+            aria-label="Audio Output Settings"
+            className="rounded-md border border-[#222a3d] bg-[#0b0e17] p-3 flex flex-col gap-3"
+          >
+            <h3 className="font-display text-xs font-semibold text-[#f1f5f9]">Audio Output Settings</h3>
+
+            <div className="flex flex-wrap items-center gap-2">
+              <span className="font-mono text-[10px] uppercase tracking-wider text-[#7f8ba3]">Output Mode</span>
+              <div
+                role="group"
+                aria-label="Output Mode"
+                data-testid="mixer-output-mode"
+                className="flex items-center bg-[#0b0e15] border border-[#222836] rounded p-0.5 text-[11px]"
+              >
+                {OUTPUT_MODE_OPTIONS.map((opt) => (
+                  <button
+                    key={opt.id}
+                    type="button"
+                    data-testid={`output-mode-${opt.id}`}
+                    aria-pressed={audioOutputMode === opt.id}
+                    disabled={!onAudioOutputModeChange}
+                    onClick={() => onAudioOutputModeChange?.(opt.id)}
+                    className={`px-2 py-1 rounded font-semibold cursor-pointer disabled:cursor-not-allowed disabled:opacity-60 ${
+                      audioOutputMode === opt.id ? 'bg-emerald-600 text-white' : 'text-[#8e9ab0] hover:text-white'
+                    }`}
+                  >
+                    {opt.label}
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2">
+              <label
+                htmlFor="mixer-output-device"
+                className="font-mono text-[10px] uppercase tracking-wider text-[#7f8ba3]"
+              >
+                Output Device
+              </label>
+              <select
+                id="mixer-output-device"
+                data-testid="mixer-output-device"
+                value={audioOutputDeviceId}
+                disabled={!onAudioOutputDeviceChange}
+                onChange={(e) => onAudioOutputDeviceChange?.(e.target.value)}
+                className="min-w-[180px] max-w-[320px] bg-[#0b0e15] border border-[#222836] rounded px-2 py-1 text-[11px] text-[#e2e8f0]"
+              >
+                <option value="">Default Output</option>
+                {audioOutputDevices
+                  .filter((d) => d.deviceId !== '' && d.deviceId !== 'default')
+                  .map((d) => (
+                    <option key={d.deviceId} value={d.deviceId}>
+                      {d.label}
+                    </option>
+                  ))}
+              </select>
+              <button
+                type="button"
+                data-testid="mixer-output-refresh"
+                onClick={() => onRefreshAudioOutputs?.()}
+                disabled={!onRefreshAudioOutputs}
+                className="inline-flex items-center gap-1 px-2 py-1 rounded bg-[#1c2231] hover:bg-[#262e42] border border-[#303a52] text-[11px] font-semibold text-[#e2e8f0] cursor-pointer disabled:opacity-60 disabled:cursor-not-allowed"
+              >
+                <RefreshCw className="w-3 h-3" /> Refresh
+              </button>
+              {outputStatusMessage && (
+                <span role="status" data-testid="mixer-output-status" className="text-[11px] text-amber-300">
+                  {outputStatusMessage}
+                </span>
+              )}
+            </div>
+
+            <div data-testid="mixer-active-channels" className="flex flex-wrap items-center gap-1.5">
+              <span className="font-mono text-[10px] uppercase tracking-wider text-[#7f8ba3]">
+                Active Output Channels
+              </span>
+              <span className="px-1.5 py-0.5 rounded bg-[#141a2a] border border-[#303a52] font-mono text-[10px] text-[#c8d2e6]">
+                Hardware: {maxOutputChannels} ch
+              </span>
+              {audioOutputMode !== 'off' && (
+                <span className="px-1.5 py-0.5 rounded bg-emerald-900/50 border border-emerald-500/40 font-mono text-[10px] text-emerald-200">
+                  1–2 (Main)
+                </span>
+              )}
+              {activeChannels
+                .filter((ch) => ch > 2)
+                .map((ch) => (
+                  <span
+                    key={ch}
+                    className="px-1.5 py-0.5 rounded bg-violet-900/50 border border-violet-500/40 font-mono text-[10px] text-violet-200"
+                  >
+                    {ch}
+                  </span>
+                ))}
+              <span
+                data-testid="mixer-active-channel-count"
+                className="px-1.5 py-0.5 rounded bg-[#141a2a] border border-amber-500/40 font-mono text-[10px] text-amber-200"
+              >
+                {totalActive} active ch
+              </span>
+            </div>
+
+            <p className="text-[11px] leading-snug text-[#8894aa]">
+              Direct outs (USB 3–26) bypass Master Volume, Perform FX, Compressor, Analyser/Resample, and Synth Bus
+              FX. Live pad hits follow the Drum/Submix buses; only Timeline Tracks have a per-track AUDIO OUT.
+            </p>
+          </section>
+
+          <section data-testid="mixer-io-tracks" aria-label="Track Audio Outs" className="flex flex-col gap-1.5">
+            {timelineTracks.length === 0 && (
+              <p className="text-[11px] text-[#8894aa]">
+                No timeline tracks yet — create one to assign a direct output.
+              </p>
+            )}
+            {timelineTracks.map((trk) => {
+              const route = parseTrackOutputRoute(trk.outputRoute);
+              const isMain = route === 'main';
+              const unavailable = !isMain && !isRouteAvailableForChannelCount(route, maxOutputChannels);
+              return (
+                <div
+                  key={trk.id}
+                  data-testid={`io-track-row-${trk.id}`}
+                  className="flex flex-wrap items-center gap-2 rounded-md border border-[#222a3c] bg-[#0d1018] px-2.5 py-1.5"
+                >
+                  <span className="w-32 truncate text-xs font-semibold text-[#e6edf8]">{trk.name}</span>
+                  <label className="flex items-center gap-1.5 font-mono text-[10px] uppercase tracking-wider text-[#7f8ba3]">
+                    AUDIO OUT
+                    <select
+                      data-testid={`track-audio-out-${trk.id}`}
+                      aria-label={`${trk.name} Audio Out`}
+                      value={route}
+                      disabled={!onUpdateTimelineTrack}
+                      onChange={(e) =>
+                        onUpdateTimelineTrack?.(trk.id, { outputRoute: parseTrackOutputRoute(e.target.value) })
+                      }
+                      className="bg-[#0b0e15] border border-[#222836] rounded px-1.5 py-0.5 text-[11px] normal-case tracking-normal text-[#e2e8f0]"
+                    >
+                      {TRACK_OUTPUT_ROUTES.map((r) => (
+                        <option key={r.id} value={r.id}>
+                          {describeRoute(r.id)}
+                        </option>
+                      ))}
+                    </select>
+                  </label>
+                  {!isMain && (
+                    <label className="flex items-center gap-1 text-[11px] text-[#c8d2e6] cursor-pointer">
+                      <input
+                        type="checkbox"
+                        data-testid={`track-direct-${trk.id}`}
+                        checked={trk.routeRemoveFromMain === true}
+                        disabled={!onUpdateTimelineTrack}
+                        onChange={(e) => onUpdateTimelineTrack?.(trk.id, { routeRemoveFromMain: e.target.checked })}
+                      />
+                      Direct (skip Main 1-2)
+                    </label>
+                  )}
+                  {unavailable && (
+                    <span data-testid={`track-route-warning-${trk.id}`} className="text-[10px] text-amber-300">
+                      fallback to 1-2 on {maxOutputChannels}ch device
+                    </span>
+                  )}
+                </div>
+              );
+            })}
+          </section>
+        </div>
+      )}
+
+      {view === 'mix' && (
+        <>
       {/* PR 09: Per-Track Mixer Strips (Gain, Pan, Aux Sends, Mute, Solo, Meter) */}
       {timelineTracks.length > 0 && onUpdateTimelineTrack && (
         <div
@@ -179,6 +432,15 @@ export const MixerScreen: React.FC<MixerScreenProps> = ({
               >
                 <div className="flex items-center justify-between gap-1">
                   <span className="text-xs font-semibold text-[#e6edf8] truncate">{trk.name}</span>
+                  {parseTrackOutputRoute(trk.outputRoute) !== 'main' && (
+                    <span
+                      data-testid={`mixer-strip-route-${trk.id}`}
+                      title={`Audio out: ${describeRoute(parseTrackOutputRoute(trk.outputRoute))}`}
+                      className="px-1 py-0.5 rounded bg-violet-900/60 border border-violet-500/40 font-mono text-[9px] text-violet-200 shrink-0 ml-auto"
+                    >
+                      {describeRouteBadge(parseTrackOutputRoute(trk.outputRoute))}
+                    </span>
+                  )}
                   <div className="flex items-center gap-1 shrink-0">
                     <button
                       type="button"
@@ -518,6 +780,8 @@ export const MixerScreen: React.FC<MixerScreenProps> = ({
           </div>
         ))}
       </div>
+        </>
+      )}
     </div>
   );
 };

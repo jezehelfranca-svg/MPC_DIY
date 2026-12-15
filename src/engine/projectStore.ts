@@ -48,6 +48,7 @@ import {
   VALID_ZONE_LAYOUTS,
 } from './padLayers';
 import type { TimelineSession } from './timeline/model';
+import { sanitizeTrackOutputRoute } from './audioRouting';
 import { collectReferencedTimelineAudioIds } from './timeline/audioTracks';
 import {
   normalizeTempoMap,
@@ -475,7 +476,7 @@ function oneOf<T extends string>(v: unknown, allowed: readonly T[], fallback: T)
 }
 
 const PAD_COLORS: readonly PadAccentColor[] = ['rose', 'amber', 'sky', 'emerald', 'violet'];
-const TRIGGER_MODES: readonly PadTriggerMode[] = ['oneshot', 'noteon'];
+const TRIGGER_MODES: readonly PadTriggerMode[] = ['oneshot', 'noteon', 'loop'];
 const TRACK_TYPES: readonly SequenceTrack['type'][] = ['pad', 'synth', 'chordProg'];
 const STEP_COUNTS = [16, 32, 64] as const;
 
@@ -590,6 +591,10 @@ function sanitizePad(saved: Raw, base: PadConfig, validPadIds: ReadonlySet<strin
   if (VALID_ZONE_LAYOUTS.includes(saved.zoneLayout as never)) {
     pad.zoneLayout = saved.zoneLayout as PadConfig['zoneLayout'];
   }
+  const loopBpm = optionalNum(saved.loopBpm, 20, 400);
+  if (loopBpm !== undefined) pad.loopBpm = loopBpm;
+  const loopBars = optionalNum(saved.loopBars, 0, 64);
+  if (loopBars !== undefined && loopBars > 0) pad.loopBars = Math.round(loopBars);
   // chopSampleId is intentionally never restored: Chop Studio samples are not persisted.
   return pad;
 }
@@ -1142,6 +1147,18 @@ export function deserializeProject(raw: unknown, options: DeserializeOptions = {
     }
     // Validate audio track take lanes & clamp latency offsets cleanly
     for (const trk of cloned.tracks) {
+      if (trk.outputRoute !== undefined) {
+        const route = sanitizeTrackOutputRoute(trk.outputRoute);
+        if (!route) {
+          warnings.push(`track "${str(trk.name, trk.id, 60)}": invalid output route; reset to Main.`);
+          trk.outputRoute = 'main';
+        } else {
+          trk.outputRoute = route;
+        }
+      }
+      if (trk.routeRemoveFromMain !== undefined) {
+        trk.routeRemoveFromMain = trk.routeRemoveFromMain === true;
+      }
       if (typeof trk.latencyOffsetMs === 'number') {
         trk.latencyOffsetMs = Math.max(0, Math.min(250, Math.round(trk.latencyOffsetMs)));
       }

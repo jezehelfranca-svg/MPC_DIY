@@ -24,6 +24,7 @@ import {
   BANK_B_PERFORM_LABELS,
   BUILTIN_CONTROLLER_PROFILES,
   TRANSPORT_ACTION_LABELS,
+  sanitizeMidiInChannelFilter,
   type BankBMode,
   type ControllerProfile,
   type KnobPickupMode,
@@ -37,6 +38,8 @@ import type {
   MidiSyncRole,
   MidiSyncRuntimeStatus,
 } from '../engine/midi/sync';
+import { isLoopbackMidiPortName } from '../engine/midi/profiles';
+import { isLoopbackPortName } from '../engine/midi/sync';
 import type { MidiPortSummary } from '../hooks/useMidiInputs';
 
 export interface MidiSettingsProps {
@@ -50,6 +53,8 @@ export interface MidiSettingsProps {
   resolvedCtrlPortId: string | null;
   resolvedClockOutPortId: string | null;
   resolvedClockInPortId: string | null;
+  /** Output port currently used for pad LED feedback (null = off / unresolved). */
+  resolvedLedOutPortId?: string | null;
   profile: ControllerProfile;
   onProfileChange: (next: ControllerProfile | ((prev: ControllerProfile) => ControllerProfile)) => void;
   syncConfig: MidiSyncConfig;
@@ -87,6 +92,7 @@ export const MidiSettings: React.FC<MidiSettingsProps> = ({
   resolvedCtrlPortId,
   resolvedClockOutPortId,
   resolvedClockInPortId,
+  resolvedLedOutPortId = null,
   profile,
   onProfileChange,
   syncConfig,
@@ -110,6 +116,12 @@ export const MidiSettings: React.FC<MidiSettingsProps> = ({
     (syncConfig.clockOutPortId && resolvedClockOutPortId) || syncConfig.clockOutPortId;
   const clockInSelection =
     (syncConfig.clockInPortId && resolvedClockInPortId) || syncConfig.clockInPortId;
+
+  const ledEnabled = profile.ledFeedbackEnabled === true;
+  const ledCandidatePorts = outputPorts.filter(
+    (p) => !isLoopbackMidiPortName(p.name) && !isLoopbackPortName(p.name)
+  );
+  const ledSelection = (profile.ledOutputPortId && resolvedLedOutPortId) || profile.ledOutputPortId || '';
 
   const applyPreset = (presetId: PadMapPresetId) => {
     const preset = BUILTIN_CONTROLLER_PROFILES.find((p) => p.padMapPreset === presetId);
@@ -359,6 +371,128 @@ export const MidiSettings: React.FC<MidiSettingsProps> = ({
                     ))}
                   </select>
                 </label>
+              </div>
+
+              <div className="grid grid-cols-2 gap-2">
+                <label className="flex flex-col gap-1">
+                  <span className="text-[11px] text-[#9aa5ba]">MIDI In Port Mode</span>
+                  <select
+                    aria-label="MIDI In Port Mode"
+                    data-testid="midi-in-port-mode"
+                    value={profile.midiInPortMode ?? 'specific'}
+                    onChange={(e) =>
+                      onProfileChange((prev) => ({
+                        ...prev,
+                        midiInPortMode: e.target.value === 'all' ? 'all' : 'specific',
+                      }))
+                    }
+                    className="bg-[#121723] border border-[#2a3348] rounded px-2 py-1.5 text-xs text-white cursor-pointer"
+                  >
+                    <option value="specific">Specific port</option>
+                    <option value="all">All ports</option>
+                  </select>
+                </label>
+
+                <label className="flex flex-col gap-1">
+                  <span className="text-[11px] text-[#9aa5ba]">MIDI In Channel</span>
+                  <select
+                    aria-label="MIDI In Channel"
+                    data-testid="midi-in-channel-filter"
+                    value={String(profile.midiInChannelFilter ?? 'all')}
+                    onChange={(e) =>
+                      onProfileChange((prev) => ({
+                        ...prev,
+                        midiInChannelFilter: sanitizeMidiInChannelFilter(
+                          e.target.value === 'all' ? 'all' : Number(e.target.value)
+                        ),
+                      }))
+                    }
+                    className="bg-[#121723] border border-[#2a3348] rounded px-2 py-1.5 font-mono text-xs text-white cursor-pointer"
+                  >
+                    <option value="all">All</option>
+                    {Array.from({ length: 16 }, (_, i) => i + 1).map((ch) => (
+                      <option key={ch} value={ch}>
+                        Ch {ch}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+              </div>
+              {profile.midiInPortMode === 'all' && (
+                <p className="text-[10px] text-[#7f8ba3]">
+                  All ports mode ignores loopback / virtual ports and the input matching the Clock Output device.
+                </p>
+              )}
+
+              <div className="flex flex-col gap-1">
+                <span className="text-[11px] text-[#9aa5ba]">Program Change (0xC0)</span>
+                <button
+                  type="button"
+                  data-testid="midi-program-change-toggle"
+                  aria-label="Program Change (0xC0)"
+                  aria-pressed={profile.programChangeEnabled ?? true}
+                  onClick={() =>
+                    onProfileChange((prev) => ({
+                      ...prev,
+                      programChangeEnabled: !(prev.programChangeEnabled ?? true),
+                    }))
+                  }
+                  className={`py-1.5 rounded text-xs font-semibold cursor-pointer transition-colors border border-[#2a3348] ${
+                    (profile.programChangeEnabled ?? true)
+                      ? 'bg-teal-500 text-slate-950'
+                      : 'bg-[#121723] text-[#9aa5ba] hover:text-white'
+                  }`}
+                >
+                  {(profile.programChangeEnabled ?? true) ? 'Enabled' : 'Disabled'}
+                </button>
+              </div>
+
+              <div className="flex flex-col gap-1">
+                <span className="text-[11px] text-[#9aa5ba]">Pad LED Feedback</span>
+                <button
+                  type="button"
+                  data-testid="midi-led-feedback-toggle"
+                  aria-label="Pad LED Feedback"
+                  aria-pressed={ledEnabled}
+                  onClick={() => onProfileChange((prev) => ({ ...prev, ledFeedbackEnabled: !(prev.ledFeedbackEnabled === true) }))}
+                  className={`py-1.5 rounded text-xs font-semibold cursor-pointer transition-colors border border-[#2a3348] ${
+                    ledEnabled ? 'bg-teal-500 text-slate-950' : 'bg-[#121723] text-[#9aa5ba] hover:text-white'
+                  }`}
+                >
+                  {ledEnabled ? 'Enabled' : 'Disabled'}
+                </button>
+                <label className="flex flex-col gap-1">
+                  <span className="text-[11px] text-[#9aa5ba]">LED Output Port</span>
+                  <select
+                    data-testid="midi-led-output-port"
+                    aria-label="LED Output Port"
+                    value={ledSelection}
+                    onChange={(e) => {
+                      const found = ledCandidatePorts.find((p) => p.id === e.target.value);
+                      onProfileChange((prev) => ({
+                        ...prev,
+                        ledOutputPortId: found ? found.id : '',
+                        ledOutputPortName: found ? found.name : '',
+                      }));
+                    }}
+                    className="bg-[#121723] border border-[#2a3348] rounded px-2 py-1.5 font-mono text-xs text-white cursor-pointer"
+                  >
+                    <option value="">Auto / Off</option>
+                    {ledSelection && !ledCandidatePorts.some((p) => p.id === ledSelection) && (
+                      <option value={ledSelection}>
+                        {profile.ledOutputPortName || ledSelection} (disconnected)
+                      </option>
+                    )}
+                    {ledCandidatePorts.map((p) => (
+                      <option key={p.id} value={p.id}>
+                        {p.name}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+                <p className="text-[10px] text-[#7f8ba3]">
+                  Optional, controller-dependent (many pad controllers such as Akai MPK mini ignore host Note-On LEDs).
+                </p>
               </div>
 
               <div className="flex flex-col gap-1">

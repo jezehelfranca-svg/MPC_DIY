@@ -3,7 +3,10 @@ import assert from 'node:assert/strict';
 import {
   autoPickPorts,
   createDefaultControllerProfile,
+  isLoopbackMidiPortName,
+  loadSavedControllerProfile,
   resolvePadIndexForNote,
+  type ControllerProfile,
   type TransportActionId,
 } from './profiles';
 import { MidiRouter } from './router';
@@ -276,13 +279,205 @@ test('sustain on a new keyboard channel affects only notes pressed on that chann
   send('perf-1', 0xb0, 64, 127);
   send('perf-1', 0x90, 64, 100);
   send('perf-1', 0x80, 64, 0);
+  // Changing the key channel releases every held / sustained voice so none can stick
   router.setProfile({ ...profile, keyChannel: 2 });
+  assert.deepEqual(log, ['noteOn:C4(60)', 'noteOn:E4(64)', 'noteOff:C4(60)', 'noteOff:E4(64)']);
+  assert.equal(router.getHeldVoiceCount(), 0);
   send('perf-1', 0xb1, 64, 127);
   send('perf-1', 0x91, 67, 100);
   send('perf-1', 0x81, 67, 0);
   send('perf-1', 0x80, 60, 0);
-  assert.deepEqual(log, ['noteOn:C4(60)', 'noteOn:E4(64)', 'noteOff:E4(64)', 'noteOn:G4(67)', 'noteOff:C4(60)']);
+  assert.equal(log.at(-1), 'noteOn:G4(67)');
   send('perf-1', 0xb1, 64, 0);
   assert.equal(log.at(-1), 'noteOff:G4(67)');
   assert.equal(router.getHeldVoiceCount(), 0);
+});
+
+function createFilterHarness(overrides: Partial<ControllerProfile> = {}) {
+  const log: string[] = [];
+  const monitor: string[] = [];
+  const profile = { ...createDefaultControllerProfile('mpk-custom'), ...overrides };
+  const router = new MidiRouter(profile, {
+    onNoteOn: (note, _vel, midi) => log.push(`noteOn:${note}(${midi})`),
+    onNoteOff: (note, midi) => log.push(`noteOff:${note}(${midi})`),
+    onPadDown: (padIdx) => log.push(`padDown:${padIdx}`),
+    onPadUp: (padIdx) => log.push(`padUp:${padIdx}`),
+    onSceneLaunch: (slot) => log.push(`scene:${slot}`),
+    onToggleHold: () => log.push('hold:toggle'),
+    onPerformFx: (id, val) => log.push(`fx:${id}:${val.toFixed(2)}`),
+    onModWheel: (norm) => log.push(`mod:${norm.toFixed(2)}`),
+    onPitchBend: (st) => log.push(`bend:${st.toFixed(2)}`),
+    onTransportAction: (act) => log.push(`transport:${act}`),
+    onProgramChange: (program, channel) => log.push(`pc:${program}@${channel}`),
+    onMonitor: (entry) => monitor.push(`${entry.channel}|${entry.summary}|${entry.action}`),
+  });
+  router.setResolvedPorts('perf-1', 'ctrl-1');
+  const send = (portId: string, portName: string, ...data: number[]) =>
+    router.handleMessage({ portId, portName, data });
+  return { log, monitor, profile, router, send };
+}
+
+test('isLoopbackMidiPortName matches common virtual / loopback ports only', () => {
+  assert.equal(isLoopbackMidiPortName('loopMIDI Port'), true);
+  assert.equal(isLoopbackMidiPortName('IAC Driver Bus 1'), true);
+  assert.equal(isLoopbackMidiPortName('Midi Through Port-0'), true);
+  assert.equal(isLoopbackMidiPortName('Virtual MIDI Bus'), true);
+  assert.equal(isLoopbackMidiPortName('MPK mini IV MIDI Port'), false);
+});
+
+test('loadSavedControllerProfile validates the Task 1.4 MIDI input fields', () => {
+  const store = new Map<string, string>();
+  const g = globalThis as unknown as { localStorage?: unknown };
+  const prior = g.localStorage;
+  g.localStorage = {
+    getItem: (k: string) => store.get(k) ?? null,
+    setItem: (k: string, v: string) => void store.set(k, v),
+  };
+  try {
+    const load = (patch: Record<string, unknown>) => {
+      store.set('mpc_diy_midi_profile_v1', JSON.stringify(patch));
+      return loadSavedControllerProfile();
+    };
+    const bad = load({ midiInPortMode: 'bogus', midiInChannelFilter: 17, programChangeEnabled: 'yes' });
+    assert.equal(bad.midiInPortMode, 'specific');
+    assert.equal(bad.midiInChannelFilter, 'all');
+    assert.equal(bad.programChangeEnabled, true);
+    assert.equal(load({ midiInChannelFilter: 1.5 }).midiInChannelFilter, 'all');
+    assert.equal(load({ midiInChannelFilter: 0 }).midiInChannelFilter, 'all');
+    const good = load({ midiInPortMode: 'all', midiInChannelFilter: 16, programChangeEnabled: false });
+    assert.equal(good.midiInPortMode, 'all');
+    assert.equal(good.midiInChannelFilter, 16);
+    assert.equal(good.programChangeEnabled, false);
+  } finally {
+    g.localStorage = prior;
+  }
+});
+
+test("midiInPortMode 'all' accepts any port except control, excluded and loopback ports", () => {
+  const { log, router, send } = createFilterHarness({ midiInPortMode: 'all' });
+  router.setExcludedPortIds(['clock-in']);
+  send('other-usb', 'Keystation', 0x90, 60, 100);
+  send('other-usb', 'Keystation', 0x80, 60, 0);
+  send('ctrl-1', 'MPK Software Control', 0x90, 61, 100); // control port: transport only, never notes
+  send('clock-in', 'Clock Device', 0x90, 62, 100);
+  send('loop-1', 'loopMIDI Port', 0x90, 63, 100);
+  send('perf-1', 'MPK mini IV MIDI Port', 0x99, 36, 100);
+  assert.deepEqual(log, ['noteOn:C4(60)', 'noteOff:C4(60)', 'padDown:0']);
+});
+
+test("'specific' port mode (default) still ignores other ports", () => {
+  const { log, send } = createFilterHarness();
+  send('other-usb', 'Keystation', 0x90, 60, 100);
+  assert.deepEqual(log, []);
+});
+
+test('excluding a port releases its held notes and switching port mode releases everything', () => {
+  const { log, profile, router, send } = createFilterHarness({ midiInPortMode: 'all' });
+  send('usb-2', 'Keystation', 0x90, 60, 100);
+  router.setExcludedPortIds(['usb-2']);
+  assert.deepEqual(log, ['noteOn:C4(60)', 'noteOff:C4(60)']);
+  send('perf-1', 'MPK', 0x90, 64, 100);
+  router.setProfile({ ...profile, midiInPortMode: 'specific' });
+  assert.equal(log.at(-1), 'noteOff:E4(64)');
+  assert.equal(router.getHeldVoiceCount(), 0);
+});
+
+test("'all' mode tracks sustain per port: disconnecting port A never drops or sticks port B's sustained notes", () => {
+  const { log, router, send } = createFilterHarness({ midiInPortMode: 'all' });
+  // Port A: pedal down, strike + release C4 -> sustained
+  send('usb-a', 'Keyboard A', 0xb0, 64, 127);
+  send('usb-a', 'Keyboard A', 0x90, 60, 100);
+  send('usb-a', 'Keyboard A', 0x80, 60, 0);
+  // Port B: pedal down, strike + release D4 -> sustained
+  send('usb-b', 'Keyboard B', 0xb0, 64, 127);
+  send('usb-b', 'Keyboard B', 0x90, 62, 100);
+  send('usb-b', 'Keyboard B', 0x80, 62, 0);
+  assert.deepEqual(log, ['noteOn:C4(60)', 'noteOn:D4(62)']);
+  assert.equal(router.getHeldVoiceCount(), 2);
+
+  // Disconnect A: only A's sustained C4 is released; B's D4 stays sustained.
+  router.releasePort('usb-a');
+  assert.deepEqual(log, ['noteOn:C4(60)', 'noteOn:D4(62)', 'noteOff:C4(60)']);
+  assert.equal(router.getHeldVoiceCount(), 1);
+
+  // B's pedal is still down: a new B note is sustained too (not released immediately).
+  send('usb-b', 'Keyboard B', 0x90, 64, 100);
+  send('usb-b', 'Keyboard B', 0x80, 64, 0);
+  assert.equal(log.at(-1), 'noteOn:E4(64)');
+
+  // Releasing B's pedal frees exactly B's sustained notes.
+  send('usb-b', 'Keyboard B', 0xb0, 64, 0);
+  assert.deepEqual(log.slice(-2).sort(), ['noteOff:D4(62)', 'noteOff:E4(64)']);
+  assert.equal(router.getHeldVoiceCount(), 0);
+});
+
+test("releasing port A's pedal in 'all' mode leaves port B's sustained notes held", () => {
+  const { log, router, send } = createFilterHarness({ midiInPortMode: 'all' });
+  send('usb-b', 'Keyboard B', 0xb0, 64, 127);
+  send('usb-b', 'Keyboard B', 0x90, 62, 100);
+  send('usb-b', 'Keyboard B', 0x80, 62, 0);
+  send('usb-a', 'Keyboard A', 0xb0, 64, 127);
+  send('usb-a', 'Keyboard A', 0xb0, 64, 0); // A's pedal up must not flush B
+  assert.deepEqual(log, ['noteOn:D4(62)']);
+  assert.equal(router.getHeldVoiceCount(), 1);
+  router.panic();
+  assert.ok(log.includes('noteOff:D4(62)'));
+  assert.equal(router.getHeldVoiceCount(), 0);
+});
+
+test('midiInChannelFilter drops other channels but still releases held notes after the filter changes', () => {
+  const { log, monitor, profile, router, send } = createFilterHarness({ keyChannel: 1, padChannel: 10 });
+  send('perf-1', 'MPK', 0x90, 60, 100);
+  router.setProfile({ ...profile, midiInChannelFilter: 2 });
+  // setProfile released the held key already; a further Note-Off is harmless
+  send('perf-1', 'MPK', 0x80, 60, 0);
+  assert.deepEqual(log, ['noteOn:C4(60)', 'noteOff:C4(60)']);
+  assert.equal(router.getHeldVoiceCount(), 0);
+
+  // Filter 1: Ch 1 plays, Ch 10 pad / Ch 1 CC on other channel are filtered
+  router.setProfile({ ...profile, midiInChannelFilter: 1 });
+  send('perf-1', 'MPK', 0x90, 62, 100);
+  send('perf-1', 'MPK', 0x99, 36, 100);
+  send('perf-1', 'MPK', 0xb9, 1, 100);
+  send('perf-1', 'MPK', 0xb0, 1, 127);
+  assert.deepEqual(log.slice(2), ['noteOn:D4(62)', 'mod:1.00']);
+  assert.ok(monitor.some((m) => m.endsWith('Filtered (Ch 10)')));
+  assert.ok(!log.some((l) => l.startsWith('padDown')));
+});
+
+test('a held Note-Off is never filtered even if the channel filter excludes it', () => {
+  const { log, router, send } = createFilterHarness();
+  send('perf-1', 'MPK', 0x90, 60, 100);
+  // Bypass setProfile's release to model a filter that changed while the key was physically held
+  (router as unknown as { profile: ControllerProfile }).profile = {
+    ...(router as unknown as { profile: ControllerProfile }).profile,
+    midiInChannelFilter: 5,
+  };
+  send('perf-1', 'MPK', 0x80, 60, 0);
+  assert.deepEqual(log, ['noteOn:C4(60)', 'noteOff:C4(60)']);
+  assert.equal(router.getHeldVoiceCount(), 0);
+});
+
+test('2-byte Program Change routes on drum and synth channels, 0xD0 is dropped', () => {
+  const { log, send } = createFilterHarness();
+  send('perf-1', 'MPK', 0xc9, 5); // Ch 10 (drum)
+  send('perf-1', 'MPK', 0xc0, 127); // Ch 1 (synth)
+  send('perf-1', 'MPK', 0xd0, 64); // Channel Pressure ignored
+  send('perf-1', 'MPK', 0xd9, 64);
+  send('other', 'Other', 0xc0, 9); // not the performance port
+  send('ctrl-1', 'MPK Software Control', 0xc0, 9); // ignored on control port
+  assert.deepEqual(log, ['pc:5@10', 'pc:127@1']);
+});
+
+test('Program Change respects the disabled toggle and the channel filter', () => {
+  const { log, monitor, profile, router, send } = createFilterHarness({ programChangeEnabled: false });
+  send('perf-1', 'MPK', 0xc0, 3);
+  assert.deepEqual(log, []);
+  assert.ok(monitor.some((m) => m.endsWith('PC ignored (disabled)')));
+
+  router.setProfile({ ...profile, programChangeEnabled: true, midiInChannelFilter: 10 });
+  send('perf-1', 'MPK', 0xc0, 3); // Ch 1 filtered
+  send('perf-1', 'MPK', 0xc9, 4);
+  assert.deepEqual(log, ['pc:4@10']);
+  assert.ok(monitor.some((m) => m.endsWith('Filtered (Ch 1)')));
 });
