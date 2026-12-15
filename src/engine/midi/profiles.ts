@@ -9,6 +9,7 @@
 export type PadMapPresetId = 'mpk-custom' | 'mpk-stock-a' | 'legacy-16';
 export type BankBMode = 'kit' | 'perform';
 export type KnobPickupMode = 'immediate' | 'pickup';
+export type FxKnobTarget = 'perform' | 'padfx';
 
 export type TransportActionId =
   | 'play'
@@ -61,6 +62,8 @@ export interface ControllerProfile {
   bankBMode: BankBMode;
   /** Starting CC for K1..K8 Performance FX knobs (default 20 -> CC20..27). */
   fxCcStart: number;
+  /** K1..K8 target: 'perform' (default) drives Performance FX; 'padfx' drives the selected Pad FX plugin. */
+  fxKnobTarget?: FxKnobTarget;
   /** Absolute knob pickup behavior. */
   pickupMode: KnobPickupMode;
   /** Learned transport bindings (Software Control Port). */
@@ -174,6 +177,7 @@ export function createDefaultControllerProfile(preset: PadMapPresetId = 'legacy-
     padMapPreset: preset,
     bankBMode: preset === 'legacy-16' ? 'kit' : 'perform',
     fxCcStart: 20,
+    fxKnobTarget: 'perform',
     pickupMode: 'immediate',
     transportBindings: {},
     midiInPortMode: 'specific',
@@ -269,6 +273,7 @@ export function loadSavedControllerProfile(): ControllerProfile {
       padChannel: Math.max(1, Math.min(16, Math.round(parsed.padChannel ?? base.padChannel))),
       bankBMode: parsed.bankBMode === 'perform' ? 'perform' : 'kit',
       pickupMode: parsed.pickupMode === 'pickup' ? 'pickup' : 'immediate',
+      fxKnobTarget: parsed.fxKnobTarget === 'padfx' ? 'padfx' : 'perform',
       transportBindings: parsed.transportBindings && typeof parsed.transportBindings === 'object'
         ? parsed.transportBindings
         : {},

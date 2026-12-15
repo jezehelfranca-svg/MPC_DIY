@@ -50,6 +50,8 @@ export interface MidiRouterCallbacks {
   onSceneLaunch: (slotIndex: number) => void;
   onToggleHold: () => void;
   onPerformFx: (id: PerformFxId, value: number) => void;
+  /** K1..K8 (knobIndex 0..7) when `profile.fxKnobTarget === 'padfx'`; replaces onPerformFx for those CCs. */
+  onPadFxKnob?: (knobIndex: number, norm: number) => void;
   onModWheel: (norm: number) => void;
   onPitchBend: (semitones: number) => void;
   onTransportAction: (action: TransportActionId) => void;
@@ -277,6 +279,12 @@ export class MidiRouter {
         return;
       }
       const fxStart = this.profile.fxCcStart ?? 20;
+      if (this.profile.fxKnobTarget === 'padfx' && data1 >= fxStart && data1 < fxStart + 8) {
+        const knob = data1 - fxStart;
+        this.callbacks.onPadFxKnob?.(knob, norm);
+        this.emitMonitor(portName, 'performance', channel, `CC${data1} val ${data2}`, `Pad FX K${knob + 1}`);
+        return;
+      }
       if (data1 >= fxStart && data1 < fxStart + PERFORM_FX.length) {
         const fx = PERFORM_FX[data1 - fxStart];
         this.callbacks.onPerformFx(fx.id, norm);

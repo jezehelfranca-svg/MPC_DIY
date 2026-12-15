@@ -38,6 +38,7 @@ import {
 import { extractWaveformPeaks, getPreviewPadBuffer } from '../engine/sampleFactory';
 import { ChopFlipPanel } from './ChopFlipPanel';
 import { UsbSampleBrowser } from './UsbSampleBrowser';
+import { PadFxRack, type PadFxRackProps } from './PadFxRack';
 
 const BANK_ORDER: PadBankId[] = ['A', 'B', 'C', 'D'];
 const PAD_COLORS: PadAccentColor[] = ['rose', 'amber', 'sky', 'emerald', 'violet'];
@@ -446,6 +447,8 @@ interface SampleEditorScreenProps {
   layersDockedRight?: boolean;
   isLayersOpen?: boolean;
   onToggleLayers?: () => void;
+  /** Pad FX rack state (all optional so existing callers compile; the rack renders inert without handlers). */
+  padFx?: PadFxRackProps;
 }
 
 export const SampleEditorScreen: React.FC<SampleEditorScreenProps> = ({
@@ -484,6 +487,7 @@ export const SampleEditorScreen: React.FC<SampleEditorScreenProps> = ({
   layersDockedRight = false,
   isLayersOpen = false,
   onToggleLayers,
+  padFx,
 }) => {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
@@ -1302,6 +1306,24 @@ export const SampleEditorScreen: React.FC<SampleEditorScreenProps> = ({
         </div>
 
         <div className="bg-[#0d1018] border border-[#1f2533] rounded-md p-2.5 flex flex-col justify-between">
+          <span className="text-[11px] text-[#96a2b8] mb-1">Pad FX</span>
+          <button
+            type="button"
+            data-testid="pad-fx-enabled-toggle"
+            aria-pressed={pad.fxEnabled === true}
+            onClick={() => onUpdatePad(pad.id, { fxEnabled: pad.fxEnabled === true ? undefined : true })}
+            title="Route this pad through the Pad FX plugin (when scope is Selected Pads)"
+            className={`rounded border px-2 py-1 text-xs font-semibold cursor-pointer transition-colors ${
+              pad.fxEnabled === true
+                ? 'bg-violet-500/25 border-violet-400 text-violet-100'
+                : 'bg-[#141824] border-[#2a3142] text-[#96a2b8] hover:border-[#4a5775]'
+            }`}
+          >
+            Send to Pad FX
+          </button>
+        </div>
+
+        <div className="bg-[#0d1018] border border-[#1f2533] rounded-md p-2.5 flex flex-col justify-between">
           <span className="text-[11px] text-[#96a2b8] mb-1">Pad Color</span>
           <div role="group" aria-label="Pad color" className="flex items-center gap-1.5 py-0.5">
             {PAD_COLORS.map((c) => (
@@ -1352,6 +1374,8 @@ export const SampleEditorScreen: React.FC<SampleEditorScreenProps> = ({
             </button>
           </div>
         </div>
+
+        <PadFxRack {...padFx} />
       </div>
       )}
     </div>

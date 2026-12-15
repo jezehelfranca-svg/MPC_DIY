@@ -28,20 +28,20 @@ Roadmap for adding multi-channel audio I/O, modular community FX plugins, multim
 ## Epic 2: Per-Pad FX Routing & Modular Community FX Plugins (`AudioWorklet`)
 
 ### Task 2.1 — Selective Per-Pad FX Bus (`src/engine/audioEngine.ts`, FX UI)
-- [ ] Insert a dedicated `padFxBus` before `masterGain` so drum/sample pads can route through FX independently of `synthBus`.
-- [ ] Add a per-pad `fxEnabled` flag and an `All Pads` / `Selected Pads` toggle on the FX screen so users can process specific sample-chop pads while keeping drums dry.
+- [x] Insert a dedicated `padFxBus` before `masterGain` so drum/sample pads can route through FX independently of `synthBus`.
+- [x] Add a per-pad `fxEnabled` flag and an `All Pads` / `Selected Pads` toggle on the FX screen so users can process specific sample-chop pads while keeping drums dry.
 
 ### Task 2.2 — Modular FX Plugin Registry (`src/engine/fx/`)
-- [ ] Define a standard `MpcFxPlugin` interface (`id`, `name`, `author`, `workletUrl`, `bypass`, `primaryParams[3]`, `shiftParams[3]`) mapped directly to hardware knobs K1–K8 (`CC20–27`) in `src/engine/midi/profiles.ts`.
-- [ ] Build a plugin loader in `src/engine/fx/pluginRegistry.ts` supporting built-in plugins and user-imported `.js` `AudioWorkletProcessor` files.
+- [x] Define a standard `MpcFxPlugin` interface (`id`, `name`, `author`, `workletUrl`, `bypass`, `primaryParams[3]`, `shiftParams[3]`) mapped directly to hardware knobs K1–K8 (`CC20–27`) in `src/engine/midi/profiles.ts`.
+- [x] Build a plugin loader in `src/engine/fx/pluginRegistry.ts` supporting built-in plugins and user-imported `.js` `AudioWorkletProcessor` files.
 
 ### Task 2.3 — `Bitbratz` Multi-FX Plugin (`public/worklets/bitbratz-processor.js`)
-- [ ] Implement sample-rate decimation (`SmpRate`), bit-depth quantization (`Bits`), and dry/wet (`Mix`) on the 3 primary knobs.
-- [ ] Implement resonant ladder low-pass (`Filter`), transient-triggered circular-buffer repeat (`Stutter`), and a tempo-synced 6-step modulation sequencer (`Seq`) on the 3 Shift knobs.
+- [x] Implement sample-rate decimation (`SmpRate`), bit-depth quantization (`Bits`), and dry/wet (`Mix`) on the 3 primary knobs.
+- [x] Implement resonant ladder low-pass (`Filter`), transient-triggered circular-buffer repeat (`Stutter`), and a tempo-synced 6-step modulation sequencer (`Seq`) on the 3 Shift knobs.
 
 ### Task 2.4 — `GenLoss` Tape Degradation Plugin (`public/worklets/genloss-processor.js`)
-- [ ] Implement slow drift LFO fractional delay (`Wow`), soft-clipping tape saturation (`Saturate`), and output level (`Volume`) on the 3 primary knobs.
-- [ ] Implement fast jitter LFO (`Flutter`), stochastic gain/LP signal dropouts (`Failure`), and 12 preset EQ/bandpass curves (`Model`: `4-Track`, Cassette, VHS, Dictaphone, Reel-to-Reel, etc.) on the 3 Shift knobs.
+- [x] Implement slow drift LFO fractional delay (`Wow`), soft-clipping tape saturation (`Saturate`), and output level (`Volume`) on the 3 primary knobs.
+- [x] Implement fast jitter LFO (`Flutter`), stochastic gain/LP signal dropouts (`Failure`), and 12 preset EQ/bandpass curves (`Model`: `4-Track`, Cassette, VHS, Dictaphone, Reel-to-Reel, etc.) on the 3 Shift knobs.
 
 ## Epic 3: Multimodal AI Sampling, Mixing & MIDI (`server.ts` + `@google/genai`)
 

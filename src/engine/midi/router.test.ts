@@ -481,3 +481,65 @@ test('Program Change respects the disabled toggle and the channel filter', () =>
   assert.deepEqual(log, ['pc:4@10']);
   assert.ok(monitor.some((m) => m.endsWith('Filtered (Ch 1)')));
 });
+
+function createPadFxRouter(target: 'perform' | 'padfx', withCallback = true) {
+  const log: string[] = [];
+  const profile: ControllerProfile = { ...createDefaultControllerProfile('mpk-custom'), fxKnobTarget: target };
+  const router = new MidiRouter(profile, {
+    onNoteOn: () => {},
+    onNoteOff: () => {},
+    onPadDown: () => {},
+    onPadUp: () => {},
+    onSceneLaunch: () => {},
+    onToggleHold: () => {},
+    onPerformFx: (id) => log.push(`fx:${id}`),
+    ...(withCallback ? { onPadFxKnob: (knob: number, norm: number) => log.push(`padfx:${knob}:${norm.toFixed(2)}`) } : {}),
+    onModWheel: () => {},
+    onPitchBend: () => {},
+    onTransportAction: () => {},
+  });
+  router.setResolvedPorts('perf-1', 'ctrl-1');
+  const cc = (num: number, val: number) =>
+    router.handleMessage({ portId: 'perf-1', portName: 'perf-1', data: [0xb0, num, val] });
+  return { log, cc };
+}
+
+test('Pad FX: fxKnobTarget padfx routes CC20..27 to onPadFxKnob instead of onPerformFx', () => {
+  const { log, cc } = createPadFxRouter('padfx');
+  for (let num = 20; num <= 27; num++) cc(num, 127);
+  cc(28, 127); // outside K1..K8: ignored
+  assert.deepEqual(log, [0, 1, 2, 3, 4, 5, 6, 7].map((i) => `padfx:${i}:1.00`));
+});
+
+test('Pad FX: default fxKnobTarget perform keeps CC20 on onPerformFx', () => {
+  const { log, cc } = createPadFxRouter('perform');
+  cc(20, 64);
+  assert.equal(log.length, 1);
+  assert.ok(log[0].startsWith('fx:'));
+});
+
+test('Pad FX: padfx target without onPadFxKnob swallows knobs without throwing', () => {
+  const { log, cc } = createPadFxRouter('padfx', false);
+  cc(21, 90);
+  assert.deepEqual(log, []);
+});
+
+test('Pad FX: loadSavedControllerProfile validates fxKnobTarget', () => {
+  const store = new Map<string, string>();
+  const g = globalThis as unknown as { localStorage?: unknown };
+  g.localStorage = {
+    getItem: (k: string) => store.get(k) ?? null,
+    setItem: (k: string, v: string) => void store.set(k, v),
+  };
+  try {
+    const key = 'mpc_diy_midi_profile_v1';
+    store.set(key, JSON.stringify({ padMapPreset: 'mpk-custom', fxKnobTarget: 'padfx' }));
+    assert.equal(loadSavedControllerProfile().fxKnobTarget, 'padfx');
+    store.set(key, JSON.stringify({ padMapPreset: 'mpk-custom', fxKnobTarget: 'bogus' }));
+    assert.equal(loadSavedControllerProfile().fxKnobTarget, 'perform');
+    store.set(key, JSON.stringify({ padMapPreset: 'mpk-custom' }));
+    assert.equal(loadSavedControllerProfile().fxKnobTarget, 'perform');
+  } finally {
+    delete g.localStorage;
+  }
+});

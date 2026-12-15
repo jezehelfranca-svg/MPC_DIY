@@ -10,6 +10,7 @@ import {
   type PadSubmixId,
 } from '../engine/sequencerLogic';
 import { resolvePadZoneIndex } from '../engine/padLayers';
+import type { PadFxScope } from '../engine/fx/types';
 import {
   resolveLiveLoopTapAction,
   type LiveLoopCaptureSource,
@@ -85,6 +86,8 @@ interface MpcPadMatrixProps {
   onRenameProgram?: (id: string, name: string) => void;
   onDeleteProgram?: (id: string) => void;
   /** One-Tap Live Loop mode (Task 6.2): capture source, loop length and per-pad loop state. */
+  /** Pad FX routing scope: with 'all' every pad shows the FX badge; with 'selected' only `fxEnabled` pads do. */
+  padFxScope?: PadFxScope;
   liveLoopSource?: LiveLoopCaptureSource;
   onLiveLoopSourceChange?: (src: LiveLoopCaptureSource) => void;
   liveLoopBars?: LiveLoopLengthBars;
@@ -262,6 +265,7 @@ export const MpcPadMatrix: React.FC<MpcPadMatrixProps> = ({
   onDuplicateProgram,
   onRenameProgram,
   onDeleteProgram,
+  padFxScope = 'selected',
   liveLoopSource = 'synth',
   onLiveLoopSourceChange,
   liveLoopBars = 4,
@@ -887,6 +891,7 @@ export const MpcPadMatrix: React.FC<MpcPadMatrixProps> = ({
           const linkBadge = isPadMode && (pad.linkedPadIds?.length ?? 0) > 0 ? 'LNK' : '';
           const submixBadge = isPadMode ? (pad.submix === 'sub1' ? 'S1' : pad.submix === 'sub2' ? 'S2' : '') : '';
           const badges = [layerBadge, linkBadge, submixBadge].filter(Boolean);
+          const showFxBadge = isPadMode && (pad.fxEnabled === true || padFxScope === 'all');
           const showZones = performMode === 'drums' && (pad.zoneLayout === 'split' || pad.zoneLayout === 'quad');
 
           const rim = PAD_RIM_STYLES[pad.color];
@@ -1075,7 +1080,7 @@ export const MpcPadMatrix: React.FC<MpcPadMatrixProps> = ({
                 <div className="text-[11px] font-semibold text-[#eef2f9] leading-tight truncate">
                   {primaryLabel}
                 </div>
-                {(secondaryLabel || rootNoteBadge || badges.length > 0) && (
+                {(secondaryLabel || rootNoteBadge || badges.length > 0 || showFxBadge) && (
                   <div className="flex items-center gap-1.5 min-w-0 overflow-hidden whitespace-nowrap font-mono text-[10px] leading-tight mt-0.5">
                     {rootNoteBadge && (
                       <span
@@ -1088,6 +1093,15 @@ export const MpcPadMatrix: React.FC<MpcPadMatrixProps> = ({
                     )}
                     {secondaryLabel && (
                       <span className="min-w-0 truncate text-amber-300/90">{secondaryLabel}</span>
+                    )}
+                    {showFxBadge && (
+                      <span
+                        data-testid="pad-fx-badge"
+                        title="Routed through Pad FX"
+                        className="shrink-0 rounded-sm bg-sky-500/20 px-1 text-[9px] font-bold leading-[13px] text-sky-200/90"
+                      >
+                        FX
+                      </span>
                     )}
                     {badges.map((b) => (
                       <span

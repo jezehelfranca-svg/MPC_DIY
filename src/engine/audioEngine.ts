@@ -15,6 +15,8 @@ import { getKeygroupSemitoneOffset } from './pitchDetect';
 import { getPreviewPadBuffer, synthesizePadBuffer } from './sampleFactory';
 import { resolveLayersToTrigger, resolveSimultaneousPads } from './padLayers';
 import type { PadConfig, PadSubmixId } from './sequencerLogic';
+import { ensureWorkletModule, getPluginDefaultParams } from './fx/pluginRegistry';
+import type { MpcFxPlugin, MpcFxPluginState, PadFxScope } from './fx/types';
 import {
   quantizeLoopPcm,
   type LiveLoopCaptureSource,
@@ -279,6 +281,18 @@ function synthVoiceKey(noteName: string, voiceId?: string): string {
   return voiceId ? `${voiceId}|${noteName}` : noteName;
 }
 
+/** One Pad FX insert sitting in front of a destination bus: input -> dry|worklet -> wet -> destBus. */
+interface PadFxInsert {
+  input: GainNode;
+  dryGain: GainNode;
+  wetGain: GainNode;
+  worklet: AudioWorkletNode | null;
+  destBus: AudioNode;
+}
+
+/** Crossfade length for bypass / plugin swap / crash recovery (seconds). */
+const PAD_FX_FADE_SEC = 0.015;
+
 export class MpcAudioEngine {
   public ctx: AudioContext | null = null;
   public analyser: AnalyserNode | null = null;
@@ -298,6 +312,17 @@ export class MpcAudioEngine {
   private sub2Volume = 1.0;
   private sub1Muted = false;
   private sub2Muted = false;
+  /** Pad FX inserts keyed by destination bus (drum / sub1 / sub2 / loop): at most four. */
+  private padFxInserts = new Map<AudioNode, PadFxInsert>();
+  private padFxScope: PadFxScope = 'selected';
+  private padFxPlugin: MpcFxPlugin | null = null;
+  private padFxBypass = false;
+  private padFxParams: Record<string, number> = {};
+  /** Monotonic token: the last `loadPadFxPlugin` call wins; older in-flight loads are discarded. */
+  private padFxLoadToken = 0;
+  /** True once `padFxPlugin`'s worklet module is registered on the live context (new inserts may then build a node). */
+  private padFxModuleReady = false;
+  private padFxErrorHandler: ((reason: string) => void) | null = null;
   /** Round-robin position per pad id for 'cycle' layer mode. */
   private layerCycleMap = new Map<string, number>();
   private synthBus: GainNode | null = null;
@@ -585,6 +610,13 @@ export class MpcAudioEngine {
 
       this.applyPatch(this.patch);
       this.hydratePendingPadPcm();
+      // A plugin chosen before the context existed (e.g. restored from a project) loads now.
+      if (this.padFxPlugin) {
+        // Pass the preserved bypass so re-hydration never resets it to the plugin default.
+        void this.loadPadFxPlugin(this.padFxPlugin, this.padFxParams, this.padFxBypass).then((result) => {
+          if (!result.ok) this.padFxErrorHandler?.(result.reason ?? 'Pad FX plugin failed to load.');
+        });
+      }
     }
 
     // Wake up WebKit / iOS / Chromium audio hardware with a 1-sample silent trigger
@@ -606,6 +638,267 @@ export class MpcAudioEngine {
 
     this.emitState();
     return true;
+  }
+
+  // -------------------------------------------------------------------------
+  // Pad FX (selective per-pad insert in front of the drum / sub / loop buses)
+  // -------------------------------------------------------------------------
+
+  public setPadFxScope(scope: PadFxScope): void {
+    this.padFxScope = scope === 'all' ? 'all' : 'selected';
+  }
+
+  public getPadFxScope(): PadFxScope {
+    return this.padFxScope;
+  }
+
+  /** Called when the active plugin crashes (`onprocessorerror`) or fails to load on engine start. */
+  public setPadFxErrorHandler(cb: ((reason: string) => void) | null): void {
+    this.padFxErrorHandler = cb;
+  }
+
+  /** Snapshot of the active plugin for project persistence; null when none is loaded. */
+  public getPadFxState(): MpcFxPluginState | null {
+    if (!this.padFxPlugin) return null;
+    return { pluginId: this.padFxPlugin.id, bypass: this.padFxBypass, params: { ...this.padFxParams } };
+  }
+
+  private shouldRoutePadThroughFx(pad: PadConfig): boolean {
+    return this.padFxScope === 'all' || (this.padFxScope === 'selected' && pad.fxEnabled === true);
+  }
+
+  private getOrCreatePadFxInsert(destBus: AudioNode): PadFxInsert {
+    const existing = this.padFxInserts.get(destBus);
+    if (existing) return existing;
+    const ctx = this.ctx!;
+    const insert: PadFxInsert = {
+      input: ctx.createGain(),
+      dryGain: ctx.createGain(),
+      wetGain: ctx.createGain(),
+      worklet: null,
+      destBus,
+    };
+    insert.dryGain.gain.value = 1;
+    insert.wetGain.gain.value = 0;
+    // dryGain carries ALL passthrough; wetGain only ever receives `worklet -> wetGain` (never input -> wetGain),
+    // so the dry signal can never leak into the wet path and get doubled.
+    insert.input.connect(insert.dryGain);
+    insert.dryGain.connect(destBus);
+    insert.wetGain.connect(destBus);
+    this.padFxInserts.set(destBus, insert);
+    if (this.padFxPlugin && this.padFxModuleReady) {
+      const node = this.createPadFxWorklet(this.padFxPlugin);
+      if (node) this.attachPadFxWorklet(insert, node);
+      this.applyPadFxMix(insert);
+    }
+    return insert;
+  }
+
+  private createPadFxWorklet(plugin: MpcFxPlugin): AudioWorkletNode | null {
+    if (!this.ctx || typeof AudioWorkletNode === 'undefined') return null;
+    try {
+      return new AudioWorkletNode(this.ctx, plugin.processorName, {
+        numberOfInputs: 1,
+        numberOfOutputs: 1,
+        outputChannelCount: [2],
+      });
+    } catch (_) {
+      return null;
+    }
+  }
+
+  private attachPadFxWorklet(insert: PadFxInsert, node: AudioWorkletNode): void {
+    insert.worklet = node;
+    insert.input.connect(node);
+    node.connect(insert.wetGain);
+    node.onprocessorerror = () => this.handlePadFxProcessorError(node);
+    for (const [id, value] of Object.entries(this.padFxParams)) this.applyPadFxParamToNode(node, id, value);
+    this.applyPadFxTempo(insert);
+  }
+
+  /**
+   * Fully retires a worklet: unhooks it from its insert input, tells the processor to stop (`process()` returns
+   * false), closes the port and disconnects its output, so a retired processor never keeps consuming CPU.
+   */
+  private disposePadFxWorkletNode(node: AudioWorkletNode, input?: AudioNode): void {
+    try {
+      node.onprocessorerror = null;
+    } catch (_) {}
+    if (input) {
+      try {
+        input.disconnect(node);
+      } catch (_) {}
+    }
+    try {
+      node.port.postMessage({ type: 'dispose' });
+    } catch (_) {}
+    try {
+      node.port.close();
+    } catch (_) {}
+    try {
+      node.disconnect();
+    } catch (_) {}
+  }
+
+  /** Tears down the insert in front of `destBus` (e.g. a removed timeline track bus), if one exists. */
+  private disposePadFxInsertFor(destBus: AudioNode): void {
+    const insert = this.padFxInserts.get(destBus);
+    if (!insert) return;
+    this.padFxInserts.delete(destBus);
+    if (insert.worklet) {
+      this.disposePadFxWorkletNode(insert.worklet, insert.input);
+      insert.worklet = null;
+    }
+    for (const node of [insert.input, insert.dryGain, insert.wetGain]) {
+      try {
+        node.disconnect();
+      } catch (_) {}
+    }
+  }
+
+  private rampPadFxGain(param: AudioParam, target: number): void {
+    const now = this.ctx!.currentTime;
+    param.cancelScheduledValues(now);
+    param.setValueAtTime(param.value, now);
+    param.linearRampToValueAtTime(target, now + PAD_FX_FADE_SEC);
+  }
+
+  /** Main-thread bypass: wet when a worklet is live and not bypassed, otherwise dry (works even if the plugin hangs). */
+  private applyPadFxMix(insert: PadFxInsert, forceDry = false): void {
+    if (!this.ctx) return;
+    const wetActive = !forceDry && insert.worklet !== null && !this.padFxBypass;
+    this.rampPadFxGain(insert.dryGain.gain, wetActive ? 0 : 1);
+    this.rampPadFxGain(insert.wetGain.gain, wetActive ? 1 : 0);
+  }
+
+  private applyPadFxParamToNode(node: AudioWorkletNode, id: string, value: number): void {
+    try {
+      const param = node.parameters.get(id);
+      if (param && this.ctx) param.setTargetAtTime(value, this.ctx.currentTime, 0.01);
+      else node.port.postMessage({ type: 'param', id, value });
+    } catch (_) {}
+  }
+
+  private applyPadFxTempo(insert: PadFxInsert): void {
+    if (!insert.worklet || !this.ctx) return;
+    try {
+      insert.worklet.parameters.get('bpm')?.setValueAtTime(this.tempoBpm, this.ctx.currentTime);
+    } catch (_) {}
+  }
+
+  /** Crossfades every insert to dry, then disposes all worklets after the fade. */
+  private retirePadFxWorklets(): void {
+    const nodes: Array<{ node: AudioWorkletNode; input: AudioNode }> = [];
+    for (const insert of this.padFxInserts.values()) {
+      if (insert.worklet) {
+        nodes.push({ node: insert.worklet, input: insert.input });
+        insert.worklet = null;
+      }
+      this.applyPadFxMix(insert);
+    }
+    if (nodes.length > 0) {
+      setTimeout(() => nodes.forEach((n) => this.disposePadFxWorkletNode(n.node, n.input)), PAD_FX_FADE_SEC * 2000);
+    }
+  }
+
+  private handlePadFxProcessorError(node: AudioWorkletNode): void {
+    const owned = [...this.padFxInserts.values()].some((insert) => insert.worklet === node);
+    if (!owned) return;
+    const name = this.padFxPlugin?.name ?? 'plugin';
+    this.padFxLoadToken++; // cancel any in-flight load
+    this.padFxPlugin = null;
+    this.padFxModuleReady = false;
+    this.retirePadFxWorklets(); // dry crossfade first, dispose after
+    this.padFxErrorHandler?.(`Pad FX "${name}" crashed and was bypassed.`);
+  }
+
+  /**
+   * Loads (or, with null, unloads) the Pad FX plugin. Last call wins: a load superseded while awaiting
+   * the worklet module resolves `{ ok: false }` without touching the graph. On failure the previous
+   * plugin keeps running.
+   */
+  public async loadPadFxPlugin(
+    plugin: MpcFxPlugin | null,
+    initialParams?: Record<string, number>,
+    initialBypass?: boolean
+  ): Promise<{ ok: boolean; reason?: string }> {
+    const token = ++this.padFxLoadToken;
+    if (!plugin) {
+      this.padFxPlugin = null;
+      this.padFxParams = {};
+      this.padFxModuleReady = false;
+      this.retirePadFxWorklets();
+      return { ok: true };
+    }
+    const params = { ...getPluginDefaultParams(plugin), ...(initialParams ?? {}) };
+    const ctx = this.ctx;
+    if (!ctx) {
+      // Engine not started yet: remember the choice; `init()` loads it.
+      this.padFxPlugin = plugin;
+      this.padFxParams = params;
+      this.padFxBypass = initialBypass ?? plugin.bypass;
+      return { ok: true };
+    }
+    if (!ctx.audioWorklet || typeof AudioWorkletNode === 'undefined') {
+      return { ok: false, reason: 'AudioWorklet is not supported in this browser.' };
+    }
+    try {
+      await ensureWorkletModule(ctx, plugin.processorName, plugin.sourceCode);
+    } catch (err) {
+      if (token !== this.padFxLoadToken) return { ok: false, reason: 'Superseded by a newer plugin load.' };
+      return { ok: false, reason: `Plugin failed to load: ${err instanceof Error ? err.message : String(err)}` };
+    }
+    if (token !== this.padFxLoadToken) return { ok: false, reason: 'Superseded by a newer plugin load.' };
+
+    // Crossfade existing wet paths to dry before swapping nodes, so a swap never clicks.
+    const hadWet = [...this.padFxInserts.values()].some((insert) => insert.worklet);
+    if (hadWet) {
+      for (const insert of this.padFxInserts.values()) this.applyPadFxMix(insert, true);
+      await new Promise<void>((resolve) => setTimeout(resolve, PAD_FX_FADE_SEC * 1000 + 5));
+      if (token !== this.padFxLoadToken) return { ok: false, reason: 'Superseded by a newer plugin load.' };
+    }
+
+    const created = new Map<PadFxInsert, AudioWorkletNode>();
+    for (const insert of this.padFxInserts.values()) {
+      const node = this.createPadFxWorklet(plugin);
+      if (!node) {
+        created.forEach((n) => this.disposePadFxWorkletNode(n));
+        for (const i of this.padFxInserts.values()) this.applyPadFxMix(i); // restore the previous plugin
+        return { ok: false, reason: `Could not create the "${plugin.name}" processor node.` };
+      }
+      created.set(insert, node);
+    }
+
+    const retired: Array<{ node: AudioWorkletNode; input: AudioNode }> = [];
+    this.padFxPlugin = plugin;
+    this.padFxParams = params;
+    // An explicit bypass wins; otherwise a fresh plugin starts from its own default. The bypass is committed
+    // before any worklet is attached, so `applyPadFxMix` never enables wet while the user has it bypassed.
+    this.padFxBypass = initialBypass ?? plugin.bypass;
+    this.padFxModuleReady = true;
+    for (const [insert, node] of created) {
+      if (insert.worklet) retired.push({ node: insert.worklet, input: insert.input });
+      insert.worklet = null;
+      this.attachPadFxWorklet(insert, node);
+      this.applyPadFxMix(insert);
+    }
+    retired.forEach((old) => this.disposePadFxWorkletNode(old.node, old.input));
+    return { ok: true };
+  }
+
+  public setPadFxBypass(bypass: boolean): void {
+    this.padFxBypass = bypass;
+    for (const insert of this.padFxInserts.values()) this.applyPadFxMix(insert);
+  }
+
+  public setPadFxParam(paramId: string, value: number): void {
+    if (!this.padFxPlugin || !Number.isFinite(value)) return;
+    const desc = [...this.padFxPlugin.primaryParams, ...this.padFxPlugin.shiftParams].find((p) => p.id === paramId);
+    const next = desc ? Math.min(desc.max, Math.max(desc.min, value)) : value;
+    this.padFxParams[paramId] = next;
+    for (const insert of this.padFxInserts.values()) {
+      if (insert.worklet) this.applyPadFxParamToNode(insert.worklet, paramId, next);
+    }
   }
 
   /** Drum bus input (pads level + master FX), used by Chop Studio previews. */
@@ -1235,6 +1528,11 @@ export class MpcAudioEngine {
     const isLoopVoice = pad.triggerMode === 'loop' && !overrides?.keygroupNote && overrides?.gateSec === undefined;
     // Loop voices play through the loop bus (unless the caller routes them, e.g. a timeline track bus)
     if (isLoopVoice && !overrides?.destinationOverride && this.loopBus) destBus = this.loopBus;
+    // Pad FX insert sits in front of the (drum / sub / loop / timeline track) bus, never straight into master;
+    // timeline track buses (destinationOverride) are routed too so live playback matches the offline export.
+    if (this.shouldRoutePadThroughFx(pad)) {
+      destBus = this.getOrCreatePadFxInsert(destBus).input;
+    }
 
     const source = ctx.createBufferSource();
     source.buffer = buffer;
@@ -1923,6 +2221,7 @@ export class MpcAudioEngine {
     for (const [trackId, entry] of [...this.timelineTrackBuses]) {
       if (activeTrackIds.has(trackId)) continue;
       this.teardownTrackTaps(trackId);
+      this.disposePadFxInsertFor(entry.gain);
       try {
         entry.gain.disconnect();
       } catch (_) {}
@@ -2547,6 +2846,9 @@ export class MpcAudioEngine {
   public setTempo(bpm: number): void {
     this.tempoBpm = Math.max(40, Math.min(240, bpm));
     if (this.ctx && this.performFx) this.performFx.setTempo(this.tempoBpm, this.ctx.currentTime);
+    if (this.ctx) {
+      for (const insert of this.padFxInserts.values()) this.applyPadFxTempo(insert);
+    }
     if (this.ctx) {
       // Loops recorded at a known tempo keep following the project tempo
       const now = this.ctx.currentTime;

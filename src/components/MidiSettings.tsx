@@ -556,6 +556,25 @@ export const MidiSettings: React.FC<MidiSettingsProps> = ({
                     <option value="pickup">Pickup (Wait for match)</option>
                   </select>
                 </label>
+
+                <label className="col-span-2 flex flex-col gap-1">
+                  <span className="text-[11px] text-[#9aa5ba]">K1–K8 Knob Target (CC20–27)</span>
+                  <select
+                    aria-label="K1–K8 Knob Target"
+                    data-testid="midi-fx-knob-target"
+                    value={profile.fxKnobTarget === 'padfx' ? 'padfx' : 'perform'}
+                    onChange={(e) =>
+                      onProfileChange((prev) => ({
+                        ...prev,
+                        fxKnobTarget: e.target.value === 'padfx' ? 'padfx' : 'perform',
+                      }))
+                    }
+                    className="bg-[#121723] border border-[#2a3348] rounded px-2 py-1 text-xs text-white cursor-pointer"
+                  >
+                    <option value="perform">Perform FX</option>
+                    <option value="padfx">Pad FX Plugin</option>
+                  </select>
+                </label>
               </div>
             </div>
           </div>
