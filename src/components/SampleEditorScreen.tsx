@@ -1274,12 +1274,13 @@ export const SampleEditorScreen: React.FC<SampleEditorScreenProps> = ({
             id="pad-trigger"
             value={pad.triggerMode}
             onChange={(e) =>
-              onUpdatePad(pad.id, { triggerMode: e.target.value as 'oneshot' | 'noteon' })
+              onUpdatePad(pad.id, { triggerMode: e.target.value as 'oneshot' | 'noteon' | 'loop' })
             }
             className="bg-[#141824] border border-[#2a3142] rounded px-2 py-1 text-xs text-[#e2e8f0] focus:outline-none focus:border-amber-400 cursor-pointer"
           >
             <option value="oneshot">One-Shot</option>
             <option value="noteon">Note-On</option>
+            <option value="loop">Loop (Toggle)</option>
           </select>
         </div>
 

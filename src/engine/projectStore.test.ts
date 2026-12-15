@@ -710,6 +710,33 @@ test('Epic 5 pad fields round-trip through .mpc.json', () => {
   assert.deepEqual(project.padBanks.B, createDefaultPadConfigs().B);
 });
 
+test('Epic 6 loop trigger mode, loopBpm and loopBars round-trip through .mpc.json', () => {
+  const padBanks = createDefaultPadConfigs();
+  padBanks.A[2] = { ...padBanks.A[2], triggerMode: 'loop', loopBpm: 93.5, loopBars: 4 };
+  const { project, warnings } = roundTrip(serializeProject(makeSnapshot({ padBanks })));
+  assert.deepEqual(warnings, []);
+  assert.equal(project.padBanks.A[2].triggerMode, 'loop');
+  assert.equal(project.padBanks.A[2].loopBpm, 93.5);
+  assert.equal(project.padBanks.A[2].loopBars, 4);
+  for (const key of ['loopBpm', 'loopBars']) {
+    assert.ok(!(key in project.padBanks.A[3]), `${key} stays absent on untouched pads`);
+  }
+});
+
+test('Epic 6 loopBpm / loopBars are sanitized on load', () => {
+  const doc = JSON.parse(projectToJsonString(serializeProject(makeSnapshot())));
+  rawPad(doc, 'A01').loopBpm = 9999;
+  rawPad(doc, 'A01').loopBars = 2.4;
+  rawPad(doc, 'A02').loopBpm = 'fast';
+  rawPad(doc, 'A02').loopBars = -3;
+  const result = deserializeProject(doc);
+  assert.ok(result.ok);
+  assert.equal(result.project.padBanks.A[0].loopBpm, 400);
+  assert.equal(result.project.padBanks.A[0].loopBars, 2);
+  assert.ok(!('loopBpm' in result.project.padBanks.A[1]));
+  assert.ok(!('loopBars' in result.project.padBanks.A[1]));
+});
+
 test('Epic 5 pad fields are sanitized on load', () => {
   const doc = JSON.parse(projectToJsonString(serializeProject(makeSnapshot())));
   const layer = (id: string, extra: Record<string, unknown> = {}) => ({ id, startNorm: 0, endNorm: 1, gain: 1, ...extra });

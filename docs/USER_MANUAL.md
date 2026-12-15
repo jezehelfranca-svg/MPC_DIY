@@ -1,6 +1,6 @@
 # MPC Key Studio — Operator Manual
 
-**Version:** Commit `9ad5a77` (`feat/epic5-finger-drumming`) + Epic 1 multi-channel I/O, computer-audio sampling, USB sample browser & MIDI filtering (`feat/epic1-multichannel-io`)
+**Version:** Commit `9ad5a77` (`feat/epic5-finger-drumming`) + Epic 1 multi-channel I/O, computer-audio sampling, USB sample browser & MIDI filtering (`feat/epic1-multichannel-io`) + Epic 6 Live Loop Pads / Ableton-style clip looping (`feat/epic6-live-loop-pads`)
 
 **MPC Key Studio** is a browser-based hardware-style sampler, drum machine, chop workstation, multitrack sequencer, synthesizer, and harmony generator inspired by Akai MPC and LoopCraft workflows. It runs both as a standard web app and as a portable single-file offline HTML application (`dist-single/index.html`).
 
@@ -87,6 +87,7 @@ The Pad Matrix provides **64 pads** organized into **4 Banks (`A`, `B`, `C`, `D`
 - **`16 Levels`:** Spreads the currently selected pad across all 16 pads by **Tune**, **Filter**, or **Velocity** for pitched rolls and dynamic hi-hats.
 - **`Chords`:** Turns the 4×4 grid into a playable Chord Pad Bank (with step-record cursor support).
 - **`PAD MUTE`** (`M`): Tap pads to mute/unmute them across any bank; click **`Unmute All`** to restore all pads.
+- **`Live Loop`:** Turns pad taps into bar-quantized loop capture and launch (see [Live Loop Pads](#live-loop-pads-ableton-style-clip-looping)).
 
 ### Velocity, Repeat & Focus Modifiers
 - **`Full Lvl`:** Forces every pad trigger to maximum velocity (`127`).
@@ -119,6 +120,31 @@ Use the **`PROG`** bar above the banks to store and switch between multiple comp
 - Use **`+ New`**, **`Dup`**, **`Rename`**, and **`Del`** to manage programs.
 - Each program preserves its own 64 pads, custom audio buffers, layers, cross-bank links, choke groups, submix routing, and colors.
 
+### Live Loop Pads (Ableton-Style Clip Looping)
+Record what you play on keys, drums, or a mic and launch it as a looping clip on a pad, locked to the master transport.
+
+1. Switch the performance mode to **`Live Loop`**. A toolbar appears above the grid.
+2. Choose the capture **source**: **`Keys/Synth`**, **`Drums`**, **`Mic`**, or **`USB`**.
+3. Choose the **bar length**: **`1B`**, **`2B`**, **`4B`**, **`8B`**, or **`Free`** (you close the take yourself, and it ends on a bar line).
+4. Use **`Stop Loops`** (shows the count of active loops) to stop every live loop and cancel any capture in progress.
+
+**Pad lifecycle (all transitions land on bar lines):**
+1. **Tap an empty pad:** the pad arms, and recording starts on the next downbeat. If the transport is stopped, the tap starts it.
+2. **Capture finishes:** at the chosen bar length the take is committed to the pad (Play Mode `Loop (Toggle)`) and starts looping in sync. For `Free`, tap the pad again to end the take. Only one pad can capture at a time.
+3. **Tap a playing or stopped pad:** queues a bar-quantized stop or start, so you can drop parts in and out live while layering drums, bass, keys, and synth on neighboring pads.
+
+**On-pad visual states:**
+| Badge | Meaning |
+| :--- | :--- |
+| **`ARM`** (amber, pulsing) | Armed, waiting for the next downbeat to record. |
+| **`REC`** (red, pulsing) | Recording. |
+| **`LOOP`** (green/cyan) | Loop is loaded; bright while playing, dim while stopped. |
+| **`NEXT`** (pulsing) | A start or stop is queued for the next bar line. |
+
+A thin **bar-progress fill** along the bottom edge of the pad tracks the current position in the bar or loop.
+
+> Any pad can also be set to loop manually: in the Sampler `Edit` tab, set **`Play Mode`** to **`Loop (Toggle)`** (see Section 4).
+
 ### Reading Pad Badges
 - **`L2`–`L4`:** Number of active layers on the pad.
 - **`LNK`:** Pad triggers one or more linked pads simultaneously (cross-bank).
@@ -150,7 +176,7 @@ Open **`Sampler` (`Alt+1`)** to inspect and shape the selected pad.
 - **Playback & DSP Parameters:** `Tune`, `LP Filter`, `Pad Gain`, `Decay`, `Pan`, `Start Trim`.
 - **Routing & Triggering:**
   - **`Choke Group`:** `Off` or `Mute Grp 1–4`.
-  - **`Play Mode`:** `One-Shot` (plays full sample) or `Note-On` (plays while held).
+  - **`Play Mode`:** `One-Shot` (plays full sample), `Note-On` (plays while held), or `Loop (Toggle)` (each trigger starts or stops a looping clip on the next bar line, synced to the transport; this is what Live Loop pads use).
   - **`Pad Submix`:** `Drum Bus`, `Submix 1`, or `Submix 2`.
   - **`Pad Color`:** Set the pad's accent color (`rose`, `amber`, `sky`, `emerald`, `violet`).
 - **Keynote & Pitch Detection:** Set **`Keynote`** root (`C1`–`C6`) manually or click **`Detect`** (YIN pitch detector) so **Keygroup** mode plays the sample accurately in tune across the Keybed and Piano Roll.
@@ -312,7 +338,8 @@ Click **`MIDI`** in the Transport Bar to open MIDI Settings:
 3. **`MIDI In Port Mode`:** `Specific port` listens to only the selected input port; `All ports` merges every connected MIDI input.
 4. **`MIDI In Channel`:** `All` accepts every channel, or choose `Ch 1–16` to accept messages on that channel only.
 5. **`Program Change (0xC0)`:** When enabled with the toggle in MIDI Settings, Program Change messages switch **Drum Programs** when received on the pad channel, or **Synth presets** when received on keyboard channels.
-6. **MIDI Clock Sync:** Enable MIDI Sync when locking tempo/transport to external hardware or a host DAW.
+6. **`Pad LED Feedback` & `LED Output Port` (optional):** Off by default. When enabled, Live Loop states (recording, playing, stopped) are sent as MIDI to the chosen **`LED Output Port`** (`Auto / Off` sends nothing) so compatible pad controllers can mirror them. Results are controller-dependent: only controllers that accept pad LED messages over MIDI will light up.
+7. **MIDI Clock Sync:** Enable MIDI Sync when locking tempo/transport to external hardware or a host DAW.
 
 ---
 
