@@ -293,6 +293,13 @@ interface PadFxInsert {
 /** Crossfade length for bypass / plugin swap / crash recovery (seconds). */
 const PAD_FX_FADE_SEC = 0.015;
 
+/** Per-track 3-band EQ gains in dB (-12..+12); undefined = flat. */
+export interface TimelineTrackEqDb {
+  eqLowDb?: number;
+  eqMidDb?: number;
+  eqHighDb?: number;
+}
+
 export class MpcAudioEngine {
   public ctx: AudioContext | null = null;
   public analyser: AnalyserNode | null = null;
@@ -357,7 +364,13 @@ export class MpcAudioEngine {
   private harmonyVoices = new Set<Voice>();
   private timelineTrackBuses = new Map<
     string,
-    { gain: GainNode; panner: StereoPannerNode | null; target: 'drum' | 'synth' }
+    {
+      gain: GainNode;
+      /** 3-band channel EQ between the fader and the panner: lowshelf 120 Hz -> peaking 1 kHz (Q 1) -> highshelf 8 kHz. */
+      eq: { low: BiquadFilterNode; mid: BiquadFilterNode; high: BiquadFilterNode };
+      panner: StereoPannerNode | null;
+      target: 'drum' | 'synth';
+    }
   >();
   /** Per-track hardware output routing state (taps are owned per track so teardown is surgical). */
   private trackOutputs = new Map<
@@ -1998,12 +2011,37 @@ export class MpcAudioEngine {
     return { oscillators, filter, ampGain, baseFreq, detunes };
   }
 
-  /** Get or create a dedicated GainNode + StereoPannerNode channel strip for a multitrack timeline track. */
+  /** Last node of a track strip (post-fader, post-EQ, post-pan): the point direct-out taps and the bus connect to. */
+  private timelineTrackTail(entry: { eq: { high: BiquadFilterNode }; panner: StereoPannerNode | null }): AudioNode {
+    return entry.panner ?? entry.eq.high;
+  }
+
+  /** Smoothly applies clamped (-12..+12 dB) EQ gains to a track strip; undefined/NaN = flat. */
+  private applyTimelineTrackEq(
+    entry: { eq: { low: BiquadFilterNode; mid: BiquadFilterNode; high: BiquadFilterNode } },
+    eq: TimelineTrackEqDb | undefined,
+    immediate: boolean
+  ): void {
+    const ctx = this.ctx;
+    if (!ctx) return;
+    const now = ctx.currentTime;
+    const db = (v: number | undefined) => (typeof v === 'number' && Number.isFinite(v) ? Math.max(-12, Math.min(12, v)) : 0);
+    const set = (node: BiquadFilterNode, v: number | undefined) => {
+      if (immediate) node.gain.setValueAtTime(db(v), now);
+      else node.gain.setTargetAtTime(db(v), now, 0.015);
+    };
+    set(entry.eq.low, eq?.eqLowDb);
+    set(entry.eq.mid, eq?.eqMidDb);
+    set(entry.eq.high, eq?.eqHighDb);
+  }
+
+  /** Get or create a dedicated GainNode + 3-band EQ + StereoPannerNode channel strip for a multitrack timeline track. */
   private getOrCreateTimelineTrackBus(
     trackId: string,
     isDrum: boolean,
     gainValue: number,
-    panValue: number
+    panValue: number,
+    eqDb?: TimelineTrackEqDb
   ): AudioNode | null {
     const ctx = this.ctx;
     const targetBus = isDrum ? this.drumBus : this.synthBus;
@@ -2016,23 +2054,37 @@ export class MpcAudioEngine {
     if (!entry) {
       const gain = ctx.createGain();
       gain.gain.setValueAtTime(Math.max(0, Math.min(1.4, gainValue)), now);
+      const low = ctx.createBiquadFilter();
+      low.type = 'lowshelf';
+      low.frequency.setValueAtTime(120, now);
+      const mid = ctx.createBiquadFilter();
+      mid.type = 'peaking';
+      mid.frequency.setValueAtTime(1000, now);
+      mid.Q.setValueAtTime(1.0, now);
+      const high = ctx.createBiquadFilter();
+      high.type = 'highshelf';
+      high.frequency.setValueAtTime(8000, now);
+      gain.connect(low);
+      low.connect(mid);
+      mid.connect(high);
       let panner: StereoPannerNode | null = null;
       if (typeof ctx.createStereoPanner === 'function') {
         panner = ctx.createStereoPanner();
         panner.pan.setValueAtTime(Math.max(-1, Math.min(1, panValue)), now);
-        gain.connect(panner);
+        high.connect(panner);
         panner.connect(targetBus);
       } else {
-        gain.connect(targetBus);
+        high.connect(targetBus);
       }
-      entry = { gain, panner, target: desiredTarget };
+      entry = { gain, eq: { low, mid, high }, panner, target: desiredTarget };
+      this.applyTimelineTrackEq(entry, eqDb, true);
       this.timelineTrackBuses.set(trackId, entry);
       this.applyTrackOutputRoute(trackId);
       return entry.gain;
     }
 
     if (entry.target !== desiredTarget) {
-      const tail = entry.panner ?? entry.gain;
+      const tail = this.timelineTrackTail(entry);
       const oldBus = entry.target === 'drum' ? this.drumBus : this.synthBus;
       // Targeted disconnect only: a bare `tail.disconnect()` would also drop the direct-out taps.
       if (oldBus) {
@@ -2049,6 +2101,7 @@ export class MpcAudioEngine {
     if (entry.panner) {
       entry.panner.pan.setTargetAtTime(Math.max(-1, Math.min(1, panValue)), now, 0.015);
     }
+    if (eqDb) this.applyTimelineTrackEq(entry, eqDb, false);
     return entry.gain;
   }
 
@@ -2124,7 +2177,7 @@ export class MpcAudioEngine {
     if (!state) return;
     if (state.monoSum) {
       try {
-        (entry?.panner ?? entry?.gain)?.disconnect(state.monoSum);
+        (entry ? this.timelineTrackTail(entry) : undefined)?.disconnect(state.monoSum);
       } catch (_) {}
       try {
         state.monoSum.disconnect();
@@ -2133,7 +2186,7 @@ export class MpcAudioEngine {
     }
     if (state.splitter) {
       try {
-        (entry?.panner ?? entry?.gain)?.disconnect(state.splitter);
+        (entry ? this.timelineTrackTail(entry) : undefined)?.disconnect(state.splitter);
       } catch (_) {}
       try {
         state.splitter.disconnect();
@@ -2173,7 +2226,7 @@ export class MpcAudioEngine {
     this.applyOutputGate();
     this.teardownTrackTaps(trackId);
 
-    const tail = entry.panner ?? entry.gain;
+    const tail = this.timelineTrackTail(entry);
     if (fits && merger) {
       const parsed = /^(mono|stereo)-(\d+)(?:-(\d+))?$/.exec(state.route);
       if (parsed?.[1] === 'mono') {
@@ -2225,6 +2278,11 @@ export class MpcAudioEngine {
       try {
         entry.gain.disconnect();
       } catch (_) {}
+      for (const node of [entry.eq.low, entry.eq.mid, entry.eq.high]) {
+        try {
+          node.disconnect();
+        } catch (_) {}
+      }
       try {
         entry.panner?.disconnect();
       } catch (_) {}
@@ -2359,6 +2417,10 @@ export class MpcAudioEngine {
       isDrum: boolean;
       outputRoute?: TrackOutputRoute;
       routeRemoveFromMain?: boolean;
+      /** 3-band EQ gains in dB (-12..+12); undefined = flat. */
+      eqLowDb?: number;
+      eqMidDb?: number;
+      eqHighDb?: number;
     }>
   ): void {
     if (!this.ctx) return;
@@ -2381,8 +2443,9 @@ export class MpcAudioEngine {
         if (entry.panner) {
           entry.panner.pan.setTargetAtTime(clampedPan, now, 0.015);
         }
+        this.applyTimelineTrackEq(entry, t, false);
       } else {
-        this.getOrCreateTimelineTrackBus(t.trackId, t.isDrum, effectiveGain, clampedPan);
+        this.getOrCreateTimelineTrackBus(t.trackId, t.isDrum, effectiveGain, clampedPan, t);
       }
       this.applyTrackOutputRoute(t.trackId);
     }

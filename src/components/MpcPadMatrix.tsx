@@ -10,6 +10,7 @@ import {
   type PadSubmixId,
 } from '../engine/sequencerLogic';
 import { resolvePadZoneIndex } from '../engine/padLayers';
+import { isSafeThumbnailDataUrl } from '../engine/ai/multimodal';
 import type { PadFxScope } from '../engine/fx/types';
 import {
   resolveLiveLoopTapAction,
@@ -943,6 +944,7 @@ export const MpcPadMatrix: React.FC<MpcPadMatrixProps> = ({
                   ? `16 Levels Pad ${padIndex + 1} ${secondaryLabel}`
                   : `Chord Pad ${padIndex + 1} ${primaryLabel}`;
 
+          const hasThumbnail = isSafeThumbnailDataUrl(pad.thumbnailDataUrl);
           return (
             <button
               key={`${activeBank}-${padIndex}`}
@@ -997,6 +999,8 @@ export const MpcPadMatrix: React.FC<MpcPadMatrixProps> = ({
               onPointerLeave={() => releasePad(padIndex)}
               onPointerCancel={() => releasePad(padIndex)}
               className={`relative h-[68px] sm:h-[74px] rounded-md border-2 p-2 flex flex-col justify-between text-left transition-all duration-75 select-none cursor-pointer focus-visible:outline-2 focus-visible:outline-amber-400 ${
+                hasThumbnail ? 'isolate overflow-hidden' : ''
+              } ${
                 isFlashing
                   ? `${rim.active} scale-[0.97]`
                   : showLoopVisuals && (isLiveLoopMode || loopStatus !== 'stopped')
@@ -1016,6 +1020,16 @@ export const MpcPadMatrix: React.FC<MpcPadMatrixProps> = ({
                 pad.muted && performMode === 'drums' ? 'opacity-45' : ''
               }`}
             >
+              {hasThumbnail && (
+                <img
+                  src={pad.thumbnailDataUrl}
+                  alt=""
+                  aria-hidden="true"
+                  draggable={false}
+                  data-testid="pad-thumbnail"
+                  className="pointer-events-none absolute inset-0 -z-10 h-full w-full object-cover opacity-25"
+                />
+              )}
               {loopProgressColor && (
                 <span
                   aria-hidden="true"

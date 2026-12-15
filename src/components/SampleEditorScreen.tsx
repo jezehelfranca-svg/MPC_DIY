@@ -11,6 +11,8 @@ import {
   Dices,
   AudioLines,
   FolderOpen,
+  Clapperboard,
+  Music2,
 } from 'lucide-react';
 import {
   computeSampleSlices,
@@ -443,6 +445,11 @@ interface SampleEditorScreenProps {
   onExportChopFlipWav: (slices: SampleSlice[], slots: ChopSlot[]) => void;
   /** Auto-detects the pad's keynote from its trimmed buffer; the Detect button is disabled when absent. */
   onDetectRootNote?: () => void;
+  /** Epic 3: open the Video → Kit modal. */
+  onOpenVideoToKit?: () => void;
+  /** Epic 3: extract MIDI from the current pad sample. */
+  onExtractPadMidi?: () => void;
+  isExtractingMidi?: boolean;
   /** Dock Pad Layers in the right sidebar instead of replacing the center waveform/editor. */
   layersDockedRight?: boolean;
   isLayersOpen?: boolean;
@@ -484,6 +491,9 @@ export const SampleEditorScreen: React.FC<SampleEditorScreenProps> = ({
   onBounceChopFlipToBankD,
   onExportChopFlipWav,
   onDetectRootNote,
+  onOpenVideoToKit,
+  onExtractPadMidi,
+  isExtractingMidi = false,
   layersDockedRight = false,
   isLayersOpen = false,
   onToggleLayers,
@@ -849,6 +859,30 @@ export const SampleEditorScreen: React.FC<SampleEditorScreenProps> = ({
             onLoadFile={onUploadFile}
             selectedPadLabel={pad.name}
           />
+
+          <button
+            type="button"
+            data-testid="video-to-kit-btn"
+            onClick={() => onOpenVideoToKit?.()}
+            disabled={!onOpenVideoToKit}
+            title="Slice a video's audio into a 16-pad kit with thumbnails"
+            className="px-2.5 py-1.5 rounded bg-[#1b202e] hover:bg-[#252d40] border border-[#2d3548] text-xs font-medium text-violet-300 flex items-center gap-1 whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
+          >
+            <Clapperboard className="w-3 h-3" />
+            <span>Video → Kit</span>
+          </button>
+          <button
+            type="button"
+            data-testid="extract-midi-pad-btn"
+            onClick={() => onExtractPadMidi?.()}
+            disabled={!onExtractPadMidi || isExtractingMidi}
+            aria-busy={isExtractingMidi}
+            title="Extract a MIDI clip from this pad's sample"
+            className="px-2.5 py-1.5 rounded bg-[#1b202e] hover:bg-[#252d40] border border-[#2d3548] text-xs font-medium text-emerald-300 flex items-center gap-1 whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
+          >
+            <Music2 className="w-3 h-3" />
+            <span>{isExtractingMidi ? 'Extracting…' : 'Extract MIDI'}</span>
+          </button>
 
           <button
             type="button"

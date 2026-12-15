@@ -969,3 +969,54 @@ test('layer sourcePadId must reference a real pad', () => {
   assert.equal(layers[1].sourcePadId, undefined);
   assert.ok(warnings.some((w) => /Z99/.test(w)));
 });
+
+const TINY_JPEG = 'data:image/jpeg;base64,/9j/4AAQSkZJRgABAQEASABIAAD/2wBDAP//////////////////////////////////////////////////////////////////////////////////////wAALCAABAAEBAREA/8QAFAABAAAAAAAAAAAAAAAAAAAAAP/EABQQAQAAAAAAAAAAAAAAAAAAAAD/2gAIAQEAAD8AKp//2Q==';
+
+test('Epic 3: pad thumbnailDataUrl round-trips and unsafe thumbnails are stripped with a warning', () => {
+  const banks = createDefaultPadConfigs();
+  banks.A[1] = { ...banks.A[1], thumbnailDataUrl: TINY_JPEG };
+  const ok = roundTrip(serializeProject(makeSnapshot({ padBanks: banks })));
+  assert.deepEqual(ok.warnings, []);
+  assert.equal(ok.project.padBanks.A[1].thumbnailDataUrl, TINY_JPEG);
+  assert.equal(ok.project.padBanks.A[0].thumbnailDataUrl, undefined);
+
+  const doc = JSON.parse(projectToJsonString(serializeProject(makeSnapshot({ padBanks: banks }))));
+  doc.padBanks.A[0].thumbnailDataUrl = 'javascript:alert(1)';
+  doc.padBanks.A[2].thumbnailDataUrl = 'data:image/svg+xml;base64,PHN2Zz48L3N2Zz4=';
+  doc.padBanks.A[3].thumbnailDataUrl = `data:image/png;base64,${'A'.repeat(40000)}`;
+  doc.padBanks.A[4].thumbnailDataUrl = 42;
+  const res = deserializeProject(doc);
+  assert.ok(res.ok);
+  if (!res.ok) return;
+  for (const i of [0, 2, 3, 4]) assert.equal(res.project.padBanks.A[i].thumbnailDataUrl, undefined);
+  assert.equal(res.project.padBanks.A[1].thumbnailDataUrl, TINY_JPEG);
+  assert.equal(res.warnings.filter((w) => w.includes('thumbnail')).length, 4);
+});
+
+test('Epic 3: TimelineTrack eqLowDb/eqMidDb/eqHighDb round-trip, clamp to -12..12, and invalid values reset', () => {
+  const { nlSnap, session } = makeRoutedTimelineSnapshot();
+  session.tracks[0].eqLowDb = 3.5;
+  session.tracks[0].eqMidDb = -6;
+  session.tracks[0].eqHighDb = 12;
+  const v2 = serializeProject({ ...nlSnap, timelineSession: session }, { includeAudio: false });
+  const restored = roundTrip(v2);
+  assert.deepEqual(restored.warnings, []);
+  const t0 = restored.project.timelineSession!.tracks[0];
+  assert.equal(t0.eqLowDb, 3.5);
+  assert.equal(t0.eqMidDb, -6);
+  assert.equal(t0.eqHighDb, 12);
+  assert.equal(restored.project.timelineSession!.tracks[1].eqLowDb, undefined);
+
+  const raw = JSON.parse(projectToJsonString(v2));
+  raw.timelineSession.tracks[0].eqLowDb = 99;
+  raw.timelineSession.tracks[0].eqMidDb = -99;
+  raw.timelineSession.tracks[0].eqHighDb = 'loud';
+  const res = deserializeProject(raw);
+  assert.ok(res.ok);
+  if (!res.ok) return;
+  const r0 = res.project.timelineSession!.tracks[0];
+  assert.equal(r0.eqLowDb, 12);
+  assert.equal(r0.eqMidDb, -12);
+  assert.equal(r0.eqHighDb, undefined);
+  assert.ok(res.warnings.some((w) => w.includes('eqHighDb')));
+});

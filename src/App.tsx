@@ -180,6 +180,7 @@ import {
   detectTransients,
   freezeTakeLoopAudio,
   pauseTimelineCursor,
+  recomputeTotalTicks,
   recordMidiOverdubEvent,
   renderLoopEditPcm,
   resolveEffectiveTrackMixMap,
@@ -240,6 +241,19 @@ import {
 } from './engine/flow';
 import { detectSampleRootNote } from './engine/pitchDetect';
 import { getPreviewPadBuffer } from './engine/sampleFactory';
+import { VideoToKitModal, type VideoToKitApplyOptions } from './components/VideoToKitModal';
+import {
+  MAX_MIX_TRACKS,
+  analyzeMixLocally,
+  buildTimelineTrackFromExtractedMidi,
+  extractMidiLocally,
+  isSafeThumbnailDataUrl,
+  sanitizeAudioToMidiResult,
+  sanitizeMixAssistResult,
+  type AudioToMidiResult,
+  type MixAssistResult,
+  type MixAssistTrackInfo,
+} from './engine/ai/multimodal';
 import type { ProjectSaveStatus } from './components/TransportBar';
 import {
   clearProjectStorage,
@@ -584,8 +598,66 @@ function syncTrackMixToAudio(
         ...m,
         outputRoute: t?.outputRoute,
         routeRemoveFromMain: t?.routeRemoveFromMain,
+        eqLowDb: t?.eqLowDb,
+        eqMidDb: t?.eqMidDb,
+        eqHighDb: t?.eqHighDb,
       };
     })
+  );
+}
+
+/** Raw channel data of an AudioBuffer (views, not copies). */
+function audioBufferChannels(buffer: AudioBuffer): Float32Array[] {
+  return Array.from({ length: buffer.numberOfChannels }, (_, c) => buffer.getChannelData(c));
+}
+
+/** Averages every channel into one mono Float32Array (a single channel is returned as-is). */
+function channelsToMono(channels: Float32Array[]): Float32Array {
+  if (channels.length === 1) return channels[0];
+  const length = channels.reduce((m, ch) => Math.max(m, ch.length), 0);
+  const mono = new Float32Array(length);
+  for (const ch of channels) for (let i = 0; i < ch.length; i++) mono[i] += ch[i] / channels.length;
+  return mono;
+}
+
+function bytesToBase64(bytes: Uint8Array): string {
+  let binary = '';
+  const chunk = 0x8000;
+  for (let i = 0; i < bytes.length; i += chunk) {
+    binary += String.fromCharCode(...bytes.subarray(i, i + chunk));
+  }
+  return window.btoa(binary);
+}
+
+/** POSTs JSON to an AI route. Resolves `null` on any network/HTTP failure so callers can fall back locally. */
+async function postAiJson(url: string, body: unknown, timeoutMs = 90_000): Promise<unknown | null> {
+  const controller = new AbortController();
+  const timer = window.setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    const res = await fetch(url, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+      signal: controller.signal,
+    });
+    if (!res.ok) return null;
+    return (await res.json()) as unknown;
+  } catch {
+    return null;
+  } finally {
+    window.clearTimeout(timer);
+  }
+}
+
+/** Per-track mix values (gain, pan, 3-band EQ) from an AI Mix Coach result, keyed by track id. */
+function mixCoachRecommendationValues(
+  result: MixAssistResult
+): Map<string, Pick<TimelineTrack, 'gain' | 'pan' | 'eqLowDb' | 'eqMidDb' | 'eqHighDb'>> {
+  return new Map(
+    result.tracks.map((r) => [
+      r.trackId,
+      { gain: r.gain, pan: r.pan, eqLowDb: r.eqLowDb, eqMidDb: r.eqMidDb, eqHighDb: r.eqHighDb },
+    ])
   );
 }
 
@@ -5792,6 +5864,414 @@ export default function App() {
     [commitHistory]
   );
 
+  // -------------------------
+  // EPIC 3 / 4: VIDEO → KIT, AI MIX COACH, AUDIO → MIDI
+  // -------------------------
+  const [showVideoToKitModal, setShowVideoToKitModal] = useState(false);
+  const [mixCoachResult, setMixCoachResult] = useState<MixAssistResult | null>(null);
+  const [isAnalyzingMix, setIsAnalyzingMix] = useState(false);
+  const [mixCoachAbMode, setMixCoachAbMode] = useState<'original' | 'ai'>('original');
+  const [canUndoMixCoach, setCanUndoMixCoach] = useState(false);
+  /** Pre-AI mix values per timeline track; kept until Undo so A/B never loses the original. */
+  const mixCoachSnapshotRef = useRef<
+    Pick<TimelineTrack, 'id' | 'gain' | 'pan' | 'eqLowDb' | 'eqMidDb' | 'eqHighDb'>[] | null
+  >(null);
+  const [isExtractingMidi, setIsExtractingMidi] = useState(false);
+  const isExtractingMidiRef = useRef(false);
+
+  const handleApplyVideoKit = useCallback(
+    ({ bank, audioBuffer, kit, loadStarterPattern }: VideoToKitApplyOptions) => {
+      ensureAudioReady();
+      const banks = padBanksRef.current;
+      const padIdByIndex = new Map<number, string>();
+      const nextBank = banks[bank].map((pad, i) => {
+        const kp = kit.pads.find((p) => p.index === i);
+        if (!kp) return pad;
+        mpcAudio.stopPadVoices(pad.id);
+        mpcAudio.setPadBuffer(pad.id, audioBuffer);
+        padIdByIndex.set(i, pad.id);
+        const { thumbnailDataUrl: _oldThumb, ...rest } = pad;
+        return {
+          ...rest,
+          recipeId: 'custom',
+          name: kp.name,
+          shortLabel: kp.shortLabel,
+          startNorm: kp.startNorm,
+          endNorm: kp.endNorm,
+          reverse: false,
+          tune: kp.pitchSemitones,
+          fineTune: 0,
+          decay: kp.decayMs / 1000,
+          filterCutoff: kp.cutoffHz,
+          gain: kp.gain,
+          pan: kp.pan,
+          hasCustomSample: true,
+          ...(isSafeThumbnailDataUrl(kp.thumbnailDataUrl) ? { thumbnailDataUrl: kp.thumbnailDataUrl } : {}),
+        } as PadConfig;
+      });
+      if (padIdByIndex.size === 0) {
+        notify('Video → Kit produced no pads to apply.', 'info');
+        return;
+      }
+      replacePadBanks({ ...banks, [bank]: nextBank });
+
+      let patternNote = '';
+      if (loadStarterPattern && kit.starterPattern && kit.starterPattern.length > 0) {
+        const seq = sequencesRef.current[activeSeqIndexRef.current];
+        if (seq) {
+          const total = Math.max(16, seq.stepsCount || 16);
+          let tracks = seq.tracks;
+          let filled = 0;
+          for (const row of kit.starterPattern) {
+            const padId = padIdByIndex.get(row.padIndex);
+            const pad = nextBank.find((p) => p.id === padId);
+            if (!pad) continue;
+            const hits = new Set(row.steps.filter((s) => Number.isInteger(s) && s >= 0 && s < 16));
+            const steps = Array.from({ length: total }, (_, i) => (hits.has(i % 16) ? 0.85 : 0));
+            const existing = tracks.findIndex((t) => t.type === 'pad' && t.padId === pad.id);
+            tracks =
+              existing >= 0
+                ? tracks.map((t, i) => (i === existing ? { ...t, steps, muted: false } : t))
+                : [
+                    ...tracks,
+                    {
+                      id: `pad-${pad.id}-${Date.now()}-${filled}`,
+                      label: `${pad.id} ${pad.name}`,
+                      type: 'pad' as const,
+                      padId: pad.id,
+                      color: pad.color,
+                      muted: false,
+                      steps,
+                    },
+                  ];
+            filled += 1;
+          }
+          if (filled > 0) {
+            replaceActiveSequence({ ...seq, tracks });
+            patternNote = ` + starter beat (${filled} pad tracks)`;
+          }
+        }
+      }
+
+      setActiveBank(bank);
+      setSelectedPadId(padIdByIndex.values().next().value as string);
+      setBufferRevision((r) => r + 1);
+      setProjectAudioRev((r) => r + 1);
+      commitHistory();
+      setShowVideoToKitModal(false);
+      notify(`Loaded "${kit.title}" into Bank ${bank} (${padIdByIndex.size} pads${patternNote}).`, 'success');
+    },
+    [commitHistory, ensureAudioReady, notify, replaceActiveSequence, replacePadBanks]
+  );
+
+  /** Writes per-track mix values into the live session, resyncs the audio buses, and checkpoints undo. */
+  const commitTimelineTrackMix = useCallback(
+    (
+      values: Map<string, Partial<Pick<TimelineTrack, 'gain' | 'pan' | 'eqLowDb' | 'eqMidDb' | 'eqHighDb'>>>
+    ) => {
+      const current = timelineSessionRef.current;
+      if (!current) return;
+      const next: TimelineSession = {
+        ...current,
+        tracks: current.tracks.map((t) => {
+          const v = values.get(t.id);
+          return v ? { ...t, ...v } : t;
+        }),
+      };
+      timelineSessionRef.current = next;
+      setTimelineSession(next);
+      commitHistory();
+      syncTrackMixToAudio(
+        next,
+        resolveEffectiveTrackMixMap(
+          next,
+          timelinePlayheadTickRef.current,
+          automationLanesRef.current,
+          automationModeRef.current !== 'off'
+        )
+      );
+    },
+    [commitHistory]
+  );
+
+  const handleAnalyzeMixCoach = useCallback(async () => {
+    if (isAnalyzingMix) return;
+    const session = timelineSessionRef.current;
+    if (!session || session.tracks.length === 0) {
+      notify('Build or load a multitrack timeline before running the AI Mix Coach.', 'info');
+      return;
+    }
+    setIsAnalyzingMix(true);
+    try {
+      ensureAudioReady();
+      const bars = 4;
+      const trackInfos: MixAssistTrackInfo[] = session.tracks.slice(0, MAX_MIX_TRACKS).map((t) => ({
+        id: t.id,
+        name: t.name,
+        kind: t.kind,
+        gain: t.gain,
+        pan: t.pan,
+        eqLowDb: t.eqLowDb,
+        eqMidDb: t.eqMidDb,
+        eqHighDb: t.eqHighDb,
+      }));
+
+      // Bounce a 4-bar loop: the arrangement timeline when it has tracks, else the active sequence.
+      let loop: { samples: Float32Array; sampleRate: number } | null = null;
+      try {
+        const sampleRate = 44100;
+        const frames = Math.ceil(((bars * 4 * 60) / Math.max(40, session.bpm)) * sampleRate);
+        const mix = new Float32Array(frames);
+        const anySolo = session.tracks.some((t) => t.solo);
+        let rendered = 0;
+        for (const track of session.tracks.slice(0, MAX_MIX_TRACKS)) {
+          if (anySolo ? !track.solo : track.muted) continue;
+          const sample = await renderTimelineTrackToAudioSample({
+            session,
+            trackId: track.id,
+            padBanks: padBanksRef.current,
+            getPadBuffer: (p) => mpcAudio.ensurePadBuffer(p),
+            getAudioAssetBuffer: (id) => mpcAudio.getTimelineAudioBuffer(id),
+            synthPatch: patchRef.current,
+            sampleRate,
+            bpm: bpmRef.current,
+          });
+          const n = Math.min(frames, sample.totalFrames);
+          const chans = sample.channels;
+          for (let i = 0; i < n; i++) {
+            let sum = 0;
+            for (const ch of chans) sum += ch[i];
+            mix[i] += sum / chans.length;
+          }
+          rendered += 1;
+        }
+        const peak = mix.reduce((m, v) => Math.max(m, Math.abs(v)), 0);
+        if (rendered > 0 && peak > 1e-4) {
+          if (peak > 1) for (let i = 0; i < mix.length; i++) mix[i] /= peak;
+          loop = { samples: mix, sampleRate };
+        }
+      } catch {
+        loop = null;
+      }
+      if (!loop) {
+        const seq = sequencesRef.current[activeSeqIndexRef.current];
+        const layers = resolveLayerStack(seq.id, liveLayersRef.current, sequencesRef.current).filter(
+          (l) => !l.isMain
+        );
+        const result = await renderSequenceToWavBlob({
+          sequence: seq,
+          layers,
+          bpm: bpmRef.current,
+          swing: swingRef.current,
+          bars,
+          patch: patchRef.current,
+          mirrorMode: mirrorModeRef.current,
+          drumVolume,
+          synthVolume,
+          masterVolume,
+          drumMuted,
+          synthMuted,
+          findPadById,
+          getLivePadBuffer: (padId) => mpcAudio.getPadBuffer(padId),
+          performFx: mpcAudio.getPerformFx(),
+          submixMix: submixMixRef.current,
+          padFx: buildPadFxExportOptions(padFxPluginsRef.current),
+        });
+        loop = { samples: channelsToMono(audioBufferChannels(result.buffer)), sampleRate: result.buffer.sampleRate };
+      }
+
+      let recommendation: MixAssistResult | null = null;
+      try {
+        const wav = encodeStereoPcmToWav(loop.samples, loop.samples, loop.sampleRate);
+        const json = await postAiJson('/api/ai/mix-assist', {
+          loop: { mimeType: 'audio/wav', data: bytesToBase64(wav) },
+          tracks: trackInfos,
+          bpm: bpmRef.current,
+        });
+        const raw = (json as { recommendation?: unknown } | null)?.recommendation;
+        if (raw) {
+          const parsed = sanitizeMixAssistResult(raw, 'gemini', new Set(trackInfos.map((t) => t.id)));
+          if (parsed.tracks.length > 0) recommendation = parsed;
+        }
+      } catch {
+        recommendation = null;
+      }
+      if (!recommendation) recommendation = analyzeMixLocally({ tracks: trackInfos, loop });
+
+      setMixCoachResult(recommendation);
+      notify(
+        `Mix Coach (${recommendation.source === 'gemini' ? 'Gemini AI' : 'Local DSP'}): ${recommendation.tracks.length} track suggestions ready.`,
+        'success'
+      );
+    } catch (err) {
+      notify(err instanceof Error ? err.message : 'AI Mix Coach failed.', 'error');
+    } finally {
+      setIsAnalyzingMix(false);
+    }
+  }, [
+    drumMuted,
+    drumVolume,
+    ensureAudioReady,
+    findPadById,
+    isAnalyzingMix,
+    masterVolume,
+    notify,
+    synthMuted,
+    synthVolume,
+  ]);
+
+  const handleApplyMixCoach = useCallback(() => {
+    const session = timelineSessionRef.current;
+    if (!session || !mixCoachResult) return;
+    // Keep the very first (pre-AI) values so re-applying never overwrites the original.
+    if (!mixCoachSnapshotRef.current) {
+      mixCoachSnapshotRef.current = session.tracks.map((t) => ({
+        id: t.id,
+        gain: t.gain,
+        pan: t.pan,
+        eqLowDb: t.eqLowDb,
+        eqMidDb: t.eqMidDb,
+        eqHighDb: t.eqHighDb,
+      }));
+    }
+    commitTimelineTrackMix(mixCoachRecommendationValues(mixCoachResult));
+    setMixCoachAbMode('ai');
+    setCanUndoMixCoach(true);
+    notify('Applied AI mix (gain · pan · 3-band EQ). Toggle A/B to compare, or Undo to revert.', 'success');
+  }, [commitTimelineTrackMix, mixCoachResult, notify]);
+
+  const handleToggleMixCoachAb = useCallback(() => {
+    const snapshot = mixCoachSnapshotRef.current;
+    if (!snapshot || !mixCoachResult) return;
+    const next = mixCoachAbMode === 'ai' ? 'original' : 'ai';
+    commitTimelineTrackMix(
+      next === 'original' ? new Map(snapshot.map((s) => [s.id, s])) : mixCoachRecommendationValues(mixCoachResult)
+    );
+    setMixCoachAbMode(next);
+  }, [commitTimelineTrackMix, mixCoachAbMode, mixCoachResult]);
+
+  const handleUndoMixCoach = useCallback(() => {
+    const snapshot = mixCoachSnapshotRef.current;
+    if (!snapshot) return;
+    commitTimelineTrackMix(new Map(snapshot.map((s) => [s.id, s])));
+    mixCoachSnapshotRef.current = null;
+    setMixCoachAbMode('original');
+    setCanUndoMixCoach(false);
+    notify('Restored your original mix.', 'info');
+  }, [commitTimelineTrackMix, notify]);
+
+  /** Shared Audio → MIDI pipeline: Gemini first, local YIN fallback, then append a keys track + clip. */
+  const extractMidiToTimeline = useCallback(
+    async (mono: Float32Array, sampleRate: number, label: string, startTick = 0) => {
+      if (isExtractingMidiRef.current) return;
+      isExtractingMidiRef.current = true;
+      setIsExtractingMidi(true);
+      try {
+        const bpmNow = Math.max(40, Math.min(240, bpmRef.current || 120));
+        const maxFrames = Math.floor(sampleRate * 60);
+        const samples = mono.length > maxFrames ? mono.subarray(0, maxFrames) : mono;
+        if (samples.length < 64) {
+          notify('Nothing to extract: the audio is empty.', 'info');
+          return;
+        }
+        let result: AudioToMidiResult | null = null;
+        try {
+          const wav = encodeStereoPcmToWav(samples, samples, sampleRate);
+          const json = await postAiJson('/api/ai/audio-to-midi', {
+            mimeType: 'audio/wav',
+            data: bytesToBase64(wav),
+            bpm: bpmNow,
+          });
+          const raw = (json as { result?: unknown } | null)?.result;
+          if (raw) {
+            const parsed = sanitizeAudioToMidiResult(raw, 'gemini');
+            if (parsed.notes.length > 0) result = parsed;
+          }
+        } catch {
+          result = null;
+        }
+        if (!result) result = extractMidiLocally(samples, sampleRate, { bpm: bpmNow });
+        if (result.notes.length === 0) {
+          notify('No pitched notes found in that audio.', 'info');
+          return;
+        }
+
+        const base: TimelineSession = timelineSessionRef.current ?? {
+          id: createUniqueId('tl'),
+          name: projectNameRef.current || 'Timeline',
+          sourceType: 'custom',
+          bpm: bpmRef.current,
+          swing: swingRef.current,
+          totalTicks: 0,
+          tracks: [],
+          clips: [],
+          sectionMarkers: [],
+        };
+        const { track, clip } = buildTimelineTrackFromExtractedMidi(result, {
+          name: `${label} MIDI`,
+          startTick,
+          usedMidiChannels: base.tracks.map((t) => t.midiChannel),
+        });
+        const grown: TimelineSession = { ...base, tracks: [...base.tracks, track], clips: [...base.clips, clip] };
+        const next: TimelineSession = { ...grown, totalTicks: recomputeTotalTicks(grown) };
+        timelineSessionRef.current = next;
+        setTimelineSession(next);
+        commitHistory();
+        syncTrackMixToAudio(
+          next,
+          resolveEffectiveTrackMixMap(
+            next,
+            timelinePlayheadTickRef.current,
+            automationLanesRef.current,
+            automationModeRef.current !== 'off'
+          )
+        );
+        notify(
+          `Extracted ${result.notes.length} MIDI notes (${result.source === 'gemini' ? 'Gemini AI' : 'Local DSP'}) → "${track.name}".`,
+          'success'
+        );
+      } catch (err) {
+        notify(err instanceof Error ? err.message : 'MIDI extraction failed.', 'error');
+      } finally {
+        isExtractingMidiRef.current = false;
+        setIsExtractingMidi(false);
+      }
+    },
+    [commitHistory, notify]
+  );
+
+  const handleExtractPadMidi = useCallback(async () => {
+    const pad = findPadById(selectedPadIdRef.current);
+    const buffer = mpcAudio.getPadBuffer(pad.id) ?? getPreviewPadBuffer(pad.recipeId);
+    if (!buffer) {
+      notify('Select a pad with a sample before extracting MIDI.', 'info');
+      return;
+    }
+    const mono = channelsToMono(audioBufferChannels(buffer));
+    const from = Math.floor(mono.length * Math.max(0, Math.min(0.95, pad.startNorm ?? 0)));
+    const to = Math.ceil(mono.length * Math.max(0.05, Math.min(1, pad.endNorm ?? 1)));
+    await extractMidiToTimeline(to - from > 64 ? mono.subarray(from, to) : mono, buffer.sampleRate, pad.name);
+  }, [extractMidiToTimeline, findPadById, notify]);
+
+  const handleExtractTrackMidi = useCallback(
+    async (trackId: string, takeId?: string) => {
+      const track = timelineSessionRef.current?.tracks.find((t) => t.id === trackId);
+      const lanes = track?.takeLanes ?? [];
+      const take = (takeId ? lanes.find((l) => l.id === takeId) : undefined) ?? lanes[lanes.length - 1];
+      if (!track || !take) {
+        notify('That track has no recorded audio take to extract.', 'info');
+        return;
+      }
+      const pcm = mpcAudio.getTimelineAudioPcm(take.audioAssetId);
+      if (!pcm || pcm.channels.length === 0) {
+        notify('Take audio is still loading — try again in a moment.', 'info');
+        return;
+      }
+      await extractMidiToTimeline(channelsToMono(pcm.channels), pcm.sampleRate, track.name, take.startTick);
+    },
+    [extractMidiToTimeline, notify]
+  );
+
   const handleResampleSequenceToPad = useCallback(
     async (targetPadId: string) => {
       if (isExportingWav) return;
@@ -8067,6 +8547,13 @@ export default function App() {
         onClearMonitor={midi.clearMonitor}
         onPanic={handlePanic}
       />
+      <VideoToKitModal
+        open={showVideoToKitModal}
+        onClose={() => setShowVideoToKitModal(false)}
+        activeBank={activeBank}
+        bpm={bpm}
+        onApplyKit={handleApplyVideoKit}
+      />
       <FlStudioExportModal
         open={flExportOpen}
         onClose={() => setFlExportOpen(false)}
@@ -8261,6 +8748,9 @@ export default function App() {
                 onBounceChopFlipToBankD={handleBounceChopFlipToBankD}
                 onExportChopFlipWav={handleExportChopFlipWav}
                 onDetectRootNote={handleDetectRootNote}
+                onOpenVideoToKit={() => setShowVideoToKitModal(true)}
+                onExtractPadMidi={() => void handleExtractPadMidi()}
+                isExtractingMidi={isExtractingMidi}
                 layersDockedRight
                 isLayersOpen={rightSidebarTab === 'layers'}
                 onToggleLayers={() => setRightSidebarTab((t) => (t === 'layers' ? 'qlinks' : 'layers'))}
@@ -8613,6 +9103,7 @@ export default function App() {
                 onFreezeTakeLoop={handleFreezeTakeLoop}
                 onRedetectTakeTransients={handleRedetectTakeTransients}
                 onBounceTrackToChop={handleBounceTrackToChop}
+                onExtractTrackMidi={(trackId, takeId) => void handleExtractTrackMidi(trackId, takeId)}
               />
             )}
 
@@ -8770,6 +9261,14 @@ export default function App() {
                 onUpdatePad={handleUpdatePad}
                 timelineTracks={timelineSession?.tracks ?? []}
                 onUpdateTimelineTrack={handleUpdateTimelineTrack}
+                mixCoachResult={mixCoachResult}
+                isAnalyzingMix={isAnalyzingMix}
+                mixCoachAbMode={mixCoachAbMode}
+                canUndoMixCoach={canUndoMixCoach}
+                onAnalyzeMixCoach={() => void handleAnalyzeMixCoach()}
+                onApplyMixCoach={handleApplyMixCoach}
+                onToggleMixCoachAb={handleToggleMixCoachAb}
+                onUndoMixCoach={handleUndoMixCoach}
                 automationMode={automationMode}
                 onAutomationModeChange={setAutomationMode}
                 automationLanes={automationLanes}
