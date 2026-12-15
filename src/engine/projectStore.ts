@@ -49,6 +49,7 @@ import {
 } from './padLayers';
 import type { TimelineSession } from './timeline/model';
 import { sanitizeTrackOutputRoute } from './audioRouting';
+import { isSafeThumbnailDataUrl } from './ai/multimodal';
 import { collectReferencedTimelineAudioIds } from './timeline/audioTracks';
 import {
   normalizeTempoMap,
@@ -635,6 +636,10 @@ function sanitizePad(saved: Raw, base: PadConfig, validPadIds: ReadonlySet<strin
   };
   if (saved.hasCustomSample === true) pad.hasCustomSample = true;
   if (saved.fxEnabled === true) pad.fxEnabled = true; // anything else stays undefined (off)
+  if (saved.thumbnailDataUrl !== undefined && saved.thumbnailDataUrl !== null && saved.thumbnailDataUrl !== '') {
+    if (isSafeThumbnailDataUrl(saved.thumbnailDataUrl)) pad.thumbnailDataUrl = saved.thumbnailDataUrl;
+    else warnings.push(`pad ${base.id}: invalid or oversized thumbnail; removed.`);
+  }
   if (typeof saved.sourcePadId === 'string' && saved.sourcePadId) pad.sourcePadId = saved.sourcePadId.slice(0, 16);
   if (saved.release !== undefined) {
     const release = num(saved.release, 0, 5, NaN);
@@ -1235,6 +1240,17 @@ export function deserializeProject(raw: unknown, options: DeserializeOptions = {
       }
       if (trk.routeRemoveFromMain !== undefined) {
         trk.routeRemoveFromMain = trk.routeRemoveFromMain === true;
+      }
+      for (const eqKey of ['eqLowDb', 'eqMidDb', 'eqHighDb'] as const) {
+        const rawEq: unknown = (trk as unknown as Raw)[eqKey];
+        if (rawEq === undefined) continue;
+        const eq = optionalNum(rawEq, -12, 12);
+        if (eq === undefined) {
+          warnings.push(`track "${str(trk.name, trk.id, 60)}": invalid ${eqKey}; reset to flat.`);
+          delete trk[eqKey];
+        } else {
+          trk[eqKey] = eq;
+        }
       }
       if (typeof trk.latencyOffsetMs === 'number') {
         trk.latencyOffsetMs = Math.max(0, Math.min(250, Math.round(trk.latencyOffsetMs)));

@@ -1,6 +1,6 @@
 # MPC Key Studio — Operator Manual
 
-**Version:** Commit `9ad5a77` (`feat/epic5-finger-drumming`) + Epic 1 multi-channel I/O, computer-audio sampling, USB sample browser & MIDI filtering (`feat/epic1-multichannel-io`) + Epic 6 Live Loop Pads / Ableton-style clip looping (`feat/epic6-live-loop-pads`) + Epic 2 selective per-pad FX & modular `AudioWorklet` plugin rack (`feat/epic2-modular-fx`)
+**Version:** Commit `9ad5a77` (`feat/epic5-finger-drumming`) + Epic 1 multi-channel I/O, computer-audio sampling, USB sample browser & MIDI filtering (`feat/epic1-multichannel-io`) + Epic 6 Live Loop Pads / Ableton-style clip looping (`feat/epic6-live-loop-pads`) + Epic 2 selective per-pad FX & modular `AudioWorklet` plugin rack (`feat/epic2-modular-fx`) + Epic 3 multimodal AI sampling, mixing & MIDI and Epic 4 Raspberry Pi USB-C Device/Host mode (`feat/epic3-epic4-complete`)
 
 **MPC Key Studio** is a browser-based hardware-style sampler, drum machine, chop workstation, multitrack sequencer, synthesizer, and harmony generator inspired by Akai MPC and LoopCraft workflows. It runs both as a standard web app and as a portable single-file offline HTML application (`dist-single/index.html`).
 
@@ -218,6 +218,18 @@ Route only the pads you choose through a modular `AudioWorklet` FX plugin, keepi
 - **`Import .js Plugin`:** Load a community `AudioWorkletProcessor` `.js` file (**512 KB max**); it appears in the plugin list beside the built-ins.
 - **Export:** Offline WAV export renders Pad FX. The HTML5 Mobile fallback engine has no `AudioWorklet` path, so it plays **dry**.
 
+### Video → 16-Pad Beat Kit
+Turn any video's soundtrack into a playable kit. In the Sampler, click **`Video → Kit`**:
+
+1. **Load a video:** drop or pick an `.mp4` / `.mov` / `.webm` file, or capture live from your camera + mic (up to 30 s).
+2. **Analysis:** files up to 18 MB are analyzed by **Gemini AI** (`POST /api/ai/video-to-kit`); larger files, or any AI failure or missing `GEMINI_API_KEY`, fall back automatically to the built-in **Local DSP** analyser.
+3. **Pick a target bank** (`A`–`D`) and optionally tick **load starter pattern**, then **Apply**.
+
+The decoded audio is sliced onto up to 16 pads of that bank. Each pad gets a name and label, slice start/end, tune, decay, filter cutoff, gain and pan, plus a small thumbnail frame from the video shown faintly behind the pad label. The starter beat fills the active sequence's pad tracks. The whole import is **one Undo step**.
+
+### Extract MIDI from a Pad
+Click **`Extract MIDI`** in the Sampler to transcribe the selected pad's sample (trim region respected). Pitched notes are sent to Gemini (`POST /api/ai/audio-to-midi`), falling back to a local monophonic pitch tracker, and land as a new keys track with one MIDI clip on the multitrack Timeline (a timeline is created if none exists). A toast reports `Extracted N MIDI notes (Gemini AI / Local DSP)`.
+
 > **Tip:** Right-side **`Q-Links`** offers 6 parameter pages (`Pad`, `Synth`, `FX`, `Perf`, `Mix`, `Harm`) with an `Auto` indicator when Mixer automation is active.
 
 ---
@@ -271,6 +283,7 @@ Open **`Sequencer` (`Alt+3` or `F6`)** and choose one of 6 views:
 - **Audio Tracks:** Record microphone/line audio directly onto timeline lanes, calibrate audio latency, manage multiple **Take Lanes**, comp phrases in **Phrase Comping**, and edit timing/loops in the **Audio Loop Editor**.
 - **MIDI Overdub:** Record and layer MIDI performances onto instrument/drum tracks.
 - **`Bounce → Chop`:** Click **`Bounce → Chop`** on any timeline track to render that track offline into a stereo WAV sample and load it straight into **Chop Studio** for re-slicing and flipping.
+- **`Extract MIDI` (Audio → MIDI):** On an audio track with a recorded take, click **`Extract MIDI`** to transcribe the latest take (or a chosen take lane) into a new keys track with a MIDI clip aligned to the take's start. Uses Gemini AI with an automatic Local DSP fallback.
 
 ---
 
@@ -329,6 +342,14 @@ Open **`Mixer` (`Alt+7` or `F9`)** for gain staging, submix routing, and automat
   - **`Master Out`**
 - **Per-Pad Bank Strips & Timeline Strips:** Adjust gain, pan, mute, and click the **`DRM` / `S1` / `S2`** pills to route any pad to `Sampler Bus`, `Submix 1`, or `Submix 2`.
 
+### AI Mix & Automation Coach (3-Band EQ + A/B + Undo)
+Every multitrack Timeline track strip has a **3-band EQ** (`Lo` low shelf @ 120 Hz, `Mid` peak @ 1 kHz, `Hi` high shelf @ 8 kHz, ±12 dB). The **`AI Mix Coach`** panel suggests gain, pan and EQ for every track:
+
+1. Build or load a multitrack Timeline, then open **`AI Mix Coach`** (or click **`Analyze`**). A 4-bar loop is bounced and sent to `POST /api/ai/mix-assist`; if Gemini is unavailable the **Local DSP** coach (track-role presets plus tonal-balance analysis of the bounce) is used instead.
+2. Click **`Apply Mix`** to write the suggested gain, pan and EQ onto the tracks. Your original values are snapshotted first.
+3. Use **`A/B Compare`** (`Original` ⇄ `AI Mix`) to switch live between your mix and the suggestion without losing either.
+4. **`Undo`** restores your original mix and clears the A/B state. Each apply, toggle and undo is also a normal Undo/Redo step.
+
 ### Mixer `I/O` View (Multi-Channel Routing)
 Use the **`Mix | I/O`** toggle at the top of the Mixer to switch to the routing view for sending tracks to separate outputs of a multi-channel interface or virtual loopback driver (e.g. BlackHole, VB-Matrix, PipeWire):
 
@@ -354,6 +375,14 @@ Click **`MIDI`** in the Transport Bar to open MIDI Settings:
 5. **`Program Change (0xC0)`:** When enabled with the toggle in MIDI Settings, Program Change messages switch **Drum Programs** when received on the pad channel, or **Synth presets** when received on keyboard channels.
 6. **`Pad LED Feedback` & `LED Output Port` (optional):** Off by default. When enabled, Live Loop states (recording, playing, stopped) are sent as MIDI to the chosen **`LED Output Port`** (`Auto / Off` sends nothing) so compatible pad controllers can mirror them. Results are controller-dependent: only controllers that accept pad LED messages over MIDI will light up.
 7. **MIDI Clock Sync:** Enable MIDI Sync when locking tempo/transport to external hardware or a host DAW.
+
+### Raspberry Pi USB-C Device / Host Mode (Optional Hardware Build)
+When MPC Key Studio runs on a Raspberry Pi (Linux, served by `server.ts`), open **MIDI Settings → `USB Hardware Mode`** and choose:
+
+- **`Device (computer/iPad)`:** The Pi's USB-C port becomes a USB gadget exposing a **26-channel UAC2 audio interface + USB MIDI** to a computer or iPad.
+- **`Host (keys, drives, audio)`:** The gadget is torn down and the port switches to host role for USB keyboards, flash drives and audio interfaces.
+
+The toggle calls `POST /api/system/usb-mode`, which runs `scripts/usb-mode.sh` (needs root, plus the `dwc2` / `libcomposite` kernel modules — add `dtoverlay=dwc2` to `/boot/firmware/config.txt`). The status line shows the detected mode. On Windows/macOS the setting reports "unsupported" and does nothing.
 
 ---
 

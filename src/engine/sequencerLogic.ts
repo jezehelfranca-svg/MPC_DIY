@@ -67,6 +67,7 @@ export interface PadConfig {
   loopBpm?: number; // tempo the loop sample was captured at; loop pads follow project tempo via bpm / loopBpm
   loopBars?: number; // captured loop length in bars (UI label)
   fxEnabled?: boolean; // routes this pad through the Pad FX insert when padFxScope is 'selected'; undefined = off
+  thumbnailDataUrl?: string; // tiny (<= 32 KB) jpeg/png/webp data URL shown behind the pad label (Video -> Kit)
 }
 
 const ROOT_NOTE_MIN_MIDI = 24; // C1
