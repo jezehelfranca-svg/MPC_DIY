@@ -37,6 +37,13 @@ import type { ArrangeSlot } from './engine/chop/arrangement';
 import { MpcKeybed, type KeybedTarget } from './components/MpcKeybed';
 import { mpcAudio, type PadBufferSnapshot } from './engine/audioEngine';
 import {
+  BUILTIN_FX_PLUGINS,
+  getPluginDefaultParams,
+  mapKnobCcToPluginParam,
+  registerCommunityPluginFromSource,
+} from './engine/fx/pluginRegistry';
+import { MAX_COMMUNITY_FX_PLUGINS, type MpcFxPlugin, type PadFxScope } from './engine/fx/types';
+import {
   barDurationSec,
   computeBarProgress,
   computeExactLoopFrames,
@@ -132,6 +139,7 @@ import {
   buildLiveRecordingFilename,
   renderSynthNoteToBuffer,
   renderTimelineTrackToAudioSample,
+  type PadFxExportOptions,
 } from './engine/wavExporter';
 import {
   bulkUpdatePads,
@@ -370,6 +378,14 @@ function collectInactiveProgramAudio(
     return Object.keys(refs).length > 0 ? { ...rest, padAudioRefs: refs } : rest;
   });
   return { drumPrograms, programAudio };
+}
+
+/** Pad FX baked into a WAV export: only when a plugin is loaded and not bypassed. */
+function buildPadFxExportOptions(plugins: readonly MpcFxPlugin[]): PadFxExportOptions | undefined {
+  const state = mpcAudio.getPadFxState();
+  if (!state || state.bypass) return undefined;
+  const plugin = plugins.find((p) => p.id === state.pluginId);
+  return plugin ? { plugin, state, scope: mpcAudio.getPadFxScope() } : undefined;
 }
 
 /** Latest live project state (without audio, which is read from the engine on demand). */
@@ -1048,6 +1064,225 @@ export default function App() {
   }, [padBanks, selectedPadId]);
   const mutedPadCount = useMemo(() => countMutedPads(padBanks), [padBanks]);
   const allPadsFlat = useMemo(() => PAD_BANK_IDS.flatMap((b) => padBanks[b]), [padBanks]);
+
+  // ---- Pad FX (selective per-pad plugin insert) ----
+  const [padFxScope, setPadFxScope] = useState<PadFxScope>('selected');
+  const [communityFxPlugins, setCommunityFxPlugins] = useState<MpcFxPlugin[]>([]);
+  const [activePadFxPluginId, setActivePadFxPluginId] = useState<string | null>(null);
+  const [padFxBypass, setPadFxBypass] = useState(false);
+  const [padFxParams, setPadFxParams] = useState<Record<string, number>>({});
+  const [padFxError, setPadFxError] = useState<string | null>(null);
+  const padFxPlugins = useMemo<MpcFxPlugin[]>(
+    () => [...BUILTIN_FX_PLUGINS, ...communityFxPlugins],
+    [communityFxPlugins]
+  );
+  const padFxPluginsRef = useRef(padFxPlugins);
+  padFxPluginsRef.current = padFxPlugins;
+  const padFxScopeRef = useRef(padFxScope);
+  padFxScopeRef.current = padFxScope;
+  // Latest UI bypass / params: re-applied after an async plugin load so tweaks made mid-load are never lost.
+  const padFxBypassRef = useRef(padFxBypass);
+  padFxBypassRef.current = padFxBypass;
+  const padFxParamsRef = useRef(padFxParams);
+  padFxParamsRef.current = padFxParams;
+  /** Monotonic token: only the latest `loadPadFxPlugin` call may apply its post-load state. */
+  const padFxLoadTokenRef = useRef(0);
+  const activePadFxStateRef = useRef<{ pluginId: string; bypass: boolean; params: Record<string, number> } | null>(null);
+  activePadFxStateRef.current = activePadFxPluginId
+    ? { pluginId: activePadFxPluginId, bypass: padFxBypass, params: padFxParams }
+    : null;
+  /** Original (pre-rewrite) community plugin sources, so a project stores/reloads the same ids. */
+  const communityFxSourcesRef = useRef<Map<string, string>>(new Map());
+  const padFxPickupModeRef = useRef<'immediate' | 'pickup'>('immediate');
+  const padFxNoticeAtRef = useRef(0);
+  const padFxFxEnabledCount = useMemo(() => allPadsFlat.filter((p) => p.fxEnabled === true).length, [allPadsFlat]);
+
+  /** Mirrors the engine's active plugin into React state (after a failed load or a plugin crash). */
+  const syncPadFxFromEngine = useCallback(() => {
+    const state = mpcAudio.getPadFxState();
+    setActivePadFxPluginId(state ? state.pluginId : null);
+    setPadFxParams(state ? state.params : {});
+    setPadFxBypass(state ? state.bypass : false);
+  }, []);
+
+  useEffect(() => {
+    mpcAudio.setPadFxErrorHandler((reason) => {
+      setPadFxError(reason);
+      syncPadFxFromEngine();
+    });
+    return () => mpcAudio.setPadFxErrorHandler(null);
+  }, [syncPadFxFromEngine]);
+
+  const handlePadFxScopeChange = useCallback((scope: PadFxScope) => {
+    setPadFxScope(scope);
+    mpcAudio.setPadFxScope(scope);
+  }, []);
+
+  const handlePadFxBypassChange = useCallback((bypass: boolean) => {
+    padFxBypassRef.current = bypass; // synchronous: a load finishing before the next render still sees it
+    setPadFxBypass(bypass);
+    mpcAudio.setPadFxBypass(bypass);
+  }, []);
+
+  const handlePadFxParamChange = useCallback((paramId: string, value: number) => {
+    padFxParamsRef.current = { ...padFxParamsRef.current, [paramId]: value };
+    setPadFxParams((prev) => ({ ...prev, [paramId]: value }));
+    mpcAudio.setPadFxParam(paramId, value);
+  }, []);
+
+  /** Drops soft-takeover locks of every Pad FX knob (`padfx:*`), e.g. after the plugin or project changed. */
+  const clearPadFxPickupState = useCallback(() => {
+    const slots = knobPickupRef.current.slots;
+    if (!Object.keys(slots).some((key) => key.startsWith('padfx:'))) return;
+    const next = { ...slots };
+    for (const key of Object.keys(next)) if (key.startsWith('padfx:')) delete next[key];
+    knobPickupRef.current = { ...knobPickupRef.current, slots: next };
+  }, []);
+
+  // A different plugin has different parameters behind each knob: never carry pickup locks across.
+  useEffect(() => {
+    clearPadFxPickupState();
+  }, [activePadFxPluginId, clearPadFxPickupState]);
+
+  /** Loads `plugin` (null = dry) into the engine and mirrors it in state; a failed load keeps the previous plugin. */
+  const loadPadFxPlugin = useCallback(
+    async (plugin: MpcFxPlugin | null, params?: Record<string, number>, bypass = false) => {
+      const token = ++padFxLoadTokenRef.current;
+      setPadFxError(null);
+      if (!plugin) {
+        padFxBypassRef.current = false;
+        padFxParamsRef.current = {};
+        setActivePadFxPluginId(null);
+        setPadFxParams({});
+        setPadFxBypass(false);
+        await mpcAudio.loadPadFxPlugin(null);
+        return;
+      }
+      const merged = { ...getPluginDefaultParams(plugin), ...(params ?? {}) };
+      padFxBypassRef.current = bypass;
+      padFxParamsRef.current = merged;
+      setActivePadFxPluginId(plugin.id);
+      setPadFxParams(merged);
+      setPadFxBypass(bypass);
+      const result = await mpcAudio.loadPadFxPlugin(plugin, merged, bypass);
+      if (token !== padFxLoadTokenRef.current) return; // a newer load owns the state now
+      if (!result.ok) {
+        if (/superseded/i.test(result.reason ?? '')) return;
+        setPadFxError(result.reason ?? 'Pad FX plugin failed to load.');
+        syncPadFxFromEngine();
+        return;
+      }
+      // Re-apply the latest UI state: bypass / slider tweaks made while the module was loading must win.
+      mpcAudio.setPadFxBypass(padFxBypassRef.current);
+      for (const [paramId, value] of Object.entries(padFxParamsRef.current)) {
+        mpcAudio.setPadFxParam(paramId, value);
+      }
+    },
+    [syncPadFxFromEngine]
+  );
+
+  const handlePadFxPluginChange = useCallback(
+    (pluginId: string | null) => {
+      const plugin = pluginId ? (padFxPluginsRef.current.find((p) => p.id === pluginId) ?? null) : null;
+      void loadPadFxPlugin(plugin);
+    },
+    [loadPadFxPlugin]
+  );
+
+  const handleImportCommunityFxPlugin = useCallback(
+    async (file: File) => {
+      try {
+        const source = await file.text();
+        const result = registerCommunityPluginFromSource(file.name, source);
+        if (!result.ok) {
+          setPadFxError(`Could not import ${file.name}: ${result.reason}`);
+          return;
+        }
+        const plugin = result.plugin;
+        // Projects persist at most MAX_COMMUNITY_FX_PLUGINS: refuse here instead of silently dropping on save.
+        const communityCount = padFxPluginsRef.current.filter((p) => !p.builtIn).length;
+        const replacing = padFxPluginsRef.current.some((p) => !p.builtIn && p.id === plugin.id);
+        if (!replacing && communityCount >= MAX_COMMUNITY_FX_PLUGINS) {
+          setPadFxError(
+            `Could not import ${file.name}: the limit of ${MAX_COMMUNITY_FX_PLUGINS} community plugins is reached.`
+          );
+          return;
+        }
+        communityFxSourcesRef.current.set(plugin.id, source);
+        setCommunityFxPlugins((prev) => [...prev.filter((p) => p.id !== plugin.id), plugin]);
+        padFxPluginsRef.current = [...padFxPluginsRef.current.filter((p) => p.id !== plugin.id), plugin];
+        await loadPadFxPlugin(plugin);
+      } catch (err) {
+        setPadFxError(`Could not import ${file.name}: ${err instanceof Error ? err.message : String(err)}`);
+      }
+    },
+    [loadPadFxPlugin]
+  );
+
+  /** Restores scope, community plugins and the active plugin from a project (also resets them for New Project). */
+  const restorePadFxFromProject = useCallback(
+    (project: MpcProjectV1) => {
+      clearPadFxPickupState();
+      const scope: PadFxScope = project.padFxScope === 'all' ? 'all' : 'selected';
+      setPadFxScope(scope);
+      mpcAudio.setPadFxScope(scope);
+      const restored: MpcFxPlugin[] = [];
+      const idMap = new Map<string, string>();
+      const sources = new Map<string, string>();
+      for (const stored of project.communityFxPlugins ?? []) {
+        const result = registerCommunityPluginFromSource(stored.name, stored.sourceCode);
+        if (!result.ok) {
+          console.warn('[pad fx] community plugin skipped:', stored.name, result.reason);
+          continue;
+        }
+        restored.push(result.plugin);
+        idMap.set(stored.id, result.plugin.id);
+        sources.set(result.plugin.id, stored.sourceCode);
+      }
+      communityFxSourcesRef.current = sources;
+      setCommunityFxPlugins(restored);
+      const saved = project.activePadFx;
+      const wantedId = saved ? (idMap.get(saved.pluginId) ?? saved.pluginId) : null;
+      const plugin = wantedId ? ([...BUILTIN_FX_PLUGINS, ...restored].find((p) => p.id === wantedId) ?? null) : null;
+      void loadPadFxPlugin(plugin, plugin ? saved?.params : undefined, plugin ? (saved?.bypass ?? false) : false);
+    },
+    [loadPadFxPlugin, clearPadFxPickupState]
+  );
+
+  /** K1..K8 (CC20..27) while the controller targets the Pad FX plugin: soft-takeover per parameter. */
+  const handlePadFxKnob = (knobIndex: number, norm: number) => {
+    const state = activePadFxStateRef.current;
+    const plugin = state ? padFxPluginsRef.current.find((p) => p.id === state.pluginId) : undefined;
+    if (!state || !plugin) {
+      const now = Date.now();
+      if (now - padFxNoticeAtRef.current > 2500) {
+        padFxNoticeAtRef.current = now;
+        notify('No Pad FX plugin loaded. Pick one in the Sampler → Edit tab.', 'info');
+      }
+      return;
+    }
+    const target = mapKnobCcToPluginParam(plugin, knobIndex, false, norm);
+    if (!target) return;
+    if (target.kind === 'bypass') {
+      if (target.bypass !== state.bypass) handlePadFxBypassChange(target.bypass);
+      return;
+    }
+    const { descriptor } = target;
+    if (descriptor.id.startsWith('__unused')) return;
+    const range = Math.max(0.0001, descriptor.max - descriptor.min);
+    const current = state.params[descriptor.id] ?? descriptor.defaultValue;
+    const res = processKnobPickup({
+      state: knobPickupRef.current,
+      paramId: `padfx:${plugin.id}:k${knobIndex}:${descriptor.id}`,
+      physicalNorm: norm,
+      storedNorm: (current - descriptor.min) / range,
+      mode: padFxPickupModeRef.current,
+    });
+    knobPickupRef.current = res.nextState;
+    if (res.applied) handlePadFxParamChange(descriptor.id, target.value);
+  };
+  const handlePadFxKnobRef = useRef(handlePadFxKnob);
+  handlePadFxKnobRef.current = handlePadFxKnob;
 
   const activeSequenceId = sequences[activeSeqIndex]?.id;
   useEffect(() => {
@@ -2696,6 +2931,7 @@ export default function App() {
         getLivePadBuffer: (padId) => mpcAudio.getPadBuffer(padId),
         performFx: mpcAudio.getPerformFx(),
         submixMix: submixMixRef.current,
+        padFx: buildPadFxExportOptions(padFxPluginsRef.current),
       });
 
       const url = URL.createObjectURL(result.blob);
@@ -2847,6 +3083,7 @@ export default function App() {
         getLivePadBuffer: (padId) => mpcAudio.getPadBuffer(padId),
         performFx: mpcAudio.getPerformFx(),
         submixMix: submixMixRef.current,
+        padFx: buildPadFxExportOptions(padFxPluginsRef.current),
       });
 
       const url = URL.createObjectURL(result.blob);
@@ -3562,6 +3799,7 @@ export default function App() {
         getLivePadBuffer: (padId) => mpcAudio.getPadBuffer(padId),
         performFx: mpcAudio.getPerformFx(),
         submixMix: submixMixRef.current,
+        padFx: buildPadFxExportOptions(padFxPluginsRef.current),
       });
       downloadBlob(result.blob, result.filename);
       notify(
@@ -3601,6 +3839,7 @@ export default function App() {
           getLivePadBuffer: (padId) => mpcAudio.getPadBuffer(padId),
           performFx: mpcAudio.getPerformFx(),
           submixMix: submixMixRef.current,
+          padFx: buildPadFxExportOptions(padFxPluginsRef.current),
         });
         downloadBlob(result.blob, result.filename);
         notify(
@@ -4883,6 +5122,20 @@ export default function App() {
       timelineSession: timelineSessionRef.current ?? undefined,
       automationLanes: automationLanesRef.current.length > 0 ? automationLanesRef.current : undefined,
       submixMix: { ...submixMixRef.current },
+      padFxScope: padFxScopeRef.current,
+      ...(activePadFxStateRef.current ? { activePadFx: { ...activePadFxStateRef.current } } : {}),
+      ...(padFxPluginsRef.current.some((p) => !p.builtIn)
+        ? {
+            communityFxPlugins: padFxPluginsRef.current
+              .filter((p) => !p.builtIn)
+              .map((p) => ({
+                id: p.id,
+                name: p.name,
+                author: p.author,
+                sourceCode: communityFxSourcesRef.current.get(p.id) ?? p.sourceCode,
+              })),
+          }
+        : {}),
       // A lone, unrenamed program is just the pad banks: only store programs once they carry information
       ...(drumProgramsRef.current.length > 1 || drumProgramsRef.current[0]?.name !== 'Program 1'
         ? {
@@ -5058,9 +5311,10 @@ export default function App() {
       setAutomationLanes(project.automationLanes ?? []);
       playbackSourceRef.current = project.flowArrangement?.enabled ? 'flow' : 'pattern';
       setPlaybackSource(project.flowArrangement?.enabled ? 'flow' : 'pattern');
+      restorePadFxFromProject(project);
       setBufferRevision((r) => r + 1);
     },
-    [haltAllPlayback, resetLiveLoops]
+    [haltAllPlayback, resetLiveLoops, restorePadFxFromProject]
   );
 
   const handleLoadNightLine = useCallback(() => {
@@ -5265,6 +5519,11 @@ export default function App() {
     sub2Volume,
     sub1Muted,
     sub2Muted,
+    padFxScope,
+    activePadFxPluginId,
+    padFxBypass,
+    padFxParams,
+    communityFxPlugins,
   ]);
 
   // Flush a pending autosave when the tab hides or something throws
@@ -5326,9 +5585,28 @@ export default function App() {
           notify(`Could not load ${file.name}: ${parsed.error}`, 'error');
           return;
         }
-        const audio = decodeProjectAudio(parsed.project);
+        let project = parsed.project;
+        const incomingPlugins = project.communityFxPlugins ?? [];
+        if (incomingPlugins.length > 0) {
+          const names = incomingPlugins.map((p) => `• ${p.name} (by ${p.author})`).join('\n');
+          const trusted = window.confirm(
+            `"${file.name}" contains ${incomingPlugins.length} community Pad FX plugin${incomingPlugins.length === 1 ? '' : 's'} ` +
+              `(JavaScript that will run in the audio engine):\n\n${names}\n\n` +
+              'Only load plugins from sources you trust. OK = load them, Cancel = load the project without them.'
+          );
+          if (!trusted) {
+            const droppedIds = new Set(incomingPlugins.map((p) => p.id));
+            const { communityFxPlugins: _dropped, ...rest } = project;
+            project = {
+              ...rest,
+              activePadFx: project.activePadFx && droppedIds.has(project.activePadFx.pluginId) ? null : project.activePadFx,
+            };
+            notify('Loaded the project without its community Pad FX plugins.', 'info');
+          }
+        }
+        const audio = decodeProjectAudio(project);
         projectEpochRef.current += 1;
-        applyProject(parsed.project, audio);
+        applyProject(project, audio);
         resetHistory();
         const warn = parsed.warnings.length;
         if (warn > 0) console.warn('[load]', parsed.warnings);
@@ -5541,6 +5819,7 @@ export default function App() {
           getLivePadBuffer: (padId) => mpcAudio.getPadBuffer(padId),
           performFx: mpcAudio.getPerformFx(),
           submixMix: submixMixRef.current,
+          padFx: buildPadFxExportOptions(padFxPluginsRef.current),
         });
         mpcAudio.setPadBuffer(targetPadId, result.buffer);
         const cleanName = `RS ${seq.name}`.slice(0, 20);
@@ -6778,6 +7057,9 @@ export default function App() {
     onPerformFx: (fxId, normalized) => {
       handlePerformFxRef.current(fxId, normalized);
     },
+    onPadFxKnob: (knobIndex, normalized) => {
+      handlePadFxKnobRef.current(knobIndex, normalized);
+    },
     onModWheel: (norm) => {
       setModWheel(norm);
       const cutoff = Math.round(180 + norm * norm * 10500);
@@ -6954,6 +7236,7 @@ export default function App() {
   // Transmit MIDI Start (0xFA) / Continue (0xFB) / Stop (0xFC) when role === 'send'
   const prevSyncPlayingRef = useRef(false);
   const prevSyncRunRef = useRef(transportRun);
+  padFxPickupModeRef.current = midi.profile.pickupMode;
   const notifySyncStartRef = useRef(midi.notifySyncTransportStart);
   notifySyncStartRef.current = midi.notifySyncTransportStart;
   const notifySyncStopRef = useRef(midi.notifySyncTransportStop);
@@ -7832,6 +8115,7 @@ export default function App() {
           {/* Left: 4x4 MPC Pad Matrix */}
           <div className="lg:col-span-4 xl:col-span-4 flex flex-col">
             <MpcPadMatrix
+              padFxScope={padFxScope}
               activeBank={activeBank}
               pads={padBanks[activeBank]}
               selectedPadId={selectedPadId}
@@ -7909,6 +8193,20 @@ export default function App() {
             >
             {activeScreen === 'sampler' && (
               <SampleEditorScreen
+                padFx={{
+                  scope: padFxScope,
+                  onScopeChange: handlePadFxScopeChange,
+                  fxEnabledCount: padFxFxEnabledCount,
+                  plugins: padFxPlugins,
+                  activePluginId: activePadFxPluginId,
+                  onPluginChange: handlePadFxPluginChange,
+                  bypass: padFxBypass,
+                  onBypassChange: handlePadFxBypassChange,
+                  params: padFxParams,
+                  onParamChange: handlePadFxParamChange,
+                  onImportPlugin: (file) => void handleImportCommunityFxPlugin(file),
+                  error: padFxError,
+                }}
                 pad={selectedPadConfig}
                 allPads={allPadsFlat}
                 audioBuffer={mpcAudio.getPadBuffer(selectedPadConfig.id)}

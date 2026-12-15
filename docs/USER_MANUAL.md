@@ -1,6 +1,6 @@
 # MPC Key Studio — Operator Manual
 
-**Version:** Commit `9ad5a77` (`feat/epic5-finger-drumming`) + Epic 1 multi-channel I/O, computer-audio sampling, USB sample browser & MIDI filtering (`feat/epic1-multichannel-io`) + Epic 6 Live Loop Pads / Ableton-style clip looping (`feat/epic6-live-loop-pads`)
+**Version:** Commit `9ad5a77` (`feat/epic5-finger-drumming`) + Epic 1 multi-channel I/O, computer-audio sampling, USB sample browser & MIDI filtering (`feat/epic1-multichannel-io`) + Epic 6 Live Loop Pads / Ableton-style clip looping (`feat/epic6-live-loop-pads`) + Epic 2 selective per-pad FX & modular `AudioWorklet` plugin rack (`feat/epic2-modular-fx`)
 
 **MPC Key Studio** is a browser-based hardware-style sampler, drum machine, chop workstation, multitrack sequencer, synthesizer, and harmony generator inspired by Akai MPC and LoopCraft workflows. It runs both as a standard web app and as a portable single-file offline HTML application (`dist-single/index.html`).
 
@@ -205,6 +205,19 @@ Click **`Layers (N)`** in the right-hand sidebar (next to `Q-Links`) or click th
    - Add target pads from any bank (`A01`–`D16`) to fire in lockstep whenever the primary pad is struck.
    - Links are cycle-safe, and Keygroup melodic playback automatically skips links so chords/notes never cause feedback loops.
 
+### Selective Per-Pad FX & Modular Plugin Rack
+Route only the pads you choose through a modular `AudioWorklet` FX plugin, keeping drums dry.
+
+- **`Send to Pad FX`:** Per-pad toggle in the Sampler. Pads with it enabled show an **`FX`** badge on the pad matrix.
+- **Scope toggle:** In the Pad FX rack, **`All Pads`** processes every pad; **`Selected Pads (N)`** processes only the pads with `Send to Pad FX` enabled.
+- **Built-in plugins:**
+  - **`Bitbratz`:** Primary knobs `SmpRate` (sample-rate decimation), `Bits` (bit-depth quantization), `Mix` (dry/wet). **`Shift`** knobs: `Filter` (resonant low-pass), `Stutter` (transient-triggered buffer repeat), `Seq` (tempo-synced 6-step modulation sequencer).
+  - **`GenLoss`:** Primary knobs `Wow` (slow pitch drift), `Saturate` (tape saturation), `Volume` (output level). **`Shift`** knobs: `Flutter` (fast pitch jitter), `Failure` (random signal dropouts), `Model` (12 tape/media EQ presets, e.g. `4-Track`, Cassette, VHS, Dictaphone, Reel-to-Reel).
+- **`Shift`:** Toggles the rack between the 3 primary knobs and the 3 shifted knobs.
+- **`Bypass`:** Passes audio around the active plugin without removing it.
+- **`Import .js Plugin`:** Load a community `AudioWorkletProcessor` `.js` file (**512 KB max**); it appears in the plugin list beside the built-ins.
+- **Export:** Offline WAV export renders Pad FX. The HTML5 Mobile fallback engine has no `AudioWorklet` path, so it plays **dry**.
+
 > **Tip:** Right-side **`Q-Links`** offers 6 parameter pages (`Pad`, `Synth`, `FX`, `Perf`, `Mix`, `Harm`) with an `Auto` indicator when Mixer automation is active.
 
 ---
@@ -334,7 +347,8 @@ Click **`MIDI`** in the Transport Bar to open MIDI Settings:
 1. **Device & Port Routing:** Select your controller (Akai MPK mini IV profile or generic/legacy MIDI) and configure port and MIDI channel isolation so keyboard keys drive the Keybed/Synth while hardware pads trigger the 4×4 Pad Matrix.
 2. **Default Hardware Mapping:**
    - **MIDI Notes `36–51`:** Trigger pads `01–16` of the currently active Bank (`A`–`D`).
-   - **MIDI `CC 20–27`:** Control the 8 **Perform FX** strip macros.
+   - **MIDI `CC 20–27`:** Control the 8 **Perform FX** strip macros (default) or the active Pad FX plugin (see **K1–K8 Knob Target** below).
+   - **`K1–K8 Knob Target (CC20–27)`:** Chooses what the eight knobs control. **`Perform FX`** drives the Perform FX strip; **`Pad FX Plugin`** drives the active Pad FX plugin (pick the plugin in **Sampler → Edit**). Mapping: **K1–K3** = the 3 primary parameters, **K4–K6** = the 3 `Shift` parameters, **K7** = `Mix` / `Volume`, **K8** = `Bypass` (on at 50% or higher). With the Pad FX target, knobs honor the **`Knob Pickup`** setting: in **`Pickup (Wait for match)`** mode (soft-takeover), a knob changes a parameter only after it reaches the parameter's current value, so there are no sudden jumps; **`Immediate`** applies the knob position right away.
 3. **`MIDI In Port Mode`:** `Specific port` listens to only the selected input port; `All ports` merges every connected MIDI input.
 4. **`MIDI In Channel`:** `All` accepts every channel, or choose `Ch 1–16` to accept messages on that channel only.
 5. **`Program Change (0xC0)`:** When enabled with the toggle in MIDI Settings, Program Change messages switch **Drum Programs** when received on the pad channel, or **Synth presets** when received on keyboard channels.
