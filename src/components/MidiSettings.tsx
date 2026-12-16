@@ -93,7 +93,10 @@ const TRANSPORT_ACTIONS: TransportActionId[] = [
 const UsbHardwareModeSection: React.FC = () => {
   const [response, setResponse] = useState<UsbModeResponse | null>(null);
   const [pendingMode, setPendingMode] = useState<UsbHardwareMode | null>(null);
-  const [loading, setLoading] = useState(true);
+  const isPortableStaticBuild =
+    import.meta.env.MODE === 'single' ||
+    (typeof window !== 'undefined' && window.location.protocol === 'file:');
+  const [loading, setLoading] = useState(!isPortableStaticBuild);
   const mountedRef = useRef(true);
 
   useEffect(() => {
@@ -112,8 +115,9 @@ const UsbHardwareModeSection: React.FC = () => {
   }, []);
 
   useEffect(() => {
+    if (isPortableStaticBuild) return;
     void refresh();
-  }, [refresh]);
+  }, [refresh, isPortableStaticBuild]);
 
   const choose = async (mode: UsbHardwareMode) => {
     if (pendingMode) return;
@@ -128,7 +132,9 @@ const UsbHardwareModeSection: React.FC = () => {
   const unsupported = response?.unsupportedPlatform === true;
   const statusText = loading
     ? 'Checking USB mode…'
-    : unsupported
+    : response === null && isPortableStaticBuild
+      ? 'Portable build — run via Express server on Raspberry Pi'
+      : unsupported
       ? 'Unavailable on this platform'
       : reported === 'unknown'
         ? 'Unknown'
@@ -232,6 +238,19 @@ export const MidiSettings: React.FC<MidiSettingsProps> = ({
   onClearMonitor,
   onPanic,
 }) => {
+  useEffect(() => {
+    if (!open) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key !== 'Escape') return;
+      e.preventDefault();
+      e.stopPropagation();
+      if (learnAction) onStartLearn(null);
+      onClose();
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [open, learnAction, onStartLearn, onClose]);
+
   if (!open) return null;
 
   const perfSelection = (profile.performancePortId && resolvedPerfPortId) || profile.performancePortId;
