@@ -1,6 +1,8 @@
 import React, { useRef } from 'react';
 import { ChevronLeft, ChevronRight } from 'lucide-react';
 import { SoundDesignDropdown } from './SoundDesignDropdown';
+import { QuickPatchBar } from './QuickPatchBar';
+import type { QuickPatchSlot } from '../engine/quickPatches';
 
 export type KeybedTarget = 'synth' | 'keygroup';
 
@@ -20,6 +22,12 @@ interface MpcKeybedProps {
   onModWheelChange: (normalized: number) => void;
   onNoteOn: (noteName: string, velocity?: number) => void;
   onNoteOff: (noteName: string) => void;
+  /** 1-tap Quick Patch Bar (slots 1-8); rendered only when `quickPatchSlots` and `onSelectQuickPatch` are given. */
+  quickPatchSlots?: QuickPatchSlot[];
+  activeCatalogId?: string;
+  onSelectQuickPatch?: (slot: QuickPatchSlot) => void;
+  onAssignQuickPatch?: (slotIndex: number) => void;
+  onResetQuickPatches?: () => void;
 }
 
 const WHITE_KEYS = [
@@ -69,6 +77,11 @@ export const MpcKeybed: React.FC<MpcKeybedProps> = ({
   onModWheelChange,
   onNoteOn,
   onNoteOff,
+  quickPatchSlots,
+  activeCatalogId,
+  onSelectQuickPatch,
+  onAssignQuickPatch,
+  onResetQuickPatches,
 }) => {
   const pointerDownRef = useRef(false);
   const currentNoteRef = useRef<string | null>(null);
@@ -143,6 +156,17 @@ export const MpcKeybed: React.FC<MpcKeybedProps> = ({
             onSelectSoundDesign={onSelectSoundDesign}
             selectLabel="Global Sound Design Preset"
           />
+
+          {quickPatchSlots && onSelectQuickPatch && (
+            <QuickPatchBar
+              slots={quickPatchSlots}
+              activeCatalogId={activeCatalogId}
+              activePatchName={activePatchName}
+              onSelect={onSelectQuickPatch}
+              onAssign={onAssignQuickPatch}
+              onReset={onResetQuickPatches}
+            />
+          )}
         </div>
 
         <div className="flex flex-wrap items-center gap-2">

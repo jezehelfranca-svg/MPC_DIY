@@ -18,10 +18,12 @@ import type { PadConfig, PadSubmixId } from './sequencerLogic';
 import { ensureWorkletModule, getPluginDefaultParams } from './fx/pluginRegistry';
 import type { MpcFxPlugin, MpcFxPluginState, PadFxScope } from './fx/types';
 import {
+  overdubLoopPcm,
   quantizeLoopPcm,
   type LiveLoopCaptureSource,
   type LiveLoopLengthBars,
 } from './liveLoop';
+import { computePumpBeatEvents, type SidechainPumpTarget } from './sidechainPump';
 
 import {
   EMPTY_PERFORM_FX,
@@ -30,6 +32,27 @@ import {
   type PerformFxId,
   type PerformFxValues,
 } from './performFx';
+
+/** Linear-interpolation resample of mono PCM from `fromRate` to `toRate`. */
+function resampleLinear(
+  input: Float32Array<ArrayBuffer>,
+  fromRate: number,
+  toRate: number
+): Float32Array<ArrayBuffer> {
+  if (fromRate === toRate || input.length === 0 || fromRate <= 0 || toRate <= 0) return input;
+  const outLen = Math.max(1, Math.round((input.length * toRate) / fromRate));
+  const out = new Float32Array(new ArrayBuffer(outLen * 4));
+  const step = fromRate / toRate;
+  const last = input.length - 1;
+  for (let i = 0; i < outLen; i++) {
+    const pos = i * step;
+    const i0 = Math.min(last, Math.floor(pos));
+    const i1 = Math.min(last, i0 + 1);
+    const frac = pos - i0;
+    out[i] = input[i0] + (input[i1] - input[i0]) * frac;
+  }
+  return out;
+}
 
 /** Overlapping sequencer synth notes allowed before the oldest is faded out. */
 export const MAX_SCHEDULED_SYNTH_VOICES = 32;
@@ -312,6 +335,15 @@ export class MpcAudioEngine {
   private loopBus: GainNode | null = null;
   /** Sums synth dry + chorus / delay / reverb wet returns so capturing 'synth' hears the full FX sound. */
   private synthMasterBus: GainNode | null = null;
+  /** Sidechain-pump duck stage between `loopBus` and master. */
+  private loopPumpGain: GainNode | null = null;
+  /** Sidechain-pump duck stage between `synthMasterBus` and master. */
+  private synthPumpGain: GainNode | null = null;
+  private pumpDepth = 0;
+  private pumpTarget: SidechainPumpTarget = 'loops';
+  /** Audio time up to which pump beats have already been scheduled. */
+  private pumpScheduledTo = 0;
+  private pumpGridKey = '';
   /** Sub-mix buses feed master directly, bypassing the drum bus. */
   private sub1Bus: GainNode | null = null;
   private sub2Bus: GainNode | null = null;
@@ -536,12 +568,18 @@ export class MpcAudioEngine {
       // Loop bus (direct to master, outside the drum bus so drum capture skips playing loops)
       this.loopBus = ctx.createGain();
       this.loopBus.gain.value = 1;
-      this.loopBus.connect(this.masterGain);
+      this.loopPumpGain = ctx.createGain();
+      this.loopPumpGain.gain.value = 1;
+      this.loopBus.connect(this.loopPumpGain);
+      this.loopPumpGain.connect(this.masterGain);
 
       // Synth master bus: every synth dry / FX-return path sums here before master
       this.synthMasterBus = ctx.createGain();
       this.synthMasterBus.gain.value = 1;
-      this.synthMasterBus.connect(this.masterGain);
+      this.synthPumpGain = ctx.createGain();
+      this.synthPumpGain.gain.value = 1;
+      this.synthMasterBus.connect(this.synthPumpGain);
+      this.synthPumpGain.connect(this.masterGain);
 
       // Sub-mix buses (direct to master, so bounced melodic / bass pads skip drum-bus processing)
       this.sub1Bus = ctx.createGain();
@@ -2879,6 +2917,93 @@ export class MpcAudioEngine {
     this.stopAllLoopingPads();
     this.loopingPadVoices.clear();
     this.stopAumDrone(true);
+    this.resetSidechainPumpGains();
+  }
+
+  // -------------------------
+  // SIDECHAIN PUMP (4/4 quarter-note duck on loop / synth buses)
+  // -------------------------
+  private cancelAndRestoreGain(node: GainNode | null): void {
+    if (!node || !this.ctx) return;
+    const now = this.ctx.currentTime;
+    try {
+      node.gain.cancelScheduledValues(now);
+      node.gain.setValueAtTime(1, now);
+    } catch (_) {}
+  }
+
+  /** Cancels any scheduled duck automation and returns both pump stages to unity. */
+  private resetSidechainPumpGains(): void {
+    this.cancelAndRestoreGain(this.loopPumpGain);
+    this.cancelAndRestoreGain(this.synthPumpGain);
+    this.pumpScheduledTo = 0;
+    this.pumpGridKey = '';
+  }
+
+  /** Drops future duck automation and glides the param back to unity without a click. */
+  private rampParamToUnity(param: AudioParam, now: number): void {
+    try {
+      if (typeof param.cancelAndHoldAtTime === 'function') {
+        param.cancelAndHoldAtTime(now);
+      } else {
+        const held = param.value;
+        param.cancelScheduledValues(now);
+        param.setValueAtTime(Math.max(0.0001, held), now);
+      }
+      param.setTargetAtTime(1.0, now, 0.015);
+    } catch (_) {}
+  }
+
+  private rampPumpGainsToUnity(now: number): void {
+    if (this.loopPumpGain) this.rampParamToUnity(this.loopPumpGain.gain, now);
+    if (this.synthPumpGain) this.rampParamToUnity(this.synthPumpGain.gain, now);
+  }
+
+  /** Smoothly releases both pump stages to unity and forgets the scheduled grid. */
+  public clearSidechainPumpSchedule(): void {
+    if (this.ctx) this.rampPumpGainsToUnity(this.ctx.currentTime);
+    this.pumpScheduledTo = 0;
+    this.pumpGridKey = '';
+  }
+
+  public setSidechainPump(depth: number, target: SidechainPumpTarget): void {
+    this.pumpDepth = Number.isFinite(depth) ? Math.min(1, Math.max(0, depth)) : 0;
+    this.pumpTarget = target;
+    if (this.pumpDepth <= 0.001) {
+      this.resetSidechainPumpGains();
+      return;
+    }
+    // Wipe already-queued ducks so a depth / target change takes effect immediately; a 'loops'
+    // target must also release the synth stage. The next schedule call re-queues from scratch.
+    this.resetSidechainPumpGains();
+  }
+
+  /** Schedules quarter-note ducks for `[max(fromSec, already-scheduled), toSec)` on the active target bus(es). */
+  public scheduleSidechainPump(fromSec: number, toSec: number, anchorSec: number, bpm: number): void {
+    if (!this.ctx || this.pumpDepth <= 0.001) return;
+    const nextKey = `${anchorSec.toFixed(4)}:${bpm.toFixed(2)}`;
+    if (this.pumpGridKey !== nextKey) {
+      // Anchor / BPM changed: drop ducks queued on the old grid and restart from `fromSec`.
+      this.rampPumpGainsToUnity(fromSec);
+      this.pumpGridKey = nextKey;
+      this.pumpScheduledTo = fromSec;
+    }
+    const from = Math.max(fromSec, this.pumpScheduledTo);
+    if (toSec <= from) return;
+    const events = computePumpBeatEvents(from, toSec, anchorSec, bpm, this.pumpDepth);
+    const targets: GainNode[] = [];
+    if (this.loopPumpGain) targets.push(this.loopPumpGain);
+    if (this.pumpTarget === 'loops-and-synth' && this.synthPumpGain) targets.push(this.synthPumpGain);
+    for (const ev of events) {
+      for (const node of targets) {
+        try {
+          node.gain.setValueAtTime(1, ev.beatTime);
+          node.gain.linearRampToValueAtTime(ev.duckGain, ev.attackEnd);
+          node.gain.exponentialRampToValueAtTime(1, ev.recoveryEnd);
+        } catch (_) {}
+      }
+    }
+    this.pumpScheduledTo = toSec;
   }
 
   // -------------------------
@@ -3631,6 +3756,74 @@ export class MpcAudioEngine {
     buffer.copyToChannel(quantized.right, 1);
     this.setPadBuffer(padId, buffer);
     return { buffer, bars: quantized.bars };
+  }
+
+  /**
+   * Stops an overdub capture and layers it onto the pad's existing loop. The loop length never
+   * changes; the new pass is quantized to the existing loop's bar count. `previousBuffer` is
+   * returned so the caller can implement undo.
+   */
+  public async finishLiveLoopOverdub(
+    padId: string,
+    options: { bpm: number; beatsPerBar?: number }
+  ): Promise<{ buffer: AudioBuffer; previousBuffer: AudioBuffer; bars: number }> {
+    const previousBuffer = this.padBuffers.get(padId);
+    if (!previousBuffer) {
+      throw new Error('Cannot overdub: this pad has no loop yet.');
+    }
+    const session = this.liveLoopCapture;
+    const ctx = this.ctx;
+    if (!session || !ctx) throw new Error('No live loop capture in progress.');
+    const epoch = this.liveLoopCaptureEpoch;
+    if ('port' in session.node) {
+      const port = session.node.port;
+      await new Promise<void>((resolve) => {
+        session.flushWaiters.push(resolve);
+        port.postMessage({ type: 'flush' });
+        window.setTimeout(resolve, 250);
+      });
+    }
+    this.teardownLiveLoopCapture(session);
+    if (epoch !== this.liveLoopCaptureEpoch) throw new Error('Live loop capture was cancelled.');
+    if (this.padBuffers.get(padId) !== previousBuffer) {
+      throw new Error('Pad sample changed while overdub was finishing.');
+    }
+    if (session.chunksL.length === 0) throw new Error('No audio was captured.');
+
+    const beatsPerBar = options.beatsPerBar ?? 4;
+    const gap = Math.min(
+      Math.max(0, session.firstFrame - session.startFrame),
+      Math.round(session.sampleRate * LIVE_LOOP_MAX_CAPTURE_SEC)
+    );
+    const left = gap > 0 ? [new Float32Array(gap), ...session.chunksL] : session.chunksL;
+    const right = gap > 0 ? [new Float32Array(gap), ...session.chunksR] : session.chunksR;
+    // Quantize to the bar count of the existing loop so the layered pass lines up with it.
+    const loopSec = previousBuffer.length / previousBuffer.sampleRate;
+    const bars = Math.max(1, Math.round((loopSec * options.bpm) / (60 * beatsPerBar)));
+    const quantized = quantizeLoopPcm(
+      left,
+      right,
+      session.sampleRate,
+      options.bpm,
+      bars as LiveLoopLengthBars,
+      beatsPerBar,
+      0
+    );
+
+    let overL = quantized.left;
+    let overR = quantized.right;
+    if (session.sampleRate !== previousBuffer.sampleRate) {
+      overL = resampleLinear(overL, session.sampleRate, previousBuffer.sampleRate);
+      overR = resampleLinear(overR, session.sampleRate, previousBuffer.sampleRate);
+    }
+    const prevL = previousBuffer.getChannelData(0);
+    const prevR = previousBuffer.numberOfChannels > 1 ? previousBuffer.getChannelData(1) : prevL;
+    const mixed = overdubLoopPcm(prevL, prevR, overL, overR);
+    const buffer = ctx.createBuffer(2, previousBuffer.length, previousBuffer.sampleRate);
+    buffer.copyToChannel(mixed.left, 0);
+    buffer.copyToChannel(mixed.right, 1);
+    this.setPadBuffer(padId, buffer);
+    return { buffer, previousBuffer, bars };
   }
 
   /** Aborts any capture (including one still waiting on mic permission) and releases mic / USB tracks. */

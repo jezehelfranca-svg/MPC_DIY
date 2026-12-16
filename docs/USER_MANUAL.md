@@ -54,7 +54,7 @@ MPC Key Studio uses a fixed 5-zone hardware workstation layout:
 - **Left — 4×4 Pad Matrix:** 64 pads across Banks `A`–`D`, performance modes, `PROG` program switcher, `Paint Color`, `Bulk Select`, and Pad Utility (`COPY`, `SWAP`, `CLEAR`).
 - **Center — 8-Tab Touchscreen:** Switches between `Sampler`, `Chop Studio`, `Sequencer`, `Piano Roll`, `Synth & AI`, `Torus Matrix`, `Mixer`, and `Harmony Lab`.
 - **Right — Docked `Q-Links | Layers` Sidebar:** Fixed-height scrollable sidebar (`Q-Links` macro knobs or `Layers` editor) so adding pad layers never shifts the pads or keybed vertically.
-- **Bottom — Keybed (`MpcKeybed`):** Playable piano keyboard with **`Synth Engine`** / **`Keygroup`** target switch, Sound Design preset dropdown, Pitch/Mod wheels, and **`< Oct`** / **`Oct >`** octave buttons.
+- **Bottom — Keybed (`MpcKeybed`):** Playable piano keyboard with **`Synth Engine`** / **`Keygroup`** target switch, Sound Design preset dropdown, the **Quick Patch Bar** (8 one-tap synth presets, see [1-Tap Quick Synth Patch Bar](#1-tap-quick-synth-patch-bar-slots-18)), Pitch/Mod wheels, and **`< Oct`** / **`Oct >`** octave buttons.
 
 ### Transport Bar Controls
 | Control | Function |
@@ -140,10 +140,31 @@ Record what you play on keys, drums, or a mic and launch it as a looping clip on
 | **`REC`** (red, pulsing) | Recording. |
 | **`LOOP`** (green/cyan) | Loop is loaded; bright while playing, dim while stopped. |
 | **`NEXT`** (pulsing) | A start or stop is queued for the next bar line. |
+| **`OVD`** (pink / amber, pulsing) | An overdub pass is armed or recording on top of a playing loop. |
 
 A thin **bar-progress fill** along the bottom edge of the pad tracks the current position in the bar or loop.
 
 > Any pad can also be set to loop manually: in the Sampler `Edit` tab, set **`Play Mode`** to **`Loop (Toggle)`** (see Section 4).
+
+#### Overdub, Undo Ovd & Clear Pad
+The Live Loop toolbar adds a **`Replace | Overdub`** toggle plus **`Undo Ovd`** and **`Clear Pad`** buttons.
+- **`Replace`** (default): tapping a playing loop queues a stop, as described above.
+- **`Overdub`:** tapping a playing loop keeps it playing and arms a new pass that starts on the loop's next downbeat. The pad shows **`OVD`**. When the pass ends (the loop's own length, or tap again to close it on a bar line), the new audio is layered onto the loop. The loop length never changes. Tap during the armed state to cancel and leave the loop untouched.
+- **`Undo Ovd`:** restores the loop as it was before the last overdub on the selected pad, swapping it in without stopping playback. Single level; enabled only when the selected pad has an overdub to undo. A new `Replace` take, **`Clear Pad`**, **New Project**, or a **program switch** discards it.
+- **`Clear Pad`:** stops the selected loop pad, cancels any capture on it, and resets it to an empty one-shot pad (label `EMPTY`). Enabled when the selected pad is a loop pad.
+
+#### 4/4 Sidechain Pump
+The compact **`4/4 Pump`** slider (`0–100%`) in the Live Loop toolbar ducks the sound on every quarter-note beat, locked to the transport tempo and bar grid, for a classic dance-music pumping effect.
+- **`0%`** is off (default). Higher values duck deeper.
+- **`Target`:** **`Loops`** ducks only the Live Loop pads; **`+Synth`** also ducks the Keybed / synth engine. Drums are not affected.
+- The pump runs while the transport plays or any loop is sounding, and is reset when you press **Stop All**.
+
+### 1-Tap Quick Synth Patch Bar (Slots 1–8)
+The Keybed header holds a compact row of **8 one-tap synth presets**. Each button shows its slot number (`1`–`8`) and a short label; the slot matching the currently loaded Sound Design preset is highlighted.
+- **Load:** tap a slot to switch the synth to that preset instantly (the Sound Design dropdown follows).
+- **`Save → Slot`:** load the sound you want, click **`Save → Slot`**, then tap a slot `1`–`8` to store the current preset there. Save mode exits after one assignment (click `Save → Slot` again to cancel). Only catalog Sound Design presets can be stored.
+- **`Reset`:** restores the default 8 slots.
+- Slots are remembered between sessions on this device.
 
 ### Reading Pad Badges
 - **`L2`–`L4`:** Number of active layers on the pad.

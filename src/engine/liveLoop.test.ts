@@ -6,8 +6,10 @@ import {
   computeExactLoopFrames,
   getLoopPadLedVelocity,
   nextBarBoundaryTime,
+  overdubLoopPcm,
   quantizeLoopPcm,
   resolveLiveLoopTapAction,
+  softLimitSample,
   type LiveLoopPadStatus,
 } from './liveLoop';
 
@@ -159,4 +161,63 @@ test('getLoopPadLedVelocity returns the LED palette per status', () => {
   assert.equal(getLoopPadLedVelocity('recording', false), 5);
   assert.equal(getLoopPadLedVelocity('queued-start', true), 9);
   assert.equal(getLoopPadLedVelocity('queued-stop', true), 9);
+});
+
+test('softLimitSample is linear to 0.9, soft above, and clamped to 0.995', () => {
+  assert.equal(softLimitSample(0), 0);
+  assert.equal(softLimitSample(0.5), 0.5);
+  assert.equal(softLimitSample(-0.9), -0.9);
+  const above = softLimitSample(1.2);
+  assert.ok(above > 0.9 && above <= 0.995, `${above}`);
+  assert.ok(softLimitSample(1.0) < softLimitSample(1.2), 'monotonic above the knee');
+  assert.equal(softLimitSample(-1.2), -above, 'odd symmetric');
+  assert.ok(softLimitSample(100) <= 0.995);
+  assert.ok(softLimitSample(-100) >= -0.995);
+  assert.equal(softLimitSample(NaN), 0);
+});
+
+test('overdubLoopPcm preserves loop length and sums through the soft limiter', () => {
+  const exL = new Float32Array([0.1, 0.2, 0.3, 0.4]);
+  const exR = new Float32Array([0.4, 0.3, 0.2, 0.1]);
+  const nwL = new Float32Array([0.1, 0.1, 0.1, 0.1]);
+  const nwR = new Float32Array([0.2, 0.2, 0.2, 0.2]);
+  const out = overdubLoopPcm(exL, exR, nwL, nwR);
+  assert.equal(out.left.length, 4);
+  assert.equal(out.right.length, 4);
+  close(out.left[2], 0.4, 1e-6);
+  close(out.right[0], 0.6, 1e-6);
+});
+
+test('overdubLoopPcm wraps a shorter new pass and truncates a longer one', () => {
+  const ex = new Float32Array(6);
+  const short = overdubLoopPcm(ex, ex, new Float32Array([0.1, 0.2]), new Float32Array([0.1, 0.2]));
+  assert.equal(short.left.length, 6);
+  close(short.left[0], 0.1, 1e-6);
+  close(short.left[3], 0.2, 1e-6);
+  close(short.left[4], 0.1, 1e-6);
+  const long = overdubLoopPcm(ex, ex, new Float32Array(10).fill(0.25), new Float32Array(10).fill(0.25));
+  assert.equal(long.left.length, 6);
+  assert.equal(long.right.length, 6);
+});
+
+test('overdubLoopPcm applies gains and limits hot sums', () => {
+  const ex = new Float32Array([0.8]);
+  const nw = new Float32Array([0.8]);
+  const out = overdubLoopPcm(ex, ex, nw, nw, { existingGain: 0.5, newGain: 0.5 });
+  close(out.left[0], 0.8, 1e-6);
+  const hot = overdubLoopPcm(ex, ex, nw, nw);
+  assert.ok(hot.left[0] > 0.9 && hot.left[0] <= 0.995);
+  const empty = overdubLoopPcm(ex, ex, new Float32Array(0), new Float32Array(0));
+  close(empty.left[0], 0.8, 1e-6);
+});
+
+test('resolveLiveLoopTapAction arms an overdub only for a playing pad in overdub mode', () => {
+  assert.equal(resolveLiveLoopTapAction('playing', true, 'overdub'), 'arm-overdub');
+  assert.equal(resolveLiveLoopTapAction('playing', true, 'replace'), 'queue-stop');
+  assert.equal(resolveLiveLoopTapAction('playing', true), 'queue-stop');
+  assert.equal(resolveLiveLoopTapAction('recording', true, 'overdub'), 'queue-stop-record');
+  assert.equal(resolveLiveLoopTapAction('stopped', true, 'overdub'), 'queue-start');
+  assert.equal(resolveLiveLoopTapAction('empty', false, 'overdub'), 'arm-record');
+  assert.equal(resolveLiveLoopTapAction('armed', false, 'overdub'), 'cancel-arm');
+  assert.equal(resolveLiveLoopTapAction('queued-start', true, 'overdub'), 'cancel-queue');
 });

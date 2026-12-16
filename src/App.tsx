@@ -54,7 +54,17 @@ import {
   type LiveLoopLengthBars,
   type LiveLoopPadState,
   type LiveLoopPadStatus,
+  type LiveLoopRecMode,
 } from './engine/liveLoop';
+import {
+  assignQuickPatchSlot,
+  getDefaultQuickPatchSlots,
+  loadQuickPatchSlots,
+  resetQuickPatchSlots,
+  saveQuickPatchSlots,
+  type QuickPatchSlot,
+} from './engine/quickPatches';
+import type { SidechainPumpTarget } from './engine/sidechainPump';
 import { isValidAudioOutputMode, type AudioOutputMode } from './engine/audioRouting';
 import { PerformFxStrip } from './components/PerformFxStrip';
 import { EMPTY_PERFORM_FX, PERFORM_FX, type PerformFxId, type PerformFxValues } from './engine/performFx';
@@ -866,6 +876,15 @@ export default function App() {
   const liveLoopTokenCounterRef = useRef(0);
   const liveLoopDeadlineTimersRef = useRef<Map<string, number>>(new Map());
   const liveLoopTapRef = useRef<(pad: PadConfig, toggleOnly?: boolean, shiftKey?: boolean) => void>(() => {});
+  // Live Loop Pro: overdub mode, single-level undo buffers and the 4/4 sidechain pump
+  const [liveLoopRecMode, setLiveLoopRecMode] = useState<LiveLoopRecMode>('replace');
+  /** Buffer each pad had before its last overdub (single-level undo). */
+  const liveLoopUndoBuffersRef = useRef<Map<string, AudioBuffer>>(new Map());
+  /** Reactive mirror of `liveLoopUndoBuffersRef` keys, so the Undo button can enable / disable. */
+  const [liveLoopUndoPadIds, setLiveLoopUndoPadIds] = useState<Set<string>>(() => new Set());
+  const [sidechainPumpDepth, setSidechainPumpDepth] = useState(0);
+  const [sidechainPumpTarget, setSidechainPumpTarget] = useState<SidechainPumpTarget>('loops');
+  const [quickPatchSlots, setQuickPatchSlots] = useState<QuickPatchSlot[]>(() => loadQuickPatchSlots());
   const [isFlipPlaying, setIsFlipPlaying] = useState(false);
   const [playingFlipSlotIndex, setPlayingFlipSlotIndex] = useState(-1);
   const [isBouncingFlip, setIsBouncingFlip] = useState(false);
@@ -1105,6 +1124,11 @@ export default function App() {
       liveLoopLockedBpmRef.current.clear();
       mpcAudio.cancelLiveLoopCapture();
       mpcAudio.stopAllLoopingPads();
+      if (banks) {
+        // New Project / program switch: the old pads' pre-overdub buffers no longer apply
+        liveLoopUndoBuffersRef.current.clear();
+        setLiveLoopUndoPadIds((cur) => (cur.size === 0 ? cur : new Set()));
+      }
       const prev = liveLoopStatesRef.current;
       const source = banks ?? padBanksRef.current;
       const next: Record<string, LiveLoopPadState> = {};
@@ -5843,6 +5867,49 @@ export default function App() {
   );
 
   // -------------------------
+  // QUICK PATCH BAR (8 one-tap Sound Design slots on the keybed)
+  // -------------------------
+  /** Catalog id of the loaded patch; follows the patch name so the dropdown, bar and MIDI PC stay in sync. */
+  const activeCatalogId = useMemo(() => findSoundDesignByName(patch.name)?.id, [patch.name]);
+
+  const handleSelectQuickPatch = useCallback(
+    (slot: QuickPatchSlot) => {
+      const preset = getSoundDesignPatchById(slot.catalogId);
+      if (!preset) {
+        notify(`Quick patch ${slot.slotIndex + 1} points to a missing sound.`, 'error');
+        return;
+      }
+      ensureAudioReady();
+      applyNewPatch(JSON.parse(JSON.stringify(preset)));
+      notify(`Quick patch ${slot.slotIndex + 1}: ${preset.name}`, 'info');
+    },
+    [applyNewPatch, ensureAudioReady, notify]
+  );
+
+  const handleAssignQuickPatch = useCallback(
+    (slotIndex: number) => {
+      const entry = activeCatalogId ? findSoundDesignByName(patch.name) : undefined;
+      if (!entry) {
+        notify('Load a Sound Design preset first, then save it to a slot.', 'info');
+        return;
+      }
+      const next = assignQuickPatchSlot(quickPatchSlots, slotIndex, entry.id, entry.name);
+      setQuickPatchSlots(next);
+      const persisted = saveQuickPatchSlots(next);
+      notify(`Saved "${entry.name}" to quick patch ${slotIndex + 1}.`, 'success');
+      if (!persisted) notify('Quick patch updated for this session only (browser storage unavailable).', 'info');
+    },
+    [activeCatalogId, notify, patch.name, quickPatchSlots]
+  );
+
+  const handleResetQuickPatches = useCallback(() => {
+    const persisted = resetQuickPatchSlots();
+    setQuickPatchSlots(getDefaultQuickPatchSlots());
+    notify('Quick patches restored to defaults.', 'info');
+    if (!persisted) notify('Quick patch updated for this session only (browser storage unavailable).', 'info');
+  }, [notify]);
+
+  // -------------------------
   // PAD SAMPLE EDITING, SLICING, UPLOAD & RECORDING
   // -------------------------
   const handleUpdatePad = useCallback(
@@ -6639,10 +6706,48 @@ export default function App() {
       setLiveLoopPadState(padId, { ...st, token: claimToken });
       const previousBuffer = mpcAudio.getPadBuffer(padId);
       try {
+        if (st.isOverdub === true) {
+          // Overdub: layer the new pass onto the existing loop; the loop length never changes.
+          const overdub = await mpcAudio.finishLiveLoopOverdub(padId, { bpm: lockedBpm });
+          if (liveLoopStatesRef.current[padId]?.token !== claimToken) {
+            // Stale overdub (Stop All / Clear / program switch while finishing): discard the result and
+            // never write back, so a newly loaded program or cleared pad is not overwritten.
+            return;
+          }
+          liveLoopUndoBuffersRef.current.set(padId, overdub.previousBuffer);
+          setLiveLoopUndoPadIds((cur) => new Set(cur).add(padId));
+          setBufferRevision((r) => r + 1);
+          setProjectAudioRev((r) => r + 1);
+          const barSec = barDurationSec(lockedBpm);
+          const ovdBars = overdub.bars;
+          const ovdClosingAt = loopStartAt + ovdBars * barSec;
+          const ovdNow = mpcAudio.ctx?.currentTime ?? ovdClosingAt;
+          const ovdLaunchAt = ovdNow + 0.008;
+          // Phase from the loop's own start so closing a multibar overdub early stays sample-phase locked
+          const ovdElapsed = Math.max(0, ovdLaunchAt - loopStartAt);
+          const ovdPhase = overdub.buffer.duration > 0.05 ? ovdElapsed % overdub.buffer.duration : 0;
+          // Hot-swap the running loop for the layered buffer, phase-aligned with the bar grid
+          mpcAudio.startLoopingPad(findPadById(padId), 0.95, ovdLaunchAt, {
+            padLookup: lookupPadById,
+            loopPhaseOffsetSec: ovdPhase,
+          });
+          setLiveLoopPadState(padId, {
+            ...st,
+            status: 'playing',
+            isOverdub: false,
+            recordedBars: ovdBars,
+            progress: computeBarProgress(ovdNow, ovdClosingAt, barSec, Math.max(1, ovdBars)),
+            transitionAt: undefined,
+            loopStartAt: ovdClosingAt,
+            token: claimToken,
+          });
+          notify(`Overdub layered on ${padId}.`, 'success');
+          return;
+        }
         const { buffer, bars } = await mpcAudio.finishLiveLoopCapture(padId, { bpm: lockedBpm, requestedBars });
         if (liveLoopStatesRef.current[padId]?.token !== claimToken) {
           // Cancelled (Stop All / program switch) while finishing: leave the pad's old sample untouched
-          if (previousBuffer) mpcAudio.setPadBuffer(padId, previousBuffer);
+          if (!st.isOverdub && previousBuffer) mpcAudio.setPadBuffer(padId, previousBuffer);
           return;
         }
         const patch: Partial<PadConfig> = {
@@ -6659,6 +6764,14 @@ export default function App() {
         // Same persistence path as mic / resample captures: the pad config marks the sample as custom,
         // so autosave / .mpc.json serialize the engine buffer and Program switching snapshots it.
         handleUpdatePad(padId, patch);
+        // A fresh take replaces the loop, so any earlier pre-overdub buffer no longer applies
+        if (liveLoopUndoBuffersRef.current.delete(padId)) {
+          setLiveLoopUndoPadIds((cur) => {
+            const nextIds = new Set(cur);
+            nextIds.delete(padId);
+            return nextIds;
+          });
+        }
         setBufferRevision((r) => r + 1);
         setProjectAudioRev((r) => r + 1);
         const updatedPad: PadConfig = { ...findPadById(padId), ...patch };
@@ -6684,7 +6797,20 @@ export default function App() {
       } catch (err: any) {
         if (liveLoopStatesRef.current[padId]?.token === claimToken) {
           mpcAudio.cancelLiveLoopCapture();
-          setLiveLoopPadState(padId, null);
+          if (st.isOverdub === true) {
+            // A failed / cancelled overdub leaves the original loop intact: go back to its normal state
+            const stillLooping = mpcAudio.isPadLooping(padId);
+            setLiveLoopPadState(padId, {
+              ...st,
+              status: stillLooping ? 'playing' : 'stopped',
+              isOverdub: false,
+              transitionAt: undefined,
+              progress: stillLooping ? st.progress : 0,
+              token: claimToken,
+            });
+          } else {
+            setLiveLoopPadState(padId, null);
+          }
           notify(err?.message || 'Could not finish the live loop capture.', 'error');
         }
       } finally {
@@ -6766,7 +6892,7 @@ export default function App() {
         return;
       }
 
-      const action = resolveLiveLoopTapAction(status, hasAudio);
+      const action = resolveLiveLoopTapAction(status, hasAudio, liveLoopRecMode);
       switch (action) {
         case 'arm-record': {
           if (pad.hasCustomSample && pad.triggerMode !== 'loop' && !shiftKey) {
@@ -6838,13 +6964,100 @@ export default function App() {
           notify(`Armed ${pad.id}: recording starts on the next bar.`, 'info');
           return;
         }
+        case 'arm-overdub': {
+          const loopBuffer = mpcAudio.getPadBuffer(pad.id);
+          if (!hasAudio || !loopBuffer) {
+            notify(`Pad ${pad.id} has no loop to overdub yet.`, 'info');
+            return;
+          }
+          const busy =
+            liveLoopCommittingRef.current.size > 0 ||
+            Object.values(liveLoopStatesRef.current).some(
+              (s) => s.padId !== pad.id && (s.status === 'armed' || s.status === 'recording')
+            );
+          if (busy || mpcAudio.isLiveLoopCaptureActive()) {
+            notify('Another pad is capturing a loop. Tap it to finish, or press Stop Loops.', 'info');
+            return;
+          }
+          const lockedBpm = bpmNow;
+          const loopBars = pad.loopBars || 1;
+          const external = liveLoopSource === 'mic' || liveLoopSource === 'usb';
+          // Start the pass on a loop boundary so the new audio lines up with the loop's own downbeat
+          const targetStartAt = nextBarBoundaryTime(
+            now,
+            existing?.loopStartAt ?? anchor ?? now,
+            lockedBpm,
+            4 * loopBars,
+            external ? 0.3 : 0.05
+          );
+          const token = ++liveLoopTokenCounterRef.current;
+          liveLoopLockedBpmRef.current.set(pad.id, lockedBpm);
+          liveLoopCaptureReadyRef.current.delete(pad.id);
+          // The loop keeps playing underneath: only the capture is armed, the voice is never stopped
+          setLiveLoopPadState(pad.id, {
+            padId: pad.id,
+            status: 'armed',
+            lengthBars: loopBars as LiveLoopLengthBars,
+            recordedBars: loopBars,
+            progress: 0,
+            captureSource: liveLoopSource,
+            isOverdub: true,
+            transitionAt: targetStartAt,
+            loopStartAt: targetStartAt,
+            token,
+          });
+          scheduleLiveLoopDeadline(pad.id, token, targetStartAt + barDurationSec(lockedBpm) * loopBars + 0.14);
+          mpcAudio
+            .startLiveLoopCapture(liveLoopSource, {
+              startAtTime: targetStartAt,
+              deviceId: selectedUsbInputId || undefined,
+            })
+            .then(() => {
+              if (liveLoopStatesRef.current[pad.id]?.token === token) liveLoopCaptureReadyRef.current.add(pad.id);
+              else mpcAudio.cancelLiveLoopCapture();
+            })
+            .catch((err: any) => {
+              if (liveLoopStatesRef.current[pad.id]?.token !== token) return; // cancelled on purpose
+              clearLiveLoopDeadline(pad.id);
+              const cur = liveLoopStatesRef.current[pad.id];
+              if (cur) {
+                setLiveLoopPadState(pad.id, {
+                  ...cur,
+                  status: mpcAudio.isPadLooping(pad.id) ? 'playing' : 'stopped',
+                  isOverdub: false,
+                  transitionAt: undefined,
+                  token: ++liveLoopTokenCounterRef.current,
+                });
+              }
+              const denied = err?.name === 'NotAllowedError' || err?.name === 'SecurityError';
+              notify(
+                denied
+                  ? `${liveLoopSource === 'usb' ? 'USB audio input' : 'Microphone'} permission was denied. Overdub not armed.`
+                  : err?.message || 'Could not start the overdub capture.',
+                'error'
+              );
+            });
+          notify(`Overdub armed on ${pad.id}: layering starts at the next loop downbeat.`, 'info');
+          return;
+        }
         case 'cancel-arm': {
           liveLoopTokenCounterRef.current += 1;
           clearLiveLoopDeadline(pad.id);
           mpcAudio.cancelLiveLoopCapture();
           liveLoopCaptureReadyRef.current.delete(pad.id);
           liveLoopLockedBpmRef.current.delete(pad.id);
-          setLiveLoopPadState(pad.id, null);
+          if (base.isOverdub === true) {
+            // Cancelling an overdub arm leaves the original loop playing
+            setLiveLoopPadState(pad.id, {
+              ...base,
+              status: mpcAudio.isPadLooping(pad.id) ? 'playing' : 'stopped',
+              isOverdub: false,
+              transitionAt: undefined,
+              token: ++liveLoopTokenCounterRef.current,
+            });
+          } else {
+            setLiveLoopPadState(pad.id, null);
+          }
           return;
         }
         case 'queue-stop-record': {
@@ -6914,6 +7127,7 @@ export default function App() {
       clearLiveLoopDeadline,
       ensureAudioReady,
       liveLoopBars,
+      liveLoopRecMode,
       liveLoopSource,
       lookupPadById,
       notify,
@@ -6926,6 +7140,86 @@ export default function App() {
   useEffect(() => {
     liveLoopTapRef.current = handleLiveLoopPadTap;
   }, [handleLiveLoopPadTap]);
+
+  const handleUndoLiveLoopOverdub = useCallback(
+    (padId: string) => {
+      const previous = liveLoopUndoBuffersRef.current.get(padId);
+      if (!previous) {
+        notify(`Nothing to undo on pad ${padId}.`, 'info');
+        return;
+      }
+      const st = liveLoopStatesRef.current[padId];
+      if (st?.status === 'armed' || st?.status === 'recording' || liveLoopCommittingRef.current.has(padId)) {
+        notify('Finish or cancel the current capture before undoing.', 'info');
+        return;
+      }
+      liveLoopUndoBuffersRef.current.delete(padId);
+      setLiveLoopUndoPadIds((cur) => {
+        const nextIds = new Set(cur);
+        nextIds.delete(padId);
+        return nextIds;
+      });
+      mpcAudio.setPadBuffer(padId, previous);
+      const ctx = mpcAudio.ctx;
+      if (ctx && st?.status === 'playing' && mpcAudio.isPadLooping(padId)) {
+        // Hot-swap the running loop for the pre-overdub buffer, phase-aligned with the bar grid
+        const nowSec = ctx.currentTime;
+        const phaseSec =
+          previous.duration > 0.05 ? Math.max(0, nowSec - (st.loopStartAt ?? nowSec)) % previous.duration : 0;
+        mpcAudio.startLoopingPad(findPadById(padId), 0.95, nowSec + 0.008, {
+          padLookup: lookupPadById,
+          loopPhaseOffsetSec: phaseSec,
+        });
+      }
+      setBufferRevision((r) => r + 1);
+      setProjectAudioRev((r) => r + 1);
+      notify(`Overdub undone on ${padId}.`, 'success');
+    },
+    [findPadById, lookupPadById, notify]
+  );
+
+  const handleClearLoopPad = useCallback(
+    (padId: string) => {
+      if (liveLoopCommittingRef.current.has(padId)) {
+        notify('Loop is still being finalized. Try again in a moment.', 'info');
+        return;
+      }
+      const st = liveLoopStatesRef.current[padId];
+      if (st?.status === 'armed' || st?.status === 'recording') {
+        liveLoopTokenCounterRef.current += 1;
+        clearLiveLoopDeadline(padId);
+        mpcAudio.cancelLiveLoopCapture();
+      }
+      liveLoopCaptureReadyRef.current.delete(padId);
+      liveLoopLockedBpmRef.current.delete(padId);
+      mpcAudio.stopLoopingPad(padId);
+      mpcAudio.clearPadBuffer(padId);
+      handleUpdatePad(padId, {
+        triggerMode: 'oneshot',
+        hasCustomSample: false,
+        loopBpm: undefined,
+        loopBars: undefined,
+        shortLabel: 'EMPTY',
+      });
+      liveLoopUndoBuffersRef.current.delete(padId);
+      setLiveLoopUndoPadIds((cur) => {
+        if (!cur.has(padId)) return cur;
+        const nextIds = new Set(cur);
+        nextIds.delete(padId);
+        return nextIds;
+      });
+      setLiveLoopPadState(padId, null);
+      setBufferRevision((r) => r + 1);
+      setProjectAudioRev((r) => r + 1);
+      notify(`Pad ${padId} loop cleared.`, 'info');
+    },
+    [clearLiveLoopDeadline, handleUpdatePad, notify, setLiveLoopPadState]
+  );
+
+  // Tempo-synced 4/4 sidechain pump: push settings to the engine, then keep quarter-note ducks queued
+  useEffect(() => {
+    mpcAudio.setSidechainPump(sidechainPumpDepth, sidechainPumpTarget);
+  }, [sidechainPumpDepth, sidechainPumpTarget]);
 
   const handleStopAllLiveLoops = useCallback(() => {
     resetLiveLoops();
@@ -6944,6 +7238,25 @@ export default function App() {
       ),
     [liveLoopStates]
   );
+
+  // Pump scheduler: while the transport runs (or loops are sounding) queue ~250 ms of quarter-note ducks
+  // ahead of the audio clock, anchored to bar 1 so the pump stays locked to the sequencer grid.
+  useEffect(() => {
+    if (sidechainPumpDepth <= 0.001 || !(isPlaying || liveLoopBusy)) return;
+    const schedule = () => {
+      const ctx = mpcAudio.ctx;
+      if (!ctx) return;
+      const now = ctx.currentTime;
+      mpcAudio.scheduleSidechainPump(now, now + 0.25, barAnchorAudioTimeRef.current ?? now, bpmRef.current);
+    };
+    schedule();
+    const id = window.setInterval(schedule, 60);
+    return () => {
+      window.clearInterval(id);
+      // Cancel pending ducks and glide back to unity so stopping never leaves the buses ducked.
+      mpcAudio.clearSidechainPumpSchedule();
+    };
+  }, [isPlaying, liveLoopBusy, sidechainPumpDepth, sidechainPumpTarget]);
 
   // Single audio-clock UI loop: every transition is decided from ctx.currentTime, never setTimeout.
   useEffect(() => {
@@ -8663,6 +8976,15 @@ export default function App() {
               onLiveLoopBarsChange={setLiveLoopBars}
               liveLoopStates={liveLoopStates}
               onStopAllLiveLoops={handleStopAllLiveLoops}
+              liveLoopRecMode={liveLoopRecMode}
+              onLiveLoopRecModeChange={setLiveLoopRecMode}
+              canUndoLiveLoopOverdub={liveLoopUndoPadIds.has(selectedPadId)}
+              onUndoLiveLoopOverdub={handleUndoLiveLoopOverdub}
+              onClearLiveLoopPad={handleClearLoopPad}
+              sidechainPumpDepth={sidechainPumpDepth}
+              onSidechainPumpDepthChange={setSidechainPumpDepth}
+              sidechainPumpTarget={sidechainPumpTarget}
+              onSidechainPumpTargetChange={setSidechainPumpTarget}
             />
           </div>
 
@@ -9379,6 +9701,11 @@ export default function App() {
           onOctaveChange={(delta) => setBaseOctave((o) => Math.max(1, Math.min(5, o + delta)))}
           onKeybedTargetChange={setKeybedTarget}
           onSelectSoundDesign={handleLoadPreset}
+          quickPatchSlots={quickPatchSlots}
+          activeCatalogId={activeCatalogId}
+          onSelectQuickPatch={handleSelectQuickPatch}
+          onAssignQuickPatch={handleAssignQuickPatch}
+          onResetQuickPatches={handleResetQuickPatches}
           onPitchBendChange={(st) => {
             setPitchBend(st);
             mpcAudio.setPitchBend(st);

@@ -6,6 +6,8 @@
 export type LiveLoopCaptureSource = 'synth' | 'drums' | 'mic' | 'usb';
 /** `0` = free: record until a bar-quantized stop, then round to the nearest whole bar count. */
 export type LiveLoopLengthBars = 0 | 1 | 2 | 4 | 8;
+/** `replace` re-records over the loop; `overdub` layers new audio onto the existing loop length. */
+export type LiveLoopRecMode = 'replace' | 'overdub';
 export type LiveLoopPadStatus =
   | 'empty'
   | 'armed'
@@ -23,6 +25,8 @@ export interface LiveLoopPadState {
   /** 0..1 position inside the current loop / recording. */
   progress: number;
   captureSource: LiveLoopCaptureSource;
+  /** True while the pad is layering an overdub pass on top of its existing loop. */
+  isOverdub?: boolean;
   /** Audio time of the pending bar-boundary transition (queued / armed states). */
   transitionAt?: number;
   /** Audio time the current loop pass (or recording) began. */
@@ -33,6 +37,7 @@ export interface LiveLoopPadState {
 
 export type LiveLoopTapAction =
   | 'arm-record'
+  | 'arm-overdub'
   | 'cancel-arm'
   | 'queue-stop-record'
   | 'queue-stop'
@@ -163,14 +168,58 @@ export function quantizeLoopPcm(
   return { left, right, bars, totalFrames };
 }
 
-export function resolveLiveLoopTapAction(status: LiveLoopPadStatus, hasAudio: boolean): LiveLoopTapAction {
+/** Linear below the knee, smooth tanh saturation above it; never exceeds +/-0.995. */
+export function softLimitSample(x: number): number {
+  if (!Number.isFinite(x)) return 0;
+  const knee = 0.9;
+  const ceiling = 0.995;
+  const a = Math.abs(x);
+  if (a <= knee) return x;
+  const y = Math.min(ceiling, knee + (ceiling - knee) * Math.tanh((a - knee) / (ceiling - knee)));
+  return x < 0 ? -y : y;
+}
+
+/**
+ * Layers `newL/newR` onto the existing loop. The output length ALWAYS equals `existingL.length`:
+ * a shorter new pass wraps with `% newL.length`, a longer one is truncated to the loop length.
+ */
+export function overdubLoopPcm(
+  existingL: Float32Array,
+  existingR: Float32Array,
+  newL: Float32Array,
+  newR: Float32Array,
+  options: { existingGain?: number; newGain?: number } = {}
+): { left: Float32Array<ArrayBuffer>; right: Float32Array<ArrayBuffer> } {
+  const existingGain = options.existingGain ?? 1;
+  const newGain = options.newGain ?? 1;
+  const length = existingL.length;
+  const left = new Float32Array(length);
+  const right = new Float32Array(length);
+  const newLenL = newL.length;
+  // A missing / short right channel mirrors the matching left channel.
+  const exR = existingR.length >= length ? existingR : existingL;
+  const newRChan = newR.length >= newLenL ? newR : newL;
+  for (let i = 0; i < length; i++) {
+    const nl = newLenL > 0 ? newL[i % newLenL] : 0;
+    const nr = newLenL > 0 ? newRChan[i % newLenL] : 0;
+    left[i] = softLimitSample(existingGain * existingL[i] + newGain * nl);
+    right[i] = softLimitSample(existingGain * exR[i] + newGain * nr);
+  }
+  return { left, right };
+}
+
+export function resolveLiveLoopTapAction(
+  status: LiveLoopPadStatus,
+  hasAudio: boolean,
+  recMode: LiveLoopRecMode = 'replace'
+): LiveLoopTapAction {
   switch (status) {
     case 'armed':
       return 'cancel-arm';
     case 'recording':
       return 'queue-stop-record';
     case 'playing':
-      return 'queue-stop';
+      return recMode === 'overdub' ? 'arm-overdub' : 'queue-stop';
     case 'stopped':
       return hasAudio ? 'queue-start' : 'arm-record';
     case 'queued-start':

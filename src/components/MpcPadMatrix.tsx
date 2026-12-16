@@ -18,7 +18,9 @@ import {
   type LiveLoopLengthBars,
   type LiveLoopPadState,
   type LiveLoopPadStatus,
+  type LiveLoopRecMode,
 } from '../engine/liveLoop';
+import type { SidechainPumpTarget } from '../engine/sidechainPump';
 import {
   CHORD_PAD_BANK,
   getSixteenLevelsOverride,
@@ -95,6 +97,18 @@ interface MpcPadMatrixProps {
   onLiveLoopBarsChange?: (bars: LiveLoopLengthBars) => void;
   liveLoopStates?: Record<string, LiveLoopPadState>;
   onStopAllLiveLoops?: () => void;
+  /** Replace | Overdub record mode for the Live Loop pads. */
+  liveLoopRecMode?: LiveLoopRecMode;
+  onLiveLoopRecModeChange?: (mode: LiveLoopRecMode) => void;
+  /** True when the selected pad has an overdub pass that can be undone. */
+  canUndoLiveLoopOverdub?: boolean;
+  onUndoLiveLoopOverdub?: (padId: string) => void;
+  onClearLiveLoopPad?: (padId: string) => void;
+  /** Tempo-synced 4/4 sidechain pump (0..1 depth) and which buses it ducks. */
+  sidechainPumpDepth?: number;
+  onSidechainPumpDepthChange?: (depth: number) => void;
+  sidechainPumpTarget?: SidechainPumpTarget;
+  onSidechainPumpTargetChange?: (target: SidechainPumpTarget) => void;
 }
 
 const LIVE_LOOP_SOURCES: { id: LiveLoopCaptureSource; label: string }[] = [
@@ -102,6 +116,16 @@ const LIVE_LOOP_SOURCES: { id: LiveLoopCaptureSource; label: string }[] = [
   { id: 'drums', label: 'Drums' },
   { id: 'mic', label: 'Mic' },
   { id: 'usb', label: 'USB' },
+];
+
+const LIVE_LOOP_REC_MODES: { id: LiveLoopRecMode; label: string }[] = [
+  { id: 'replace', label: 'Replace' },
+  { id: 'overdub', label: 'Overdub' },
+];
+
+const PUMP_TARGET_OPTIONS: { id: SidechainPumpTarget; label: string }[] = [
+  { id: 'loops', label: 'Loops' },
+  { id: 'loops-and-synth', label: '+Synth' },
 ];
 
 const LIVE_LOOP_BAR_OPTIONS: { id: LiveLoopLengthBars; label: string }[] = [
@@ -273,6 +297,15 @@ export const MpcPadMatrix: React.FC<MpcPadMatrixProps> = ({
   onLiveLoopBarsChange,
   liveLoopStates,
   onStopAllLiveLoops,
+  liveLoopRecMode = 'replace',
+  onLiveLoopRecModeChange,
+  canUndoLiveLoopOverdub = false,
+  onUndoLiveLoopOverdub,
+  onClearLiveLoopPad,
+  sidechainPumpDepth = 0,
+  onSidechainPumpDepthChange,
+  sidechainPumpTarget = 'loops',
+  onSidechainPumpTargetChange,
 }) => {
   const [pendingUtility, setPendingUtility] = useState<PendingPadUtility | null>(null);
   const [paintMode, setPaintMode] = useState(false);
@@ -844,6 +877,92 @@ export const MpcPadMatrix: React.FC<MpcPadMatrixProps> = ({
               </button>
             ))}
           </div>
+          <div data-testid="liveloop-rec-mode" role="group" aria-label="Live Loop Record Mode" className="flex items-center gap-0.5">
+            {LIVE_LOOP_REC_MODES.map((opt) => (
+              <button
+                key={opt.id}
+                type="button"
+                onClick={() => onLiveLoopRecModeChange?.(opt.id)}
+                aria-pressed={liveLoopRecMode === opt.id}
+                title={
+                  opt.id === 'overdub'
+                    ? 'Tapping a playing loop layers a new pass on top of it'
+                    : 'Tapping a playing loop stops it'
+                }
+                className={`px-1.5 py-0.5 rounded font-mono text-[10px] font-semibold whitespace-nowrap shrink-0 cursor-pointer transition-colors ${
+                  liveLoopRecMode === opt.id
+                    ? 'bg-red-500 text-slate-950'
+                    : 'bg-[#1a1f2b] hover:bg-[#232a3b] text-[#b4bfd3] border border-[#2a3142]'
+                }`}
+              >
+                {opt.label}
+              </button>
+            ))}
+          </div>
+          <button
+            type="button"
+            data-testid="liveloop-undo-btn"
+            onClick={() => onUndoLiveLoopOverdub?.(selectedPadId)}
+            disabled={!onUndoLiveLoopOverdub || !canUndoLiveLoopOverdub}
+            title="Undo the last overdub on the selected pad"
+            className="px-1.5 py-0.5 rounded font-mono text-[10px] font-semibold whitespace-nowrap shrink-0 cursor-pointer bg-[#1a1f2b] hover:bg-[#232a3b] text-[#b4bfd3] border border-[#2a3142] disabled:opacity-40 disabled:cursor-not-allowed"
+          >
+            Undo Ovd
+          </button>
+          <button
+            type="button"
+            data-testid="liveloop-clear-btn"
+            onClick={() => onClearLiveLoopPad?.(selectedPadId)}
+            disabled={!onClearLiveLoopPad || selectedPadConfig.triggerMode !== 'loop'}
+            title="Clear the loop on the selected pad"
+            className="px-1.5 py-0.5 rounded font-mono text-[10px] font-semibold whitespace-nowrap shrink-0 cursor-pointer bg-[#1a1f2b] hover:bg-[#232a3b] text-[#b4bfd3] border border-[#2a3142] disabled:opacity-40 disabled:cursor-not-allowed"
+          >
+            Clear Pad
+          </button>
+          <div className="flex items-center gap-1">
+            <label htmlFor="liveloop-pump" className="font-mono text-[10px] text-[#b4bfd3] whitespace-nowrap">
+              4/4 Pump
+            </label>
+            <input
+              id="liveloop-pump"
+              data-testid="liveloop-pump"
+              type="range"
+              min={0}
+              max={100}
+              step={1}
+              value={Math.round(Math.min(1, Math.max(0, sidechainPumpDepth)) * 100)}
+              onChange={(e) => onSidechainPumpDepthChange?.(Number(e.target.value) / 100)}
+              disabled={!onSidechainPumpDepthChange}
+              aria-valuetext={`${Math.round(sidechainPumpDepth * 100)}%`}
+              className="studio-slider w-16"
+            />
+            <span className="font-mono text-[10px] text-amber-300 tabular-nums w-8">
+              {Math.round(sidechainPumpDepth * 100)}%
+            </span>
+          </div>
+          <div
+            data-testid="liveloop-pump-target"
+            role="group"
+            aria-label="Pump Target"
+            className="flex items-center gap-0.5"
+            title="Which buses the 4/4 pump ducks"
+          >
+            {PUMP_TARGET_OPTIONS.map((opt) => (
+              <button
+                key={opt.id}
+                type="button"
+                onClick={() => onSidechainPumpTargetChange?.(opt.id)}
+                aria-pressed={sidechainPumpTarget === opt.id}
+                className={`px-1.5 py-0.5 rounded font-mono text-[10px] font-semibold whitespace-nowrap shrink-0 cursor-pointer transition-colors ${
+                  sidechainPumpTarget === opt.id
+                    ? 'bg-sky-400 text-slate-950'
+                    : 'bg-[#1a1f2b] hover:bg-[#232a3b] text-[#b4bfd3] border border-[#2a3142]'
+                }`}
+              >
+                {opt.label}
+              </button>
+            ))}
+          </div>
           <button
             type="button"
             data-testid="liveloop-stop-all"
@@ -877,7 +996,18 @@ export const MpcPadMatrix: React.FC<MpcPadMatrixProps> = ({
             loopState?.status ?? (loopHasAudio || (isLoopPad && !isLiveLoopMode) ? 'stopped' : 'empty');
           const loopProgress = Math.min(1, Math.max(0, loopState?.progress ?? 0));
           const showLoopVisuals = (isLiveLoopMode || isLoopPad) && isPadMode && loopStatus !== 'empty';
-          const loopBadge = showLoopVisuals ? LOOP_BADGE[loopStatus] : null;
+          const isOverdubbing = loopState?.isOverdub === true && (loopStatus === 'armed' || loopStatus === 'recording');
+          const loopBadge = showLoopVisuals
+            ? isOverdubbing
+              ? {
+                  text: 'OVD',
+                  className:
+                    loopStatus === 'recording'
+                      ? 'bg-fuchsia-600/40 text-fuchsia-100 animate-pulse'
+                      : 'bg-amber-500/30 text-amber-200 animate-pulse',
+                }
+              : LOOP_BADGE[loopStatus]
+            : null;
           const loopProgressColor = showLoopVisuals ? LOOP_PROGRESS_COLOR[loopStatus] : undefined;
           const flashKey = isPadMode ? pad.id : `${performMode}-${padIndex}`;
           const isFlashing = flashingPads.has(flashKey);
