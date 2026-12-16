@@ -1,7 +1,8 @@
 import React, { useState } from 'react';
-import { Activity, RefreshCw, Trash2, Volume2, VolumeX } from 'lucide-react';
+import { Activity, RefreshCw, Sparkles, Trash2, Volume2, VolumeX } from 'lucide-react';
 import type { PadBankId, PadConfig, PadSubmixId } from '../engine/sequencerLogic';
 import type { TimelineTrack } from '../engine/timeline';
+import type { MixAssistResult } from '../engine/ai/multimodal';
 import type { AutomationLane, AutomationMode } from '../engine/automation';
 import {
   TRACK_OUTPUT_ROUTES,
@@ -77,6 +78,31 @@ interface MixerScreenProps {
   onRefreshAudioOutputs?: () => void;
   outputStatusMessage?: string | null;
   maxOutputChannels?: number;
+  /** Epic 3: AI Mix Coach (Gemini AI with Local DSP fallback). */
+  mixCoachResult?: MixAssistResult | null;
+  isAnalyzingMix?: boolean;
+  mixCoachAbMode?: 'original' | 'ai';
+  canUndoMixCoach?: boolean;
+  onAnalyzeMixCoach?: () => void;
+  onApplyMixCoach?: () => void;
+  onToggleMixCoachAb?: () => void;
+  onUndoMixCoach?: () => void;
+}
+
+const EQ_BANDS = [
+  { key: 'eqLowDb', label: 'Lo' },
+  { key: 'eqMidDb', label: 'Mid' },
+  { key: 'eqHighDb', label: 'Hi' },
+] as const;
+
+function formatDb(db: number): string {
+  const v = Math.round(db * 10) / 10;
+  return `${v > 0 ? '+' : ''}${v.toFixed(1)}`;
+}
+
+function formatPan(pan: number): string {
+  if (Math.abs(pan) < 0.04) return 'C';
+  return pan < 0 ? `L${Math.round(Math.abs(pan) * 100)}` : `R${Math.round(pan * 100)}`;
 }
 
 const PAD_SUBMIX_OPTIONS: { id: PadSubmixId; label: string; title: string }[] = [
@@ -123,8 +149,17 @@ export const MixerScreen: React.FC<MixerScreenProps> = ({
   onRefreshAudioOutputs,
   outputStatusMessage = null,
   maxOutputChannels = 2,
+  mixCoachResult = null,
+  isAnalyzingMix = false,
+  mixCoachAbMode = 'ai',
+  canUndoMixCoach = false,
+  onAnalyzeMixCoach,
+  onApplyMixCoach,
+  onToggleMixCoachAb,
+  onUndoMixCoach,
 }) => {
   const [view, setView] = useState<MixerView>('mix');
+  const [coachOpen, setCoachOpen] = useState(false);
   const anySolo = timelineTracks.some((t) => t.solo);
   const { activeChannels, totalActive } = computeActiveOutputChannels(
     audioOutputMode,
@@ -225,6 +260,28 @@ export const MixerScreen: React.FC<MixerScreenProps> = ({
               Mobile &lt;audio&gt;
             </button>
           </div>
+          {onAnalyzeMixCoach && (
+            <button
+              type="button"
+              data-testid="ai-mix-coach-btn"
+              aria-expanded={coachOpen}
+              aria-busy={isAnalyzingMix}
+              disabled={isAnalyzingMix}
+              onClick={() => {
+                const next = !coachOpen;
+                setCoachOpen(next);
+                if (next && !mixCoachResult) onAnalyzeMixCoach();
+              }}
+              className={`inline-flex items-center gap-1 px-2.5 py-1.5 rounded border text-[11px] font-semibold cursor-pointer disabled:opacity-60 disabled:cursor-wait ${
+                coachOpen
+                  ? 'bg-violet-600 border-violet-400 text-white'
+                  : 'bg-[#1c2231] hover:bg-[#262e42] border-[#303a52] text-violet-200'
+              }`}
+            >
+              <Sparkles className="w-3 h-3" />
+              {isAnalyzingMix ? 'Analyzing…' : 'AI Mix Coach'}
+            </button>
+          )}
           <button
             type="button"
             onClick={onTestSound}
@@ -234,6 +291,139 @@ export const MixerScreen: React.FC<MixerScreenProps> = ({
           </button>
         </div>
       </div>
+
+      {coachOpen && onAnalyzeMixCoach && (
+        <section
+          data-testid="ai-mix-coach-panel"
+          aria-label="AI Mix Coach"
+          className="rounded-md border border-violet-500/30 bg-[#0d0f1c] p-3 flex flex-col gap-2"
+        >
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-2">
+              <h3 className="font-display text-xs font-semibold text-[#f1f5f9]">AI Mix Coach</h3>
+              {mixCoachResult && (
+                <span
+                  data-testid="ai-mix-coach-source"
+                  className={`px-1.5 py-0.5 rounded font-mono text-[10px] font-semibold border ${
+                    mixCoachResult.source === 'gemini'
+                      ? 'bg-violet-900/50 border-violet-400/50 text-violet-200'
+                      : 'bg-slate-800 border-slate-500/50 text-slate-200'
+                  }`}
+                >
+                  {mixCoachResult.source === 'gemini' ? 'Gemini AI' : 'Local DSP'}
+                </span>
+              )}
+            </div>
+            <div className="flex flex-wrap items-center gap-1.5">
+              <button
+                type="button"
+                data-testid="ai-mix-coach-reanalyze"
+                disabled={isAnalyzingMix}
+                onClick={() => onAnalyzeMixCoach()}
+                className="px-2 py-1 rounded bg-[#1c2231] hover:bg-[#262e42] border border-[#303a52] text-[11px] font-semibold text-[#e2e8f0] cursor-pointer disabled:opacity-50 disabled:cursor-wait"
+              >
+                {isAnalyzingMix ? 'Analyzing…' : 'Re-analyze'}
+              </button>
+              <button
+                type="button"
+                data-testid="ai-mix-coach-apply"
+                disabled={!mixCoachResult || !onApplyMixCoach || isAnalyzingMix}
+                onClick={() => onApplyMixCoach?.()}
+                className="px-2 py-1 rounded bg-emerald-600 hover:bg-emerald-500 text-[11px] font-semibold text-white cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
+              >
+                Apply Mix
+              </button>
+              <div
+                role="group"
+                aria-label="A/B Compare"
+                data-testid="ai-mix-coach-ab"
+                className="flex items-center bg-[#0b0e15] border border-[#222836] rounded p-0.5 text-[11px]"
+              >
+                <span className="px-1.5 font-mono text-[10px] text-[#7f8ba3]">A/B Compare</span>
+                {(
+                  [
+                    { id: 'original', label: 'Original' },
+                    { id: 'ai', label: 'AI Mix' },
+                  ] as const
+                ).map((opt) => (
+                  <button
+                    key={opt.id}
+                    type="button"
+                    data-testid={`ai-mix-coach-ab-${opt.id}`}
+                    aria-pressed={mixCoachAbMode === opt.id}
+                    disabled={!onToggleMixCoachAb || !mixCoachResult}
+                    onClick={() => {
+                      if (mixCoachAbMode !== opt.id) onToggleMixCoachAb?.();
+                    }}
+                    className={`px-2 py-0.5 rounded font-semibold cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed ${
+                      mixCoachAbMode === opt.id ? 'bg-sky-600 text-white' : 'text-[#8e9ab0] hover:text-white'
+                    }`}
+                  >
+                    {opt.label}
+                  </button>
+                ))}
+              </div>
+              <button
+                type="button"
+                data-testid="ai-mix-coach-undo"
+                disabled={!canUndoMixCoach || !onUndoMixCoach}
+                onClick={() => onUndoMixCoach?.()}
+                className="px-2 py-1 rounded bg-[#1c2231] hover:bg-[#262e42] border border-[#303a52] text-[11px] font-semibold text-[#e2e8f0] cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
+              >
+                Undo
+              </button>
+            </div>
+          </div>
+
+          {isAnalyzingMix && !mixCoachResult && (
+            <p role="status" className="text-[11px] text-[#8894aa]">
+              Analyzing your mix…
+            </p>
+          )}
+          {!isAnalyzingMix && !mixCoachResult && (
+            <p className="text-[11px] text-[#8894aa]">No analysis yet — click Re-analyze to get mix suggestions.</p>
+          )}
+          {mixCoachResult && (
+            <>
+              <p data-testid="ai-mix-coach-summary" className="text-[11px] leading-snug text-[#c8d2e6]">
+                {mixCoachResult.summary}
+              </p>
+              <div className="overflow-x-auto">
+                <table data-testid="ai-mix-coach-table" className="w-full text-[11px] text-left">
+                  <thead>
+                    <tr className="font-mono text-[10px] uppercase tracking-wider text-[#7f8ba3]">
+                      <th className="py-1 pr-2 font-medium">Track</th>
+                      <th className="py-1 px-2 font-medium text-right">Gain</th>
+                      <th className="py-1 px-2 font-medium text-right">Pan</th>
+                      <th className="py-1 px-2 font-medium text-right">Lo</th>
+                      <th className="py-1 px-2 font-medium text-right">Mid</th>
+                      <th className="py-1 px-2 font-medium text-right">Hi</th>
+                      <th className="py-1 pl-2 font-medium">Reason</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-[#171c28]">
+                    {mixCoachResult.tracks.map((rec) => (
+                      <tr key={rec.trackId} data-testid={`ai-mix-coach-row-${rec.trackId}`} className="text-[#dce2ee]">
+                        <td className="py-1 pr-2 max-w-[140px] truncate font-semibold">{rec.trackName}</td>
+                        <td className="py-1 px-2 text-right font-mono tabular-nums text-amber-300">
+                          {Math.round(rec.gain * 100)}%
+                        </td>
+                        <td className="py-1 px-2 text-right font-mono tabular-nums text-sky-300">
+                          {formatPan(rec.pan)}
+                        </td>
+                        <td className="py-1 px-2 text-right font-mono tabular-nums">{formatDb(rec.eqLowDb)}</td>
+                        <td className="py-1 px-2 text-right font-mono tabular-nums">{formatDb(rec.eqMidDb)}</td>
+                        <td className="py-1 px-2 text-right font-mono tabular-nums">{formatDb(rec.eqHighDb)}</td>
+                        <td className="py-1 pl-2 text-[#8894aa]">{rec.reason}</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            </>
+          )}
+        </section>
+      )}
 
       {view === 'io' && (
         <div className="flex flex-col gap-3 overflow-y-auto">
@@ -511,6 +701,37 @@ export const MixerScreen: React.FC<MixerScreenProps> = ({
                     onChange={(e) => onUpdateTimelineTrack(trk.id, { pan: Number(e.target.value) })}
                     className="studio-slider w-full"
                   />
+                </div>
+
+                {/* 3-band EQ (Lo shelf 120 Hz / Mid peak 1 kHz / Hi shelf 8 kHz) */}
+                <div
+                  data-testid={`mixer-strip-eq-${trk.id}`}
+                  className="grid grid-cols-3 gap-1.5 pt-1 border-t border-[#181f30]"
+                >
+                  {EQ_BANDS.map((band) => {
+                    const db = trk[band.key] ?? 0;
+                    return (
+                      <div key={band.key}>
+                        <div className="flex justify-between font-mono text-[9px] text-[#7c88a1]">
+                          <span>{band.label}</span>
+                          <span className="tabular-nums">{formatDb(db)}</span>
+                        </div>
+                        <input
+                          type="range"
+                          aria-label={`${trk.name} EQ ${band.label}`}
+                          data-testid={`mixer-eq-${band.key}-${trk.id}`}
+                          min={-12}
+                          max={12}
+                          step={0.5}
+                          value={db}
+                          onChange={(e) => onUpdateTimelineTrack(trk.id, { [band.key]: Number(e.target.value) })}
+                          onDoubleClick={() => onUpdateTimelineTrack(trk.id, { [band.key]: 0 })}
+                          title="Double-click to reset to 0 dB"
+                          className="studio-slider w-full"
+                        />
+                      </div>
+                    );
+                  })}
                 </div>
 
                 {/* Aux Sends */}

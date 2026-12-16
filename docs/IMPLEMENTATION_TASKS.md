@@ -28,44 +28,44 @@ Roadmap for adding multi-channel audio I/O, modular community FX plugins, multim
 ## Epic 2: Per-Pad FX Routing & Modular Community FX Plugins (`AudioWorklet`)
 
 ### Task 2.1 — Selective Per-Pad FX Bus (`src/engine/audioEngine.ts`, FX UI)
-- [ ] Insert a dedicated `padFxBus` before `masterGain` so drum/sample pads can route through FX independently of `synthBus`.
-- [ ] Add a per-pad `fxEnabled` flag and an `All Pads` / `Selected Pads` toggle on the FX screen so users can process specific sample-chop pads while keeping drums dry.
+- [x] Insert a dedicated `padFxBus` before `masterGain` so drum/sample pads can route through FX independently of `synthBus`.
+- [x] Add a per-pad `fxEnabled` flag and an `All Pads` / `Selected Pads` toggle on the FX screen so users can process specific sample-chop pads while keeping drums dry.
 
 ### Task 2.2 — Modular FX Plugin Registry (`src/engine/fx/`)
-- [ ] Define a standard `MpcFxPlugin` interface (`id`, `name`, `author`, `workletUrl`, `bypass`, `primaryParams[3]`, `shiftParams[3]`) mapped directly to hardware knobs K1–K8 (`CC20–27`) in `src/engine/midi/profiles.ts`.
-- [ ] Build a plugin loader in `src/engine/fx/pluginRegistry.ts` supporting built-in plugins and user-imported `.js` `AudioWorkletProcessor` files.
+- [x] Define a standard `MpcFxPlugin` interface (`id`, `name`, `author`, `workletUrl`, `bypass`, `primaryParams[3]`, `shiftParams[3]`) mapped directly to hardware knobs K1–K8 (`CC20–27`) in `src/engine/midi/profiles.ts`.
+- [x] Build a plugin loader in `src/engine/fx/pluginRegistry.ts` supporting built-in plugins and user-imported `.js` `AudioWorkletProcessor` files.
 
 ### Task 2.3 — `Bitbratz` Multi-FX Plugin (`public/worklets/bitbratz-processor.js`)
-- [ ] Implement sample-rate decimation (`SmpRate`), bit-depth quantization (`Bits`), and dry/wet (`Mix`) on the 3 primary knobs.
-- [ ] Implement resonant ladder low-pass (`Filter`), transient-triggered circular-buffer repeat (`Stutter`), and a tempo-synced 6-step modulation sequencer (`Seq`) on the 3 Shift knobs.
+- [x] Implement sample-rate decimation (`SmpRate`), bit-depth quantization (`Bits`), and dry/wet (`Mix`) on the 3 primary knobs.
+- [x] Implement resonant ladder low-pass (`Filter`), transient-triggered circular-buffer repeat (`Stutter`), and a tempo-synced 6-step modulation sequencer (`Seq`) on the 3 Shift knobs.
 
 ### Task 2.4 — `GenLoss` Tape Degradation Plugin (`public/worklets/genloss-processor.js`)
-- [ ] Implement slow drift LFO fractional delay (`Wow`), soft-clipping tape saturation (`Saturate`), and output level (`Volume`) on the 3 primary knobs.
-- [ ] Implement fast jitter LFO (`Flutter`), stochastic gain/LP signal dropouts (`Failure`), and 12 preset EQ/bandpass curves (`Model`: `4-Track`, Cassette, VHS, Dictaphone, Reel-to-Reel, etc.) on the 3 Shift knobs.
+- [x] Implement slow drift LFO fractional delay (`Wow`), soft-clipping tape saturation (`Saturate`), and output level (`Volume`) on the 3 primary knobs.
+- [x] Implement fast jitter LFO (`Flutter`), stochastic gain/LP signal dropouts (`Failure`), and 12 preset EQ/bandpass curves (`Model`: `4-Track`, Cassette, VHS, Dictaphone, Reel-to-Reel, etc.) on the 3 Shift knobs.
 
 ## Epic 3: Multimodal AI Sampling, Mixing & MIDI (`server.ts` + `@google/genai`)
 
 ### Task 3.1 — "Any Video → 16-Pad Beat Kit" (`POST /api/ai/video-to-kit`)
-- [ ] Add a Video/Camera import flow supporting `.mp4`/`.mov` file drop and live capture via `getUserMedia({ video: true, audio: true })`.
-- [ ] Create `POST /api/ai/video-to-kit` in `server.ts` using `@google/genai` to analyze video+audio and return structured JSON for up to 16 pads: `{ startMs, endMs, label, role, pitchSemitones, decayMs, cutoffHz }` plus a starter 16-step beat pattern.
-- [ ] Slice the decoded video audio buffer onto the 16 pads, capture each slice's timestamp frame onto a `<canvas>` as the pad's thumbnail image, apply per-pad shaping parameters, and optionally load the starter sequence.
+- [x] Add a Video/Camera import flow supporting `.mp4`/`.mov` file drop and live capture via `getUserMedia({ video: true, audio: true })`.
+- [x] Create `POST /api/ai/video-to-kit` in `server.ts` using `@google/genai` to analyze video+audio and return structured JSON for up to 16 pads: `{ startMs, endMs, label, role, pitchSemitones, decayMs, cutoffHz }` plus a starter 16-step beat pattern.
+- [x] Slice the decoded video audio buffer onto the 16 pads, capture each slice's timestamp frame onto a `<canvas>` as the pad's thumbnail image, apply per-pad shaping parameters, and optionally load the starter sequence.
 
 ### Task 3.2 — AI Mix & Automation Coach (`POST /api/ai/mix-assist`)
-- [ ] Bounce a 4–8 bar loop (or per-bus stems for `drumBus` and `synthBus`) and send it to `POST /api/ai/mix-assist` in `server.ts`.
-- [ ] Return structured JSON for per-track Gain, Pan, 3-band EQ, and phrase-level `AutomationLane` ducking/balance curves, and apply them in `MixerScreen.tsx` with one-click A/B compare and Undo.
+- [x] Bounce a 4–8 bar loop (or per-bus stems for `drumBus` and `synthBus`) and send it to `POST /api/ai/mix-assist` in `server.ts`.
+- [x] Return structured JSON for per-track Gain, Pan, 3-band EQ, and phrase-level `AutomationLane` ducking/balance curves, and apply them in `MixerScreen.tsx` with one-click A/B compare and Undo.
 
 ### Task 3.3 — Audio-to-MIDI Extraction (`POST /api/ai/audio-to-midi`)
-- [ ] Add an "Extract MIDI" action on any pad or recorded audio clip that sends the WAV buffer to `POST /api/ai/audio-to-midi`.
-- [ ] Convert returned `{ pitch, startBeat, duration, velocity }` note events into a new synth or keygroup timeline track.
+- [x] Add an "Extract MIDI" action on any pad or recorded audio clip that sends the WAV buffer to `POST /api/ai/audio-to-midi`.
+- [x] Convert returned `{ pitch, startBeat, duration, velocity }` note events into a new synth or keygroup timeline track.
 
 ## Epic 4 (Optional Hardware Build): Raspberry Pi USB-C Device / Host Mode
 
 ### Task 4.1 — Linux USB Gadget & Role-Switch Script (`scripts/usb-mode.sh`)
-- [ ] Implement `device` mode using Linux `configfs` (`libcomposite`) combining `f_uac2` (26-channel UAC2 audio) and `f_midi` bound to `/sys/class/udc`.
-- [ ] Implement `host` mode to unbind the gadget and switch `/sys/class/usb_role/.../role` (or `dwc2`) to `host` for USB keyboards, flash drives, and audio interfaces.
+- [x] Implement `device` mode using Linux `configfs` (`libcomposite`) combining `f_uac2` (26-channel UAC2 audio) and `f_midi` bound to `/sys/class/udc`.
+- [x] Implement `host` mode to unbind the gadget and switch `/sys/class/usb_role/.../role` (or `dwc2`) to `host` for USB keyboards, flash drives, and audio interfaces.
 
 ### Task 4.2 — Hardware Mode Toggle (`POST /api/system/usb-mode`)
-- [ ] Add `POST /api/system/usb-mode` in `server.ts` to invoke `scripts/usb-mode.sh` and wire it to a `USB mode` setting (`Device (computer/iPad)` / `Host (keys, drives, audio)`) in the React Settings screen.
+- [x] Add `POST /api/system/usb-mode` in `server.ts` to invoke `scripts/usb-mode.sh` and wire it to a `USB mode` setting (`Device (computer/iPad)` / `Host (keys, drives, audio)`) in the React Settings screen.
 
 ## Epic 5: Finger-Drumming Pad Programming & Live Performance
 

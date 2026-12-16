@@ -124,6 +124,8 @@ export interface ArrangementTimelineProps {
   onRedetectTakeTransients?: (trackId: string, takeId: string, sensitivity: number) => void;
   /** Epic 5: render one track to a stereo sample and send it to Chop Studio. */
   onBounceTrackToChop?: (trackId: string) => void;
+  /** Epic 3: extract a MIDI clip from an audio track's take (defaults to the most recent take). */
+  onExtractTrackMidi?: (trackId: string, takeId?: string) => void;
 }
 
 export const ArrangementTimeline: React.FC<ArrangementTimelineProps> = ({
@@ -158,6 +160,7 @@ export const ArrangementTimeline: React.FC<ArrangementTimelineProps> = ({
   onFreezeTakeLoop,
   onRedetectTakeTransients,
   onBounceTrackToChop,
+  onExtractTrackMidi,
 }) => {
   const [selectedClipId, setSelectedClipId] = useState<string | null>(null);
   const [selectedAudioTrackId, setSelectedAudioTrackId] = useState<string | null>(null);
@@ -813,6 +816,21 @@ export const ArrangementTimeline: React.FC<ArrangementTimelineProps> = ({
                           <span className="font-mono text-[9px] text-[#6d7990]">Ch {track.midiChannel + 1}</span>
                         )}
                       </>
+                    )}
+                    {isAudioTrack && onExtractTrackMidi && takeCount > 0 && (
+                      <button
+                        type="button"
+                        aria-label={`Extract MIDI ${track.name}`}
+                        data-testid="extract-midi-track-btn"
+                        title="Extract notes from the latest take as a MIDI clip"
+                        onClick={() => {
+                          const lanes = track.takeLanes ?? [];
+                          onExtractTrackMidi(track.id, lanes[lanes.length - 1]?.id);
+                        }}
+                        className="px-1 py-0.5 rounded bg-sky-500/15 hover:bg-sky-500/30 border border-sky-400/40 text-[8px] font-mono text-sky-200 whitespace-nowrap shrink-0 cursor-pointer"
+                      >
+                        Extract MIDI
+                      </button>
                     )}
                     {onBounceTrackToChop && (
                       <button

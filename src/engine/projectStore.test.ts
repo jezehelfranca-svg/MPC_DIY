@@ -893,6 +893,67 @@ test('submixMix round-trips and is clamped on load', () => {
   assert.equal(absent.project.submixMix, undefined);
 });
 
+test('Pad FX: pad.fxEnabled, padFxScope, activePadFx and communityFxPlugins round-trip', () => {
+  const banks = createDefaultPadConfigs();
+  banks.A[2] = { ...banks.A[2], fxEnabled: true };
+  const activePadFx = { pluginId: 'builtin-bitbratz', bypass: true, params: { bits: 6, mix: 0.5 } };
+  const communityFxPlugins = [
+    { id: 'community-fuzz-1', name: 'Fuzz', author: 'Me', sourceCode: "registerProcessor('fuzz', F);" },
+  ];
+  const { project, warnings } = roundTrip(
+    serializeProject(makeSnapshot({ padBanks: banks, padFxScope: 'all', activePadFx, communityFxPlugins }))
+  );
+  assert.deepEqual(warnings, []);
+  assert.equal(project.padBanks.A[2].fxEnabled, true);
+  assert.equal(project.padBanks.A[0].fxEnabled, undefined);
+  assert.equal(project.padFxScope, 'all');
+  assert.deepEqual(project.activePadFx, activePadFx);
+  assert.deepEqual(project.communityFxPlugins, communityFxPlugins);
+});
+
+test('Pad FX: legacy projects default to padFxScope selected with no FX state', () => {
+  const { project } = roundTrip(serializeProject(makeSnapshot()));
+  assert.equal(project.padFxScope, 'selected');
+  assert.equal(project.activePadFx, undefined);
+  assert.equal(project.communityFxPlugins, undefined);
+  assert.ok(project.padBanks.A.every((p) => p.fxEnabled === undefined));
+});
+
+test('Pad FX: malformed FX fields are sanitized on load', () => {
+  const banks = createDefaultPadConfigs();
+  banks.A[0] = { ...banks.A[0], fxEnabled: true };
+  const doc = JSON.parse(projectToJsonString(serializeProject(makeSnapshot({ padBanks: banks }))));
+  doc.padBanks.A[0].fxEnabled = 'yes';
+  doc.padBanks.A[1].fxEnabled = false;
+  doc.padFxScope = 'bogus';
+  doc.activePadFx = { pluginId: 'p', bypass: 'no', params: { good: 1, bad: 'x', nan: null } };
+  doc.communityFxPlugins = [
+    { id: 'ok', name: 5, sourceCode: 'registerProcessor("a", A);' },
+    { id: 'ok', sourceCode: 'dup' },
+    { id: 'big', sourceCode: 'x'.repeat(512 * 1024 + 1) },
+    { id: 'nosrc' },
+    'junk',
+  ];
+  const res = deserializeProject(doc);
+  assert.ok(res.ok);
+  const { project, warnings } = res;
+  assert.equal(project.padBanks.A[0].fxEnabled, undefined);
+  assert.equal(project.padBanks.A[1].fxEnabled, undefined);
+  assert.equal(project.padFxScope, 'selected');
+  assert.deepEqual(project.activePadFx, { pluginId: 'p', bypass: false, params: { good: 1 } });
+  assert.equal(project.communityFxPlugins?.length, 1);
+  assert.equal(project.communityFxPlugins?.[0].id, 'ok');
+  assert.equal(project.communityFxPlugins?.[0].name, 'ok'); // non-string name falls back to id
+  assert.ok(warnings.some((w) => /512 KB/.test(w)));
+
+  doc.activePadFx = { bypass: true };
+  doc.communityFxPlugins = 'nope';
+  const bad = deserializeProject(doc);
+  assert.ok(bad.ok);
+  assert.equal(bad.project.activePadFx, undefined);
+  assert.equal(bad.project.communityFxPlugins, undefined);
+});
+
 test('layer sourcePadId must reference a real pad', () => {
   const banks = createDefaultPadConfigs();
   banks.A[0] = {
@@ -907,4 +968,55 @@ test('layer sourcePadId must reference a real pad', () => {
   assert.equal(layers[0].sourcePadId, 'B02');
   assert.equal(layers[1].sourcePadId, undefined);
   assert.ok(warnings.some((w) => /Z99/.test(w)));
+});
+
+const TINY_JPEG = 'data:image/jpeg;base64,/9j/4AAQSkZJRgABAQEASABIAAD/2wBDAP//////////////////////////////////////////////////////////////////////////////////////wAALCAABAAEBAREA/8QAFAABAAAAAAAAAAAAAAAAAAAAAP/EABQQAQAAAAAAAAAAAAAAAAAAAAD/2gAIAQEAAD8AKp//2Q==';
+
+test('Epic 3: pad thumbnailDataUrl round-trips and unsafe thumbnails are stripped with a warning', () => {
+  const banks = createDefaultPadConfigs();
+  banks.A[1] = { ...banks.A[1], thumbnailDataUrl: TINY_JPEG };
+  const ok = roundTrip(serializeProject(makeSnapshot({ padBanks: banks })));
+  assert.deepEqual(ok.warnings, []);
+  assert.equal(ok.project.padBanks.A[1].thumbnailDataUrl, TINY_JPEG);
+  assert.equal(ok.project.padBanks.A[0].thumbnailDataUrl, undefined);
+
+  const doc = JSON.parse(projectToJsonString(serializeProject(makeSnapshot({ padBanks: banks }))));
+  doc.padBanks.A[0].thumbnailDataUrl = 'javascript:alert(1)';
+  doc.padBanks.A[2].thumbnailDataUrl = 'data:image/svg+xml;base64,PHN2Zz48L3N2Zz4=';
+  doc.padBanks.A[3].thumbnailDataUrl = `data:image/png;base64,${'A'.repeat(40000)}`;
+  doc.padBanks.A[4].thumbnailDataUrl = 42;
+  const res = deserializeProject(doc);
+  assert.ok(res.ok);
+  if (!res.ok) return;
+  for (const i of [0, 2, 3, 4]) assert.equal(res.project.padBanks.A[i].thumbnailDataUrl, undefined);
+  assert.equal(res.project.padBanks.A[1].thumbnailDataUrl, TINY_JPEG);
+  assert.equal(res.warnings.filter((w) => w.includes('thumbnail')).length, 4);
+});
+
+test('Epic 3: TimelineTrack eqLowDb/eqMidDb/eqHighDb round-trip, clamp to -12..12, and invalid values reset', () => {
+  const { nlSnap, session } = makeRoutedTimelineSnapshot();
+  session.tracks[0].eqLowDb = 3.5;
+  session.tracks[0].eqMidDb = -6;
+  session.tracks[0].eqHighDb = 12;
+  const v2 = serializeProject({ ...nlSnap, timelineSession: session }, { includeAudio: false });
+  const restored = roundTrip(v2);
+  assert.deepEqual(restored.warnings, []);
+  const t0 = restored.project.timelineSession!.tracks[0];
+  assert.equal(t0.eqLowDb, 3.5);
+  assert.equal(t0.eqMidDb, -6);
+  assert.equal(t0.eqHighDb, 12);
+  assert.equal(restored.project.timelineSession!.tracks[1].eqLowDb, undefined);
+
+  const raw = JSON.parse(projectToJsonString(v2));
+  raw.timelineSession.tracks[0].eqLowDb = 99;
+  raw.timelineSession.tracks[0].eqMidDb = -99;
+  raw.timelineSession.tracks[0].eqHighDb = 'loud';
+  const res = deserializeProject(raw);
+  assert.ok(res.ok);
+  if (!res.ok) return;
+  const r0 = res.project.timelineSession!.tracks[0];
+  assert.equal(r0.eqLowDb, 12);
+  assert.equal(r0.eqMidDb, -12);
+  assert.equal(r0.eqHighDb, undefined);
+  assert.ok(res.warnings.some((w) => w.includes('eqHighDb')));
 });

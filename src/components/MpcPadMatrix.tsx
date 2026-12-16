@@ -10,13 +10,17 @@ import {
   type PadSubmixId,
 } from '../engine/sequencerLogic';
 import { resolvePadZoneIndex } from '../engine/padLayers';
+import { isSafeThumbnailDataUrl } from '../engine/ai/multimodal';
+import type { PadFxScope } from '../engine/fx/types';
 import {
   resolveLiveLoopTapAction,
   type LiveLoopCaptureSource,
   type LiveLoopLengthBars,
   type LiveLoopPadState,
   type LiveLoopPadStatus,
+  type LiveLoopRecMode,
 } from '../engine/liveLoop';
+import type { SidechainPumpTarget } from '../engine/sidechainPump';
 import {
   CHORD_PAD_BANK,
   getSixteenLevelsOverride,
@@ -85,12 +89,26 @@ interface MpcPadMatrixProps {
   onRenameProgram?: (id: string, name: string) => void;
   onDeleteProgram?: (id: string) => void;
   /** One-Tap Live Loop mode (Task 6.2): capture source, loop length and per-pad loop state. */
+  /** Pad FX routing scope: with 'all' every pad shows the FX badge; with 'selected' only `fxEnabled` pads do. */
+  padFxScope?: PadFxScope;
   liveLoopSource?: LiveLoopCaptureSource;
   onLiveLoopSourceChange?: (src: LiveLoopCaptureSource) => void;
   liveLoopBars?: LiveLoopLengthBars;
   onLiveLoopBarsChange?: (bars: LiveLoopLengthBars) => void;
   liveLoopStates?: Record<string, LiveLoopPadState>;
   onStopAllLiveLoops?: () => void;
+  /** Replace | Overdub record mode for the Live Loop pads. */
+  liveLoopRecMode?: LiveLoopRecMode;
+  onLiveLoopRecModeChange?: (mode: LiveLoopRecMode) => void;
+  /** True when the selected pad has an overdub pass that can be undone. */
+  canUndoLiveLoopOverdub?: boolean;
+  onUndoLiveLoopOverdub?: (padId: string) => void;
+  onClearLiveLoopPad?: (padId: string) => void;
+  /** Tempo-synced 4/4 sidechain pump (0..1 depth) and which buses it ducks. */
+  sidechainPumpDepth?: number;
+  onSidechainPumpDepthChange?: (depth: number) => void;
+  sidechainPumpTarget?: SidechainPumpTarget;
+  onSidechainPumpTargetChange?: (target: SidechainPumpTarget) => void;
 }
 
 const LIVE_LOOP_SOURCES: { id: LiveLoopCaptureSource; label: string }[] = [
@@ -98,6 +116,16 @@ const LIVE_LOOP_SOURCES: { id: LiveLoopCaptureSource; label: string }[] = [
   { id: 'drums', label: 'Drums' },
   { id: 'mic', label: 'Mic' },
   { id: 'usb', label: 'USB' },
+];
+
+const LIVE_LOOP_REC_MODES: { id: LiveLoopRecMode; label: string }[] = [
+  { id: 'replace', label: 'Replace' },
+  { id: 'overdub', label: 'Overdub' },
+];
+
+const PUMP_TARGET_OPTIONS: { id: SidechainPumpTarget; label: string }[] = [
+  { id: 'loops', label: 'Loops' },
+  { id: 'loops-and-synth', label: '+Synth' },
 ];
 
 const LIVE_LOOP_BAR_OPTIONS: { id: LiveLoopLengthBars; label: string }[] = [
@@ -262,12 +290,22 @@ export const MpcPadMatrix: React.FC<MpcPadMatrixProps> = ({
   onDuplicateProgram,
   onRenameProgram,
   onDeleteProgram,
+  padFxScope = 'selected',
   liveLoopSource = 'synth',
   onLiveLoopSourceChange,
   liveLoopBars = 4,
   onLiveLoopBarsChange,
   liveLoopStates,
   onStopAllLiveLoops,
+  liveLoopRecMode = 'replace',
+  onLiveLoopRecModeChange,
+  canUndoLiveLoopOverdub = false,
+  onUndoLiveLoopOverdub,
+  onClearLiveLoopPad,
+  sidechainPumpDepth = 0,
+  onSidechainPumpDepthChange,
+  sidechainPumpTarget = 'loops',
+  onSidechainPumpTargetChange,
 }) => {
   const [pendingUtility, setPendingUtility] = useState<PendingPadUtility | null>(null);
   const [paintMode, setPaintMode] = useState(false);
@@ -839,6 +877,92 @@ export const MpcPadMatrix: React.FC<MpcPadMatrixProps> = ({
               </button>
             ))}
           </div>
+          <div data-testid="liveloop-rec-mode" role="group" aria-label="Live Loop Record Mode" className="flex items-center gap-0.5">
+            {LIVE_LOOP_REC_MODES.map((opt) => (
+              <button
+                key={opt.id}
+                type="button"
+                onClick={() => onLiveLoopRecModeChange?.(opt.id)}
+                aria-pressed={liveLoopRecMode === opt.id}
+                title={
+                  opt.id === 'overdub'
+                    ? 'Tapping a playing loop layers a new pass on top of it'
+                    : 'Tapping a playing loop stops it'
+                }
+                className={`px-1.5 py-0.5 rounded font-mono text-[10px] font-semibold whitespace-nowrap shrink-0 cursor-pointer transition-colors ${
+                  liveLoopRecMode === opt.id
+                    ? 'bg-red-500 text-slate-950'
+                    : 'bg-[#1a1f2b] hover:bg-[#232a3b] text-[#b4bfd3] border border-[#2a3142]'
+                }`}
+              >
+                {opt.label}
+              </button>
+            ))}
+          </div>
+          <button
+            type="button"
+            data-testid="liveloop-undo-btn"
+            onClick={() => onUndoLiveLoopOverdub?.(selectedPadId)}
+            disabled={!onUndoLiveLoopOverdub || !canUndoLiveLoopOverdub}
+            title="Undo the last overdub on the selected pad"
+            className="px-1.5 py-0.5 rounded font-mono text-[10px] font-semibold whitespace-nowrap shrink-0 cursor-pointer bg-[#1a1f2b] hover:bg-[#232a3b] text-[#b4bfd3] border border-[#2a3142] disabled:opacity-40 disabled:cursor-not-allowed"
+          >
+            Undo Ovd
+          </button>
+          <button
+            type="button"
+            data-testid="liveloop-clear-btn"
+            onClick={() => onClearLiveLoopPad?.(selectedPadId)}
+            disabled={!onClearLiveLoopPad || selectedPadConfig.triggerMode !== 'loop'}
+            title="Clear the loop on the selected pad"
+            className="px-1.5 py-0.5 rounded font-mono text-[10px] font-semibold whitespace-nowrap shrink-0 cursor-pointer bg-[#1a1f2b] hover:bg-[#232a3b] text-[#b4bfd3] border border-[#2a3142] disabled:opacity-40 disabled:cursor-not-allowed"
+          >
+            Clear Pad
+          </button>
+          <div className="flex items-center gap-1">
+            <label htmlFor="liveloop-pump" className="font-mono text-[10px] text-[#b4bfd3] whitespace-nowrap">
+              4/4 Pump
+            </label>
+            <input
+              id="liveloop-pump"
+              data-testid="liveloop-pump"
+              type="range"
+              min={0}
+              max={100}
+              step={1}
+              value={Math.round(Math.min(1, Math.max(0, sidechainPumpDepth)) * 100)}
+              onChange={(e) => onSidechainPumpDepthChange?.(Number(e.target.value) / 100)}
+              disabled={!onSidechainPumpDepthChange}
+              aria-valuetext={`${Math.round(sidechainPumpDepth * 100)}%`}
+              className="studio-slider w-16"
+            />
+            <span className="font-mono text-[10px] text-amber-300 tabular-nums w-8">
+              {Math.round(sidechainPumpDepth * 100)}%
+            </span>
+          </div>
+          <div
+            data-testid="liveloop-pump-target"
+            role="group"
+            aria-label="Pump Target"
+            className="flex items-center gap-0.5"
+            title="Which buses the 4/4 pump ducks"
+          >
+            {PUMP_TARGET_OPTIONS.map((opt) => (
+              <button
+                key={opt.id}
+                type="button"
+                onClick={() => onSidechainPumpTargetChange?.(opt.id)}
+                aria-pressed={sidechainPumpTarget === opt.id}
+                className={`px-1.5 py-0.5 rounded font-mono text-[10px] font-semibold whitespace-nowrap shrink-0 cursor-pointer transition-colors ${
+                  sidechainPumpTarget === opt.id
+                    ? 'bg-sky-400 text-slate-950'
+                    : 'bg-[#1a1f2b] hover:bg-[#232a3b] text-[#b4bfd3] border border-[#2a3142]'
+                }`}
+              >
+                {opt.label}
+              </button>
+            ))}
+          </div>
           <button
             type="button"
             data-testid="liveloop-stop-all"
@@ -872,7 +996,18 @@ export const MpcPadMatrix: React.FC<MpcPadMatrixProps> = ({
             loopState?.status ?? (loopHasAudio || (isLoopPad && !isLiveLoopMode) ? 'stopped' : 'empty');
           const loopProgress = Math.min(1, Math.max(0, loopState?.progress ?? 0));
           const showLoopVisuals = (isLiveLoopMode || isLoopPad) && isPadMode && loopStatus !== 'empty';
-          const loopBadge = showLoopVisuals ? LOOP_BADGE[loopStatus] : null;
+          const isOverdubbing = loopState?.isOverdub === true && (loopStatus === 'armed' || loopStatus === 'recording');
+          const loopBadge = showLoopVisuals
+            ? isOverdubbing
+              ? {
+                  text: 'OVD',
+                  className:
+                    loopStatus === 'recording'
+                      ? 'bg-fuchsia-600/40 text-fuchsia-100 animate-pulse'
+                      : 'bg-amber-500/30 text-amber-200 animate-pulse',
+                }
+              : LOOP_BADGE[loopStatus]
+            : null;
           const loopProgressColor = showLoopVisuals ? LOOP_PROGRESS_COLOR[loopStatus] : undefined;
           const flashKey = isPadMode ? pad.id : `${performMode}-${padIndex}`;
           const isFlashing = flashingPads.has(flashKey);
@@ -887,6 +1022,7 @@ export const MpcPadMatrix: React.FC<MpcPadMatrixProps> = ({
           const linkBadge = isPadMode && (pad.linkedPadIds?.length ?? 0) > 0 ? 'LNK' : '';
           const submixBadge = isPadMode ? (pad.submix === 'sub1' ? 'S1' : pad.submix === 'sub2' ? 'S2' : '') : '';
           const badges = [layerBadge, linkBadge, submixBadge].filter(Boolean);
+          const showFxBadge = isPadMode && (pad.fxEnabled === true || padFxScope === 'all');
           const showZones = performMode === 'drums' && (pad.zoneLayout === 'split' || pad.zoneLayout === 'quad');
 
           const rim = PAD_RIM_STYLES[pad.color];
@@ -938,6 +1074,7 @@ export const MpcPadMatrix: React.FC<MpcPadMatrixProps> = ({
                   ? `16 Levels Pad ${padIndex + 1} ${secondaryLabel}`
                   : `Chord Pad ${padIndex + 1} ${primaryLabel}`;
 
+          const hasThumbnail = isSafeThumbnailDataUrl(pad.thumbnailDataUrl);
           return (
             <button
               key={`${activeBank}-${padIndex}`}
@@ -992,6 +1129,8 @@ export const MpcPadMatrix: React.FC<MpcPadMatrixProps> = ({
               onPointerLeave={() => releasePad(padIndex)}
               onPointerCancel={() => releasePad(padIndex)}
               className={`relative h-[68px] sm:h-[74px] rounded-md border-2 p-2 flex flex-col justify-between text-left transition-all duration-75 select-none cursor-pointer focus-visible:outline-2 focus-visible:outline-amber-400 ${
+                hasThumbnail ? 'isolate overflow-hidden' : ''
+              } ${
                 isFlashing
                   ? `${rim.active} scale-[0.97]`
                   : showLoopVisuals && (isLiveLoopMode || loopStatus !== 'stopped')
@@ -1011,6 +1150,16 @@ export const MpcPadMatrix: React.FC<MpcPadMatrixProps> = ({
                 pad.muted && performMode === 'drums' ? 'opacity-45' : ''
               }`}
             >
+              {hasThumbnail && (
+                <img
+                  src={pad.thumbnailDataUrl}
+                  alt=""
+                  aria-hidden="true"
+                  draggable={false}
+                  data-testid="pad-thumbnail"
+                  className="pointer-events-none absolute inset-0 -z-10 h-full w-full object-cover opacity-25"
+                />
+              )}
               {loopProgressColor && (
                 <span
                   aria-hidden="true"
@@ -1075,7 +1224,7 @@ export const MpcPadMatrix: React.FC<MpcPadMatrixProps> = ({
                 <div className="text-[11px] font-semibold text-[#eef2f9] leading-tight truncate">
                   {primaryLabel}
                 </div>
-                {(secondaryLabel || rootNoteBadge || badges.length > 0) && (
+                {(secondaryLabel || rootNoteBadge || badges.length > 0 || showFxBadge) && (
                   <div className="flex items-center gap-1.5 min-w-0 overflow-hidden whitespace-nowrap font-mono text-[10px] leading-tight mt-0.5">
                     {rootNoteBadge && (
                       <span
@@ -1088,6 +1237,15 @@ export const MpcPadMatrix: React.FC<MpcPadMatrixProps> = ({
                     )}
                     {secondaryLabel && (
                       <span className="min-w-0 truncate text-amber-300/90">{secondaryLabel}</span>
+                    )}
+                    {showFxBadge && (
+                      <span
+                        data-testid="pad-fx-badge"
+                        title="Routed through Pad FX"
+                        className="shrink-0 rounded-sm bg-sky-500/20 px-1 text-[9px] font-bold leading-[13px] text-sky-200/90"
+                      >
+                        FX
+                      </span>
                     )}
                     {badges.map((b) => (
                       <span

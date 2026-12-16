@@ -108,6 +108,12 @@ export interface TimelineTrack {
   gain: number;
   /** Stereo pan (-1..1, 0 = center). */
   pan: number;
+  /** 3-band EQ low shelf gain @ 120 Hz in dB (-12..+12, undefined/0 = flat). */
+  eqLowDb?: number;
+  /** 3-band EQ mid peaking gain @ 1 kHz (Q 1.0) in dB (-12..+12, undefined/0 = flat). */
+  eqMidDb?: number;
+  /** 3-band EQ high shelf gain @ 8 kHz in dB (-12..+12, undefined/0 = flat). */
+  eqHighDb?: number;
   /** Reverb aux send (0..1). */
   reverbSend: number;
   /** Delay aux send (0..1). */

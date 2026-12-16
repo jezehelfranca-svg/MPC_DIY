@@ -49,6 +49,7 @@ import {
 } from './padLayers';
 import type { TimelineSession } from './timeline/model';
 import { sanitizeTrackOutputRoute } from './audioRouting';
+import { isSafeThumbnailDataUrl } from './ai/multimodal';
 import { collectReferencedTimelineAudioIds } from './timeline/audioTracks';
 import {
   normalizeTempoMap,
@@ -58,6 +59,15 @@ import {
 } from './timeline/musicalTiming';
 import type { AutomationLane } from './automation';
 import type { HarmonyNoteClip } from './harmony/sceneBridge';
+import {
+  MAX_FX_PLUGIN_SOURCE_BYTES,
+  type MpcFxPluginState,
+  type PadFxScope,
+  type StoredCommunityFxPlugin,
+} from './fx/types';
+
+const MAX_COMMUNITY_FX_PLUGINS = 16;
+const MAX_FX_STATE_PARAMS = 64;
 
 const LAUNCH_QUANTIZE_VALUES: readonly SceneLaunchQuantize[] = [
   'immediate',
@@ -119,6 +129,12 @@ export interface MpcProjectV1 {
   activeProgramId?: string;
   /** Epic 5: submix bus levels (Sub 1 / Sub 2). */
   submixMix?: SubmixMix;
+  /** Pad FX: which pads feed the Pad FX insert (default 'selected'). */
+  padFxScope?: PadFxScope;
+  /** Pad FX: the active plugin's id, bypass and parameter values (null = none loaded). */
+  activePadFx?: MpcFxPluginState | null;
+  /** Pad FX: user-imported plugins (source only; descriptors are re-derived on load). */
+  communityFxPlugins?: StoredCommunityFxPlugin[];
 }
 
 /** Submix bus levels persisted with a project. */
@@ -168,6 +184,9 @@ export interface ProjectSnapshot {
    */
   programAudio?: Record<string, DecodedAudio>;
   submixMix?: SubmixMix;
+  padFxScope?: PadFxScope;
+  activePadFx?: MpcFxPluginState | null;
+  communityFxPlugins?: StoredCommunityFxPlugin[];
 }
 
 export function projectRequiresV2(
@@ -353,6 +372,58 @@ function collectProgramAudioRefs(
   return refsBySlot;
 }
 
+const PAD_FX_SCOPES: readonly PadFxScope[] = ['all', 'selected'];
+
+function sanitizeMpcFxPluginState(v: unknown): MpcFxPluginState | null {
+  if (!isObject(v) || typeof v.pluginId !== 'string' || v.pluginId === '') return null;
+  const params: Record<string, number> = {};
+  if (isObject(v.params)) {
+    let count = 0;
+    for (const [key, value] of Object.entries(v.params)) {
+      if (count >= MAX_FX_STATE_PARAMS) break;
+      if (key === '__proto__' || key.length === 0 || key.length > 64) continue;
+      if (typeof value !== 'number' || !Number.isFinite(value)) continue;
+      params[key] = value;
+      count++;
+    }
+  }
+  return { pluginId: v.pluginId.slice(0, 120), bypass: bool(v.bypass, false), params };
+}
+
+function sanitizeStoredCommunityFxPlugins(v: unknown, warnings: string[]): StoredCommunityFxPlugin[] {
+  if (v === undefined) return [];
+  if (!Array.isArray(v)) {
+    warnings.push('communityFxPlugins is not an array; ignored.');
+    return [];
+  }
+  const out: StoredCommunityFxPlugin[] = [];
+  const seen = new Set<string>();
+  for (const item of v) {
+    if (out.length >= MAX_COMMUNITY_FX_PLUGINS) {
+      warnings.push(`communityFxPlugins capped at ${MAX_COMMUNITY_FX_PLUGINS}.`);
+      break;
+    }
+    if (!isObject(item) || typeof item.id !== 'string' || item.id === '' || typeof item.sourceCode !== 'string') {
+      warnings.push('communityFxPlugins entry malformed; dropped.');
+      continue;
+    }
+    if (item.sourceCode.length === 0 || item.sourceCode.length > MAX_FX_PLUGIN_SOURCE_BYTES) {
+      warnings.push(`communityFxPlugins "${item.id.slice(0, 40)}": source empty or over 512 KB; dropped.`);
+      continue;
+    }
+    const id = item.id.slice(0, 120);
+    if (seen.has(id)) continue;
+    seen.add(id);
+    out.push({
+      id,
+      name: str(item.name, id, 80) || id,
+      author: str(item.author, 'Community', 80) || 'Community',
+      sourceCode: item.sourceCode,
+    });
+  }
+  return out;
+}
+
 function sanitizeSubmixMix(v: unknown): SubmixMix | undefined {
   if (!isObject(v)) return undefined;
   return {
@@ -441,6 +512,12 @@ export function serializeProject(input: ProjectSnapshot, options: SerializeOptio
   if (input.submixMix) {
     const mix = sanitizeSubmixMix(input.submixMix);
     if (mix) doc.submixMix = mix;
+  }
+  if (input.padFxScope !== undefined) doc.padFxScope = oneOf(input.padFxScope, PAD_FX_SCOPES, 'selected');
+  if (input.activePadFx !== undefined) doc.activePadFx = sanitizeMpcFxPluginState(input.activePadFx);
+  if (Array.isArray(input.communityFxPlugins) && input.communityFxPlugins.length > 0) {
+    const communityFxPlugins = sanitizeStoredCommunityFxPlugins(input.communityFxPlugins, []);
+    if (communityFxPlugins.length > 0) doc.communityFxPlugins = communityFxPlugins;
   }
   return doc;
 }
@@ -558,6 +635,11 @@ function sanitizePad(saved: Raw, base: PadConfig, validPadIds: ReadonlySet<strin
     solo: bool(saved.solo, base.solo),
   };
   if (saved.hasCustomSample === true) pad.hasCustomSample = true;
+  if (saved.fxEnabled === true) pad.fxEnabled = true; // anything else stays undefined (off)
+  if (saved.thumbnailDataUrl !== undefined && saved.thumbnailDataUrl !== null && saved.thumbnailDataUrl !== '') {
+    if (isSafeThumbnailDataUrl(saved.thumbnailDataUrl)) pad.thumbnailDataUrl = saved.thumbnailDataUrl;
+    else warnings.push(`pad ${base.id}: invalid or oversized thumbnail; removed.`);
+  }
   if (typeof saved.sourcePadId === 'string' && saved.sourcePadId) pad.sourcePadId = saved.sourcePadId.slice(0, 16);
   if (saved.release !== undefined) {
     const release = num(saved.release, 0, 5, NaN);
@@ -1159,6 +1241,17 @@ export function deserializeProject(raw: unknown, options: DeserializeOptions = {
       if (trk.routeRemoveFromMain !== undefined) {
         trk.routeRemoveFromMain = trk.routeRemoveFromMain === true;
       }
+      for (const eqKey of ['eqLowDb', 'eqMidDb', 'eqHighDb'] as const) {
+        const rawEq: unknown = (trk as unknown as Raw)[eqKey];
+        if (rawEq === undefined) continue;
+        const eq = optionalNum(rawEq, -12, 12);
+        if (eq === undefined) {
+          warnings.push(`track "${str(trk.name, trk.id, 60)}": invalid ${eqKey}; reset to flat.`);
+          delete trk[eqKey];
+        } else {
+          trk[eqKey] = eq;
+        }
+      }
       if (typeof trk.latencyOffsetMs === 'number') {
         trk.latencyOffsetMs = Math.max(0, Math.min(250, Math.round(trk.latencyOffsetMs)));
       }
@@ -1282,6 +1375,9 @@ export function deserializeProject(raw: unknown, options: DeserializeOptions = {
   }
   if (raw.submixMix !== undefined && !isObject(raw.submixMix)) warnings.push('submixMix malformed; ignored.');
   const submixMix = sanitizeSubmixMix(raw.submixMix);
+  const padFxScope = oneOf(raw.padFxScope, PAD_FX_SCOPES, 'selected');
+  const activePadFx = sanitizeMpcFxPluginState(raw.activePadFx);
+  const communityFxPlugins = sanitizeStoredCommunityFxPlugins(raw.communityFxPlugins, warnings);
   const resolvedVersion: 1 | 2 =
     version === 2 || flowArrangement || takes || timelineSession || (automationLanes && automationLanes.length > 0)
       ? 2
@@ -1309,6 +1405,9 @@ export function deserializeProject(raw: unknown, options: DeserializeOptions = {
       ...(automationLanes && automationLanes.length > 0 ? { automationLanes } : {}),
       ...(drumPrograms ? { drumPrograms, activeProgramId } : {}),
       ...(submixMix ? { submixMix } : {}),
+      padFxScope,
+      ...(activePadFx ? { activePadFx } : {}),
+      ...(communityFxPlugins.length > 0 ? { communityFxPlugins } : {}),
     },
   };
 }

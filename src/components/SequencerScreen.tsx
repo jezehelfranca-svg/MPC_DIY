@@ -166,6 +166,8 @@ interface SequencerScreenProps {
   onFreezeTakeLoop?: (trackId: string, takeId: string) => void;
   onRedetectTakeTransients?: (trackId: string, takeId: string, sensitivity: number) => void;
   onBounceTrackToChop?: (trackId: string) => void;
+  /** Epic 4: extract MIDI (Gemini AI / local DSP) from an audio track's take lane. */
+  onExtractTrackMidi?: (trackId: string, takeId?: string) => void;
 }
 
 const STEP_COLOR: Record<PadAccentColor, string> = {
@@ -288,6 +290,7 @@ export const SequencerScreen: React.FC<SequencerScreenProps> = ({
   onFreezeTakeLoop,
   onRedetectTakeTransients,
   onBounceTrackToChop,
+  onExtractTrackMidi,
 }) => {
   const [subView, setSubView] = useState<'grid' | 'playlist' | 'song' | 'scenes' | 'flow' | 'timeline'>('grid');
   const [viewedBar, setViewedBar] = useState<number>(0);
@@ -730,6 +733,7 @@ export const SequencerScreen: React.FC<SequencerScreenProps> = ({
           onFreezeTakeLoop={onFreezeTakeLoop}
           onRedetectTakeTransients={onRedetectTakeTransients}
           onBounceTrackToChop={onBounceTrackToChop}
+          onExtractTrackMidi={onExtractTrackMidi}
         />
       ) : subView === 'flow' ? (
         <SongFlowView

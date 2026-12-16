@@ -37,6 +37,13 @@ import type { ArrangeSlot } from './engine/chop/arrangement';
 import { MpcKeybed, type KeybedTarget } from './components/MpcKeybed';
 import { mpcAudio, type PadBufferSnapshot } from './engine/audioEngine';
 import {
+  BUILTIN_FX_PLUGINS,
+  getPluginDefaultParams,
+  mapKnobCcToPluginParam,
+  registerCommunityPluginFromSource,
+} from './engine/fx/pluginRegistry';
+import { MAX_COMMUNITY_FX_PLUGINS, type MpcFxPlugin, type PadFxScope } from './engine/fx/types';
+import {
   barDurationSec,
   computeBarProgress,
   computeExactLoopFrames,
@@ -47,7 +54,17 @@ import {
   type LiveLoopLengthBars,
   type LiveLoopPadState,
   type LiveLoopPadStatus,
+  type LiveLoopRecMode,
 } from './engine/liveLoop';
+import {
+  assignQuickPatchSlot,
+  getDefaultQuickPatchSlots,
+  loadQuickPatchSlots,
+  resetQuickPatchSlots,
+  saveQuickPatchSlots,
+  type QuickPatchSlot,
+} from './engine/quickPatches';
+import type { SidechainPumpTarget } from './engine/sidechainPump';
 import { isValidAudioOutputMode, type AudioOutputMode } from './engine/audioRouting';
 import { PerformFxStrip } from './components/PerformFxStrip';
 import { EMPTY_PERFORM_FX, PERFORM_FX, type PerformFxId, type PerformFxValues } from './engine/performFx';
@@ -132,6 +149,7 @@ import {
   buildLiveRecordingFilename,
   renderSynthNoteToBuffer,
   renderTimelineTrackToAudioSample,
+  type PadFxExportOptions,
 } from './engine/wavExporter';
 import {
   bulkUpdatePads,
@@ -172,6 +190,7 @@ import {
   detectTransients,
   freezeTakeLoopAudio,
   pauseTimelineCursor,
+  recomputeTotalTicks,
   recordMidiOverdubEvent,
   renderLoopEditPcm,
   resolveEffectiveTrackMixMap,
@@ -232,6 +251,19 @@ import {
 } from './engine/flow';
 import { detectSampleRootNote } from './engine/pitchDetect';
 import { getPreviewPadBuffer } from './engine/sampleFactory';
+import { VideoToKitModal, type VideoToKitApplyOptions } from './components/VideoToKitModal';
+import {
+  MAX_MIX_TRACKS,
+  analyzeMixLocally,
+  buildTimelineTrackFromExtractedMidi,
+  extractMidiLocally,
+  isSafeThumbnailDataUrl,
+  sanitizeAudioToMidiResult,
+  sanitizeMixAssistResult,
+  type AudioToMidiResult,
+  type MixAssistResult,
+  type MixAssistTrackInfo,
+} from './engine/ai/multimodal';
 import type { ProjectSaveStatus } from './components/TransportBar';
 import {
   clearProjectStorage,
@@ -370,6 +402,14 @@ function collectInactiveProgramAudio(
     return Object.keys(refs).length > 0 ? { ...rest, padAudioRefs: refs } : rest;
   });
   return { drumPrograms, programAudio };
+}
+
+/** Pad FX baked into a WAV export: only when a plugin is loaded and not bypassed. */
+function buildPadFxExportOptions(plugins: readonly MpcFxPlugin[]): PadFxExportOptions | undefined {
+  const state = mpcAudio.getPadFxState();
+  if (!state || state.bypass) return undefined;
+  const plugin = plugins.find((p) => p.id === state.pluginId);
+  return plugin ? { plugin, state, scope: mpcAudio.getPadFxScope() } : undefined;
 }
 
 /** Latest live project state (without audio, which is read from the engine on demand). */
@@ -568,8 +608,66 @@ function syncTrackMixToAudio(
         ...m,
         outputRoute: t?.outputRoute,
         routeRemoveFromMain: t?.routeRemoveFromMain,
+        eqLowDb: t?.eqLowDb,
+        eqMidDb: t?.eqMidDb,
+        eqHighDb: t?.eqHighDb,
       };
     })
+  );
+}
+
+/** Raw channel data of an AudioBuffer (views, not copies). */
+function audioBufferChannels(buffer: AudioBuffer): Float32Array[] {
+  return Array.from({ length: buffer.numberOfChannels }, (_, c) => buffer.getChannelData(c));
+}
+
+/** Averages every channel into one mono Float32Array (a single channel is returned as-is). */
+function channelsToMono(channels: Float32Array[]): Float32Array {
+  if (channels.length === 1) return channels[0];
+  const length = channels.reduce((m, ch) => Math.max(m, ch.length), 0);
+  const mono = new Float32Array(length);
+  for (const ch of channels) for (let i = 0; i < ch.length; i++) mono[i] += ch[i] / channels.length;
+  return mono;
+}
+
+function bytesToBase64(bytes: Uint8Array): string {
+  let binary = '';
+  const chunk = 0x8000;
+  for (let i = 0; i < bytes.length; i += chunk) {
+    binary += String.fromCharCode(...bytes.subarray(i, i + chunk));
+  }
+  return window.btoa(binary);
+}
+
+/** POSTs JSON to an AI route. Resolves `null` on any network/HTTP failure so callers can fall back locally. */
+async function postAiJson(url: string, body: unknown, timeoutMs = 90_000): Promise<unknown | null> {
+  const controller = new AbortController();
+  const timer = window.setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    const res = await fetch(url, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+      signal: controller.signal,
+    });
+    if (!res.ok) return null;
+    return (await res.json()) as unknown;
+  } catch {
+    return null;
+  } finally {
+    window.clearTimeout(timer);
+  }
+}
+
+/** Per-track mix values (gain, pan, 3-band EQ) from an AI Mix Coach result, keyed by track id. */
+function mixCoachRecommendationValues(
+  result: MixAssistResult
+): Map<string, Pick<TimelineTrack, 'gain' | 'pan' | 'eqLowDb' | 'eqMidDb' | 'eqHighDb'>> {
+  return new Map(
+    result.tracks.map((r) => [
+      r.trackId,
+      { gain: r.gain, pan: r.pan, eqLowDb: r.eqLowDb, eqMidDb: r.eqMidDb, eqHighDb: r.eqHighDb },
+    ])
   );
 }
 
@@ -778,6 +876,15 @@ export default function App() {
   const liveLoopTokenCounterRef = useRef(0);
   const liveLoopDeadlineTimersRef = useRef<Map<string, number>>(new Map());
   const liveLoopTapRef = useRef<(pad: PadConfig, toggleOnly?: boolean, shiftKey?: boolean) => void>(() => {});
+  // Live Loop Pro: overdub mode, single-level undo buffers and the 4/4 sidechain pump
+  const [liveLoopRecMode, setLiveLoopRecMode] = useState<LiveLoopRecMode>('replace');
+  /** Buffer each pad had before its last overdub (single-level undo). */
+  const liveLoopUndoBuffersRef = useRef<Map<string, AudioBuffer>>(new Map());
+  /** Reactive mirror of `liveLoopUndoBuffersRef` keys, so the Undo button can enable / disable. */
+  const [liveLoopUndoPadIds, setLiveLoopUndoPadIds] = useState<Set<string>>(() => new Set());
+  const [sidechainPumpDepth, setSidechainPumpDepth] = useState(0);
+  const [sidechainPumpTarget, setSidechainPumpTarget] = useState<SidechainPumpTarget>('loops');
+  const [quickPatchSlots, setQuickPatchSlots] = useState<QuickPatchSlot[]>(() => loadQuickPatchSlots());
   const [isFlipPlaying, setIsFlipPlaying] = useState(false);
   const [playingFlipSlotIndex, setPlayingFlipSlotIndex] = useState(-1);
   const [isBouncingFlip, setIsBouncingFlip] = useState(false);
@@ -1017,6 +1124,11 @@ export default function App() {
       liveLoopLockedBpmRef.current.clear();
       mpcAudio.cancelLiveLoopCapture();
       mpcAudio.stopAllLoopingPads();
+      if (banks) {
+        // New Project / program switch: the old pads' pre-overdub buffers no longer apply
+        liveLoopUndoBuffersRef.current.clear();
+        setLiveLoopUndoPadIds((cur) => (cur.size === 0 ? cur : new Set()));
+      }
       const prev = liveLoopStatesRef.current;
       const source = banks ?? padBanksRef.current;
       const next: Record<string, LiveLoopPadState> = {};
@@ -1048,6 +1160,225 @@ export default function App() {
   }, [padBanks, selectedPadId]);
   const mutedPadCount = useMemo(() => countMutedPads(padBanks), [padBanks]);
   const allPadsFlat = useMemo(() => PAD_BANK_IDS.flatMap((b) => padBanks[b]), [padBanks]);
+
+  // ---- Pad FX (selective per-pad plugin insert) ----
+  const [padFxScope, setPadFxScope] = useState<PadFxScope>('selected');
+  const [communityFxPlugins, setCommunityFxPlugins] = useState<MpcFxPlugin[]>([]);
+  const [activePadFxPluginId, setActivePadFxPluginId] = useState<string | null>(null);
+  const [padFxBypass, setPadFxBypass] = useState(false);
+  const [padFxParams, setPadFxParams] = useState<Record<string, number>>({});
+  const [padFxError, setPadFxError] = useState<string | null>(null);
+  const padFxPlugins = useMemo<MpcFxPlugin[]>(
+    () => [...BUILTIN_FX_PLUGINS, ...communityFxPlugins],
+    [communityFxPlugins]
+  );
+  const padFxPluginsRef = useRef(padFxPlugins);
+  padFxPluginsRef.current = padFxPlugins;
+  const padFxScopeRef = useRef(padFxScope);
+  padFxScopeRef.current = padFxScope;
+  // Latest UI bypass / params: re-applied after an async plugin load so tweaks made mid-load are never lost.
+  const padFxBypassRef = useRef(padFxBypass);
+  padFxBypassRef.current = padFxBypass;
+  const padFxParamsRef = useRef(padFxParams);
+  padFxParamsRef.current = padFxParams;
+  /** Monotonic token: only the latest `loadPadFxPlugin` call may apply its post-load state. */
+  const padFxLoadTokenRef = useRef(0);
+  const activePadFxStateRef = useRef<{ pluginId: string; bypass: boolean; params: Record<string, number> } | null>(null);
+  activePadFxStateRef.current = activePadFxPluginId
+    ? { pluginId: activePadFxPluginId, bypass: padFxBypass, params: padFxParams }
+    : null;
+  /** Original (pre-rewrite) community plugin sources, so a project stores/reloads the same ids. */
+  const communityFxSourcesRef = useRef<Map<string, string>>(new Map());
+  const padFxPickupModeRef = useRef<'immediate' | 'pickup'>('immediate');
+  const padFxNoticeAtRef = useRef(0);
+  const padFxFxEnabledCount = useMemo(() => allPadsFlat.filter((p) => p.fxEnabled === true).length, [allPadsFlat]);
+
+  /** Mirrors the engine's active plugin into React state (after a failed load or a plugin crash). */
+  const syncPadFxFromEngine = useCallback(() => {
+    const state = mpcAudio.getPadFxState();
+    setActivePadFxPluginId(state ? state.pluginId : null);
+    setPadFxParams(state ? state.params : {});
+    setPadFxBypass(state ? state.bypass : false);
+  }, []);
+
+  useEffect(() => {
+    mpcAudio.setPadFxErrorHandler((reason) => {
+      setPadFxError(reason);
+      syncPadFxFromEngine();
+    });
+    return () => mpcAudio.setPadFxErrorHandler(null);
+  }, [syncPadFxFromEngine]);
+
+  const handlePadFxScopeChange = useCallback((scope: PadFxScope) => {
+    setPadFxScope(scope);
+    mpcAudio.setPadFxScope(scope);
+  }, []);
+
+  const handlePadFxBypassChange = useCallback((bypass: boolean) => {
+    padFxBypassRef.current = bypass; // synchronous: a load finishing before the next render still sees it
+    setPadFxBypass(bypass);
+    mpcAudio.setPadFxBypass(bypass);
+  }, []);
+
+  const handlePadFxParamChange = useCallback((paramId: string, value: number) => {
+    padFxParamsRef.current = { ...padFxParamsRef.current, [paramId]: value };
+    setPadFxParams((prev) => ({ ...prev, [paramId]: value }));
+    mpcAudio.setPadFxParam(paramId, value);
+  }, []);
+
+  /** Drops soft-takeover locks of every Pad FX knob (`padfx:*`), e.g. after the plugin or project changed. */
+  const clearPadFxPickupState = useCallback(() => {
+    const slots = knobPickupRef.current.slots;
+    if (!Object.keys(slots).some((key) => key.startsWith('padfx:'))) return;
+    const next = { ...slots };
+    for (const key of Object.keys(next)) if (key.startsWith('padfx:')) delete next[key];
+    knobPickupRef.current = { ...knobPickupRef.current, slots: next };
+  }, []);
+
+  // A different plugin has different parameters behind each knob: never carry pickup locks across.
+  useEffect(() => {
+    clearPadFxPickupState();
+  }, [activePadFxPluginId, clearPadFxPickupState]);
+
+  /** Loads `plugin` (null = dry) into the engine and mirrors it in state; a failed load keeps the previous plugin. */
+  const loadPadFxPlugin = useCallback(
+    async (plugin: MpcFxPlugin | null, params?: Record<string, number>, bypass = false) => {
+      const token = ++padFxLoadTokenRef.current;
+      setPadFxError(null);
+      if (!plugin) {
+        padFxBypassRef.current = false;
+        padFxParamsRef.current = {};
+        setActivePadFxPluginId(null);
+        setPadFxParams({});
+        setPadFxBypass(false);
+        await mpcAudio.loadPadFxPlugin(null);
+        return;
+      }
+      const merged = { ...getPluginDefaultParams(plugin), ...(params ?? {}) };
+      padFxBypassRef.current = bypass;
+      padFxParamsRef.current = merged;
+      setActivePadFxPluginId(plugin.id);
+      setPadFxParams(merged);
+      setPadFxBypass(bypass);
+      const result = await mpcAudio.loadPadFxPlugin(plugin, merged, bypass);
+      if (token !== padFxLoadTokenRef.current) return; // a newer load owns the state now
+      if (!result.ok) {
+        if (/superseded/i.test(result.reason ?? '')) return;
+        setPadFxError(result.reason ?? 'Pad FX plugin failed to load.');
+        syncPadFxFromEngine();
+        return;
+      }
+      // Re-apply the latest UI state: bypass / slider tweaks made while the module was loading must win.
+      mpcAudio.setPadFxBypass(padFxBypassRef.current);
+      for (const [paramId, value] of Object.entries(padFxParamsRef.current)) {
+        mpcAudio.setPadFxParam(paramId, value);
+      }
+    },
+    [syncPadFxFromEngine]
+  );
+
+  const handlePadFxPluginChange = useCallback(
+    (pluginId: string | null) => {
+      const plugin = pluginId ? (padFxPluginsRef.current.find((p) => p.id === pluginId) ?? null) : null;
+      void loadPadFxPlugin(plugin);
+    },
+    [loadPadFxPlugin]
+  );
+
+  const handleImportCommunityFxPlugin = useCallback(
+    async (file: File) => {
+      try {
+        const source = await file.text();
+        const result = registerCommunityPluginFromSource(file.name, source);
+        if (!result.ok) {
+          setPadFxError(`Could not import ${file.name}: ${result.reason}`);
+          return;
+        }
+        const plugin = result.plugin;
+        // Projects persist at most MAX_COMMUNITY_FX_PLUGINS: refuse here instead of silently dropping on save.
+        const communityCount = padFxPluginsRef.current.filter((p) => !p.builtIn).length;
+        const replacing = padFxPluginsRef.current.some((p) => !p.builtIn && p.id === plugin.id);
+        if (!replacing && communityCount >= MAX_COMMUNITY_FX_PLUGINS) {
+          setPadFxError(
+            `Could not import ${file.name}: the limit of ${MAX_COMMUNITY_FX_PLUGINS} community plugins is reached.`
+          );
+          return;
+        }
+        communityFxSourcesRef.current.set(plugin.id, source);
+        setCommunityFxPlugins((prev) => [...prev.filter((p) => p.id !== plugin.id), plugin]);
+        padFxPluginsRef.current = [...padFxPluginsRef.current.filter((p) => p.id !== plugin.id), plugin];
+        await loadPadFxPlugin(plugin);
+      } catch (err) {
+        setPadFxError(`Could not import ${file.name}: ${err instanceof Error ? err.message : String(err)}`);
+      }
+    },
+    [loadPadFxPlugin]
+  );
+
+  /** Restores scope, community plugins and the active plugin from a project (also resets them for New Project). */
+  const restorePadFxFromProject = useCallback(
+    (project: MpcProjectV1) => {
+      clearPadFxPickupState();
+      const scope: PadFxScope = project.padFxScope === 'all' ? 'all' : 'selected';
+      setPadFxScope(scope);
+      mpcAudio.setPadFxScope(scope);
+      const restored: MpcFxPlugin[] = [];
+      const idMap = new Map<string, string>();
+      const sources = new Map<string, string>();
+      for (const stored of project.communityFxPlugins ?? []) {
+        const result = registerCommunityPluginFromSource(stored.name, stored.sourceCode);
+        if (!result.ok) {
+          console.warn('[pad fx] community plugin skipped:', stored.name, result.reason);
+          continue;
+        }
+        restored.push(result.plugin);
+        idMap.set(stored.id, result.plugin.id);
+        sources.set(result.plugin.id, stored.sourceCode);
+      }
+      communityFxSourcesRef.current = sources;
+      setCommunityFxPlugins(restored);
+      const saved = project.activePadFx;
+      const wantedId = saved ? (idMap.get(saved.pluginId) ?? saved.pluginId) : null;
+      const plugin = wantedId ? ([...BUILTIN_FX_PLUGINS, ...restored].find((p) => p.id === wantedId) ?? null) : null;
+      void loadPadFxPlugin(plugin, plugin ? saved?.params : undefined, plugin ? (saved?.bypass ?? false) : false);
+    },
+    [loadPadFxPlugin, clearPadFxPickupState]
+  );
+
+  /** K1..K8 (CC20..27) while the controller targets the Pad FX plugin: soft-takeover per parameter. */
+  const handlePadFxKnob = (knobIndex: number, norm: number) => {
+    const state = activePadFxStateRef.current;
+    const plugin = state ? padFxPluginsRef.current.find((p) => p.id === state.pluginId) : undefined;
+    if (!state || !plugin) {
+      const now = Date.now();
+      if (now - padFxNoticeAtRef.current > 2500) {
+        padFxNoticeAtRef.current = now;
+        notify('No Pad FX plugin loaded. Pick one in the Sampler → Edit tab.', 'info');
+      }
+      return;
+    }
+    const target = mapKnobCcToPluginParam(plugin, knobIndex, false, norm);
+    if (!target) return;
+    if (target.kind === 'bypass') {
+      if (target.bypass !== state.bypass) handlePadFxBypassChange(target.bypass);
+      return;
+    }
+    const { descriptor } = target;
+    if (descriptor.id.startsWith('__unused')) return;
+    const range = Math.max(0.0001, descriptor.max - descriptor.min);
+    const current = state.params[descriptor.id] ?? descriptor.defaultValue;
+    const res = processKnobPickup({
+      state: knobPickupRef.current,
+      paramId: `padfx:${plugin.id}:k${knobIndex}:${descriptor.id}`,
+      physicalNorm: norm,
+      storedNorm: (current - descriptor.min) / range,
+      mode: padFxPickupModeRef.current,
+    });
+    knobPickupRef.current = res.nextState;
+    if (res.applied) handlePadFxParamChange(descriptor.id, target.value);
+  };
+  const handlePadFxKnobRef = useRef(handlePadFxKnob);
+  handlePadFxKnobRef.current = handlePadFxKnob;
 
   const activeSequenceId = sequences[activeSeqIndex]?.id;
   useEffect(() => {
@@ -2696,6 +3027,7 @@ export default function App() {
         getLivePadBuffer: (padId) => mpcAudio.getPadBuffer(padId),
         performFx: mpcAudio.getPerformFx(),
         submixMix: submixMixRef.current,
+        padFx: buildPadFxExportOptions(padFxPluginsRef.current),
       });
 
       const url = URL.createObjectURL(result.blob);
@@ -2847,6 +3179,7 @@ export default function App() {
         getLivePadBuffer: (padId) => mpcAudio.getPadBuffer(padId),
         performFx: mpcAudio.getPerformFx(),
         submixMix: submixMixRef.current,
+        padFx: buildPadFxExportOptions(padFxPluginsRef.current),
       });
 
       const url = URL.createObjectURL(result.blob);
@@ -3562,6 +3895,7 @@ export default function App() {
         getLivePadBuffer: (padId) => mpcAudio.getPadBuffer(padId),
         performFx: mpcAudio.getPerformFx(),
         submixMix: submixMixRef.current,
+        padFx: buildPadFxExportOptions(padFxPluginsRef.current),
       });
       downloadBlob(result.blob, result.filename);
       notify(
@@ -3601,6 +3935,7 @@ export default function App() {
           getLivePadBuffer: (padId) => mpcAudio.getPadBuffer(padId),
           performFx: mpcAudio.getPerformFx(),
           submixMix: submixMixRef.current,
+          padFx: buildPadFxExportOptions(padFxPluginsRef.current),
         });
         downloadBlob(result.blob, result.filename);
         notify(
@@ -4883,6 +5218,20 @@ export default function App() {
       timelineSession: timelineSessionRef.current ?? undefined,
       automationLanes: automationLanesRef.current.length > 0 ? automationLanesRef.current : undefined,
       submixMix: { ...submixMixRef.current },
+      padFxScope: padFxScopeRef.current,
+      ...(activePadFxStateRef.current ? { activePadFx: { ...activePadFxStateRef.current } } : {}),
+      ...(padFxPluginsRef.current.some((p) => !p.builtIn)
+        ? {
+            communityFxPlugins: padFxPluginsRef.current
+              .filter((p) => !p.builtIn)
+              .map((p) => ({
+                id: p.id,
+                name: p.name,
+                author: p.author,
+                sourceCode: communityFxSourcesRef.current.get(p.id) ?? p.sourceCode,
+              })),
+          }
+        : {}),
       // A lone, unrenamed program is just the pad banks: only store programs once they carry information
       ...(drumProgramsRef.current.length > 1 || drumProgramsRef.current[0]?.name !== 'Program 1'
         ? {
@@ -5058,9 +5407,10 @@ export default function App() {
       setAutomationLanes(project.automationLanes ?? []);
       playbackSourceRef.current = project.flowArrangement?.enabled ? 'flow' : 'pattern';
       setPlaybackSource(project.flowArrangement?.enabled ? 'flow' : 'pattern');
+      restorePadFxFromProject(project);
       setBufferRevision((r) => r + 1);
     },
-    [haltAllPlayback, resetLiveLoops]
+    [haltAllPlayback, resetLiveLoops, restorePadFxFromProject]
   );
 
   const handleLoadNightLine = useCallback(() => {
@@ -5265,6 +5615,11 @@ export default function App() {
     sub2Volume,
     sub1Muted,
     sub2Muted,
+    padFxScope,
+    activePadFxPluginId,
+    padFxBypass,
+    padFxParams,
+    communityFxPlugins,
   ]);
 
   // Flush a pending autosave when the tab hides or something throws
@@ -5326,9 +5681,28 @@ export default function App() {
           notify(`Could not load ${file.name}: ${parsed.error}`, 'error');
           return;
         }
-        const audio = decodeProjectAudio(parsed.project);
+        let project = parsed.project;
+        const incomingPlugins = project.communityFxPlugins ?? [];
+        if (incomingPlugins.length > 0) {
+          const names = incomingPlugins.map((p) => `• ${p.name} (by ${p.author})`).join('\n');
+          const trusted = window.confirm(
+            `"${file.name}" contains ${incomingPlugins.length} community Pad FX plugin${incomingPlugins.length === 1 ? '' : 's'} ` +
+              `(JavaScript that will run in the audio engine):\n\n${names}\n\n` +
+              'Only load plugins from sources you trust. OK = load them, Cancel = load the project without them.'
+          );
+          if (!trusted) {
+            const droppedIds = new Set(incomingPlugins.map((p) => p.id));
+            const { communityFxPlugins: _dropped, ...rest } = project;
+            project = {
+              ...rest,
+              activePadFx: project.activePadFx && droppedIds.has(project.activePadFx.pluginId) ? null : project.activePadFx,
+            };
+            notify('Loaded the project without its community Pad FX plugins.', 'info');
+          }
+        }
+        const audio = decodeProjectAudio(project);
         projectEpochRef.current += 1;
-        applyProject(parsed.project, audio);
+        applyProject(project, audio);
         resetHistory();
         const warn = parsed.warnings.length;
         if (warn > 0) console.warn('[load]', parsed.warnings);
@@ -5493,6 +5867,49 @@ export default function App() {
   );
 
   // -------------------------
+  // QUICK PATCH BAR (8 one-tap Sound Design slots on the keybed)
+  // -------------------------
+  /** Catalog id of the loaded patch; follows the patch name so the dropdown, bar and MIDI PC stay in sync. */
+  const activeCatalogId = useMemo(() => findSoundDesignByName(patch.name)?.id, [patch.name]);
+
+  const handleSelectQuickPatch = useCallback(
+    (slot: QuickPatchSlot) => {
+      const preset = getSoundDesignPatchById(slot.catalogId);
+      if (!preset) {
+        notify(`Quick patch ${slot.slotIndex + 1} points to a missing sound.`, 'error');
+        return;
+      }
+      ensureAudioReady();
+      applyNewPatch(JSON.parse(JSON.stringify(preset)));
+      notify(`Quick patch ${slot.slotIndex + 1}: ${preset.name}`, 'info');
+    },
+    [applyNewPatch, ensureAudioReady, notify]
+  );
+
+  const handleAssignQuickPatch = useCallback(
+    (slotIndex: number) => {
+      const entry = activeCatalogId ? findSoundDesignByName(patch.name) : undefined;
+      if (!entry) {
+        notify('Load a Sound Design preset first, then save it to a slot.', 'info');
+        return;
+      }
+      const next = assignQuickPatchSlot(quickPatchSlots, slotIndex, entry.id, entry.name);
+      setQuickPatchSlots(next);
+      const persisted = saveQuickPatchSlots(next);
+      notify(`Saved "${entry.name}" to quick patch ${slotIndex + 1}.`, 'success');
+      if (!persisted) notify('Quick patch updated for this session only (browser storage unavailable).', 'info');
+    },
+    [activeCatalogId, notify, patch.name, quickPatchSlots]
+  );
+
+  const handleResetQuickPatches = useCallback(() => {
+    const persisted = resetQuickPatchSlots();
+    setQuickPatchSlots(getDefaultQuickPatchSlots());
+    notify('Quick patches restored to defaults.', 'info');
+    if (!persisted) notify('Quick patch updated for this session only (browser storage unavailable).', 'info');
+  }, [notify]);
+
+  // -------------------------
   // PAD SAMPLE EDITING, SLICING, UPLOAD & RECORDING
   // -------------------------
   const handleUpdatePad = useCallback(
@@ -5512,6 +5929,414 @@ export default function App() {
       if (editedKeys.length > 0) commitHistory(`pad:${padId}:${editedKeys.sort().join(',')}`, 800);
     },
     [commitHistory]
+  );
+
+  // -------------------------
+  // EPIC 3 / 4: VIDEO → KIT, AI MIX COACH, AUDIO → MIDI
+  // -------------------------
+  const [showVideoToKitModal, setShowVideoToKitModal] = useState(false);
+  const [mixCoachResult, setMixCoachResult] = useState<MixAssistResult | null>(null);
+  const [isAnalyzingMix, setIsAnalyzingMix] = useState(false);
+  const [mixCoachAbMode, setMixCoachAbMode] = useState<'original' | 'ai'>('original');
+  const [canUndoMixCoach, setCanUndoMixCoach] = useState(false);
+  /** Pre-AI mix values per timeline track; kept until Undo so A/B never loses the original. */
+  const mixCoachSnapshotRef = useRef<
+    Pick<TimelineTrack, 'id' | 'gain' | 'pan' | 'eqLowDb' | 'eqMidDb' | 'eqHighDb'>[] | null
+  >(null);
+  const [isExtractingMidi, setIsExtractingMidi] = useState(false);
+  const isExtractingMidiRef = useRef(false);
+
+  const handleApplyVideoKit = useCallback(
+    ({ bank, audioBuffer, kit, loadStarterPattern }: VideoToKitApplyOptions) => {
+      ensureAudioReady();
+      const banks = padBanksRef.current;
+      const padIdByIndex = new Map<number, string>();
+      const nextBank = banks[bank].map((pad, i) => {
+        const kp = kit.pads.find((p) => p.index === i);
+        if (!kp) return pad;
+        mpcAudio.stopPadVoices(pad.id);
+        mpcAudio.setPadBuffer(pad.id, audioBuffer);
+        padIdByIndex.set(i, pad.id);
+        const { thumbnailDataUrl: _oldThumb, ...rest } = pad;
+        return {
+          ...rest,
+          recipeId: 'custom',
+          name: kp.name,
+          shortLabel: kp.shortLabel,
+          startNorm: kp.startNorm,
+          endNorm: kp.endNorm,
+          reverse: false,
+          tune: kp.pitchSemitones,
+          fineTune: 0,
+          decay: kp.decayMs / 1000,
+          filterCutoff: kp.cutoffHz,
+          gain: kp.gain,
+          pan: kp.pan,
+          hasCustomSample: true,
+          ...(isSafeThumbnailDataUrl(kp.thumbnailDataUrl) ? { thumbnailDataUrl: kp.thumbnailDataUrl } : {}),
+        } as PadConfig;
+      });
+      if (padIdByIndex.size === 0) {
+        notify('Video → Kit produced no pads to apply.', 'info');
+        return;
+      }
+      replacePadBanks({ ...banks, [bank]: nextBank });
+
+      let patternNote = '';
+      if (loadStarterPattern && kit.starterPattern && kit.starterPattern.length > 0) {
+        const seq = sequencesRef.current[activeSeqIndexRef.current];
+        if (seq) {
+          const total = Math.max(16, seq.stepsCount || 16);
+          let tracks = seq.tracks;
+          let filled = 0;
+          for (const row of kit.starterPattern) {
+            const padId = padIdByIndex.get(row.padIndex);
+            const pad = nextBank.find((p) => p.id === padId);
+            if (!pad) continue;
+            const hits = new Set(row.steps.filter((s) => Number.isInteger(s) && s >= 0 && s < 16));
+            const steps = Array.from({ length: total }, (_, i) => (hits.has(i % 16) ? 0.85 : 0));
+            const existing = tracks.findIndex((t) => t.type === 'pad' && t.padId === pad.id);
+            tracks =
+              existing >= 0
+                ? tracks.map((t, i) => (i === existing ? { ...t, steps, muted: false } : t))
+                : [
+                    ...tracks,
+                    {
+                      id: `pad-${pad.id}-${Date.now()}-${filled}`,
+                      label: `${pad.id} ${pad.name}`,
+                      type: 'pad' as const,
+                      padId: pad.id,
+                      color: pad.color,
+                      muted: false,
+                      steps,
+                    },
+                  ];
+            filled += 1;
+          }
+          if (filled > 0) {
+            replaceActiveSequence({ ...seq, tracks });
+            patternNote = ` + starter beat (${filled} pad tracks)`;
+          }
+        }
+      }
+
+      setActiveBank(bank);
+      setSelectedPadId(padIdByIndex.values().next().value as string);
+      setBufferRevision((r) => r + 1);
+      setProjectAudioRev((r) => r + 1);
+      commitHistory();
+      setShowVideoToKitModal(false);
+      notify(`Loaded "${kit.title}" into Bank ${bank} (${padIdByIndex.size} pads${patternNote}).`, 'success');
+    },
+    [commitHistory, ensureAudioReady, notify, replaceActiveSequence, replacePadBanks]
+  );
+
+  /** Writes per-track mix values into the live session, resyncs the audio buses, and checkpoints undo. */
+  const commitTimelineTrackMix = useCallback(
+    (
+      values: Map<string, Partial<Pick<TimelineTrack, 'gain' | 'pan' | 'eqLowDb' | 'eqMidDb' | 'eqHighDb'>>>
+    ) => {
+      const current = timelineSessionRef.current;
+      if (!current) return;
+      const next: TimelineSession = {
+        ...current,
+        tracks: current.tracks.map((t) => {
+          const v = values.get(t.id);
+          return v ? { ...t, ...v } : t;
+        }),
+      };
+      timelineSessionRef.current = next;
+      setTimelineSession(next);
+      commitHistory();
+      syncTrackMixToAudio(
+        next,
+        resolveEffectiveTrackMixMap(
+          next,
+          timelinePlayheadTickRef.current,
+          automationLanesRef.current,
+          automationModeRef.current !== 'off'
+        )
+      );
+    },
+    [commitHistory]
+  );
+
+  const handleAnalyzeMixCoach = useCallback(async () => {
+    if (isAnalyzingMix) return;
+    const session = timelineSessionRef.current;
+    if (!session || session.tracks.length === 0) {
+      notify('Build or load a multitrack timeline before running the AI Mix Coach.', 'info');
+      return;
+    }
+    setIsAnalyzingMix(true);
+    try {
+      ensureAudioReady();
+      const bars = 4;
+      const trackInfos: MixAssistTrackInfo[] = session.tracks.slice(0, MAX_MIX_TRACKS).map((t) => ({
+        id: t.id,
+        name: t.name,
+        kind: t.kind,
+        gain: t.gain,
+        pan: t.pan,
+        eqLowDb: t.eqLowDb,
+        eqMidDb: t.eqMidDb,
+        eqHighDb: t.eqHighDb,
+      }));
+
+      // Bounce a 4-bar loop: the arrangement timeline when it has tracks, else the active sequence.
+      let loop: { samples: Float32Array; sampleRate: number } | null = null;
+      try {
+        const sampleRate = 44100;
+        const frames = Math.ceil(((bars * 4 * 60) / Math.max(40, session.bpm)) * sampleRate);
+        const mix = new Float32Array(frames);
+        const anySolo = session.tracks.some((t) => t.solo);
+        let rendered = 0;
+        for (const track of session.tracks.slice(0, MAX_MIX_TRACKS)) {
+          if (anySolo ? !track.solo : track.muted) continue;
+          const sample = await renderTimelineTrackToAudioSample({
+            session,
+            trackId: track.id,
+            padBanks: padBanksRef.current,
+            getPadBuffer: (p) => mpcAudio.ensurePadBuffer(p),
+            getAudioAssetBuffer: (id) => mpcAudio.getTimelineAudioBuffer(id),
+            synthPatch: patchRef.current,
+            sampleRate,
+            bpm: bpmRef.current,
+          });
+          const n = Math.min(frames, sample.totalFrames);
+          const chans = sample.channels;
+          for (let i = 0; i < n; i++) {
+            let sum = 0;
+            for (const ch of chans) sum += ch[i];
+            mix[i] += sum / chans.length;
+          }
+          rendered += 1;
+        }
+        const peak = mix.reduce((m, v) => Math.max(m, Math.abs(v)), 0);
+        if (rendered > 0 && peak > 1e-4) {
+          if (peak > 1) for (let i = 0; i < mix.length; i++) mix[i] /= peak;
+          loop = { samples: mix, sampleRate };
+        }
+      } catch {
+        loop = null;
+      }
+      if (!loop) {
+        const seq = sequencesRef.current[activeSeqIndexRef.current];
+        const layers = resolveLayerStack(seq.id, liveLayersRef.current, sequencesRef.current).filter(
+          (l) => !l.isMain
+        );
+        const result = await renderSequenceToWavBlob({
+          sequence: seq,
+          layers,
+          bpm: bpmRef.current,
+          swing: swingRef.current,
+          bars,
+          patch: patchRef.current,
+          mirrorMode: mirrorModeRef.current,
+          drumVolume,
+          synthVolume,
+          masterVolume,
+          drumMuted,
+          synthMuted,
+          findPadById,
+          getLivePadBuffer: (padId) => mpcAudio.getPadBuffer(padId),
+          performFx: mpcAudio.getPerformFx(),
+          submixMix: submixMixRef.current,
+          padFx: buildPadFxExportOptions(padFxPluginsRef.current),
+        });
+        loop = { samples: channelsToMono(audioBufferChannels(result.buffer)), sampleRate: result.buffer.sampleRate };
+      }
+
+      let recommendation: MixAssistResult | null = null;
+      try {
+        const wav = encodeStereoPcmToWav(loop.samples, loop.samples, loop.sampleRate);
+        const json = await postAiJson('/api/ai/mix-assist', {
+          loop: { mimeType: 'audio/wav', data: bytesToBase64(wav) },
+          tracks: trackInfos,
+          bpm: bpmRef.current,
+        });
+        const raw = (json as { recommendation?: unknown } | null)?.recommendation;
+        if (raw) {
+          const parsed = sanitizeMixAssistResult(raw, 'gemini', new Set(trackInfos.map((t) => t.id)));
+          if (parsed.tracks.length > 0) recommendation = parsed;
+        }
+      } catch {
+        recommendation = null;
+      }
+      if (!recommendation) recommendation = analyzeMixLocally({ tracks: trackInfos, loop });
+
+      setMixCoachResult(recommendation);
+      notify(
+        `Mix Coach (${recommendation.source === 'gemini' ? 'Gemini AI' : 'Local DSP'}): ${recommendation.tracks.length} track suggestions ready.`,
+        'success'
+      );
+    } catch (err) {
+      notify(err instanceof Error ? err.message : 'AI Mix Coach failed.', 'error');
+    } finally {
+      setIsAnalyzingMix(false);
+    }
+  }, [
+    drumMuted,
+    drumVolume,
+    ensureAudioReady,
+    findPadById,
+    isAnalyzingMix,
+    masterVolume,
+    notify,
+    synthMuted,
+    synthVolume,
+  ]);
+
+  const handleApplyMixCoach = useCallback(() => {
+    const session = timelineSessionRef.current;
+    if (!session || !mixCoachResult) return;
+    // Keep the very first (pre-AI) values so re-applying never overwrites the original.
+    if (!mixCoachSnapshotRef.current) {
+      mixCoachSnapshotRef.current = session.tracks.map((t) => ({
+        id: t.id,
+        gain: t.gain,
+        pan: t.pan,
+        eqLowDb: t.eqLowDb,
+        eqMidDb: t.eqMidDb,
+        eqHighDb: t.eqHighDb,
+      }));
+    }
+    commitTimelineTrackMix(mixCoachRecommendationValues(mixCoachResult));
+    setMixCoachAbMode('ai');
+    setCanUndoMixCoach(true);
+    notify('Applied AI mix (gain · pan · 3-band EQ). Toggle A/B to compare, or Undo to revert.', 'success');
+  }, [commitTimelineTrackMix, mixCoachResult, notify]);
+
+  const handleToggleMixCoachAb = useCallback(() => {
+    const snapshot = mixCoachSnapshotRef.current;
+    if (!snapshot || !mixCoachResult) return;
+    const next = mixCoachAbMode === 'ai' ? 'original' : 'ai';
+    commitTimelineTrackMix(
+      next === 'original' ? new Map(snapshot.map((s) => [s.id, s])) : mixCoachRecommendationValues(mixCoachResult)
+    );
+    setMixCoachAbMode(next);
+  }, [commitTimelineTrackMix, mixCoachAbMode, mixCoachResult]);
+
+  const handleUndoMixCoach = useCallback(() => {
+    const snapshot = mixCoachSnapshotRef.current;
+    if (!snapshot) return;
+    commitTimelineTrackMix(new Map(snapshot.map((s) => [s.id, s])));
+    mixCoachSnapshotRef.current = null;
+    setMixCoachAbMode('original');
+    setCanUndoMixCoach(false);
+    notify('Restored your original mix.', 'info');
+  }, [commitTimelineTrackMix, notify]);
+
+  /** Shared Audio → MIDI pipeline: Gemini first, local YIN fallback, then append a keys track + clip. */
+  const extractMidiToTimeline = useCallback(
+    async (mono: Float32Array, sampleRate: number, label: string, startTick = 0) => {
+      if (isExtractingMidiRef.current) return;
+      isExtractingMidiRef.current = true;
+      setIsExtractingMidi(true);
+      try {
+        const bpmNow = Math.max(40, Math.min(240, bpmRef.current || 120));
+        const maxFrames = Math.floor(sampleRate * 60);
+        const samples = mono.length > maxFrames ? mono.subarray(0, maxFrames) : mono;
+        if (samples.length < 64) {
+          notify('Nothing to extract: the audio is empty.', 'info');
+          return;
+        }
+        let result: AudioToMidiResult | null = null;
+        try {
+          const wav = encodeStereoPcmToWav(samples, samples, sampleRate);
+          const json = await postAiJson('/api/ai/audio-to-midi', {
+            mimeType: 'audio/wav',
+            data: bytesToBase64(wav),
+            bpm: bpmNow,
+          });
+          const raw = (json as { result?: unknown } | null)?.result;
+          if (raw) {
+            const parsed = sanitizeAudioToMidiResult(raw, 'gemini');
+            if (parsed.notes.length > 0) result = parsed;
+          }
+        } catch {
+          result = null;
+        }
+        if (!result) result = extractMidiLocally(samples, sampleRate, { bpm: bpmNow });
+        if (result.notes.length === 0) {
+          notify('No pitched notes found in that audio.', 'info');
+          return;
+        }
+
+        const base: TimelineSession = timelineSessionRef.current ?? {
+          id: createUniqueId('tl'),
+          name: projectNameRef.current || 'Timeline',
+          sourceType: 'custom',
+          bpm: bpmRef.current,
+          swing: swingRef.current,
+          totalTicks: 0,
+          tracks: [],
+          clips: [],
+          sectionMarkers: [],
+        };
+        const { track, clip } = buildTimelineTrackFromExtractedMidi(result, {
+          name: `${label} MIDI`,
+          startTick,
+          usedMidiChannels: base.tracks.map((t) => t.midiChannel),
+        });
+        const grown: TimelineSession = { ...base, tracks: [...base.tracks, track], clips: [...base.clips, clip] };
+        const next: TimelineSession = { ...grown, totalTicks: recomputeTotalTicks(grown) };
+        timelineSessionRef.current = next;
+        setTimelineSession(next);
+        commitHistory();
+        syncTrackMixToAudio(
+          next,
+          resolveEffectiveTrackMixMap(
+            next,
+            timelinePlayheadTickRef.current,
+            automationLanesRef.current,
+            automationModeRef.current !== 'off'
+          )
+        );
+        notify(
+          `Extracted ${result.notes.length} MIDI notes (${result.source === 'gemini' ? 'Gemini AI' : 'Local DSP'}) → "${track.name}".`,
+          'success'
+        );
+      } catch (err) {
+        notify(err instanceof Error ? err.message : 'MIDI extraction failed.', 'error');
+      } finally {
+        isExtractingMidiRef.current = false;
+        setIsExtractingMidi(false);
+      }
+    },
+    [commitHistory, notify]
+  );
+
+  const handleExtractPadMidi = useCallback(async () => {
+    const pad = findPadById(selectedPadIdRef.current);
+    const buffer = mpcAudio.getPadBuffer(pad.id) ?? getPreviewPadBuffer(pad.recipeId);
+    if (!buffer) {
+      notify('Select a pad with a sample before extracting MIDI.', 'info');
+      return;
+    }
+    const mono = channelsToMono(audioBufferChannels(buffer));
+    const from = Math.floor(mono.length * Math.max(0, Math.min(0.95, pad.startNorm ?? 0)));
+    const to = Math.ceil(mono.length * Math.max(0.05, Math.min(1, pad.endNorm ?? 1)));
+    await extractMidiToTimeline(to - from > 64 ? mono.subarray(from, to) : mono, buffer.sampleRate, pad.name);
+  }, [extractMidiToTimeline, findPadById, notify]);
+
+  const handleExtractTrackMidi = useCallback(
+    async (trackId: string, takeId?: string) => {
+      const track = timelineSessionRef.current?.tracks.find((t) => t.id === trackId);
+      const lanes = track?.takeLanes ?? [];
+      const take = (takeId ? lanes.find((l) => l.id === takeId) : undefined) ?? lanes[lanes.length - 1];
+      if (!track || !take) {
+        notify('That track has no recorded audio take to extract.', 'info');
+        return;
+      }
+      const pcm = mpcAudio.getTimelineAudioPcm(take.audioAssetId);
+      if (!pcm || pcm.channels.length === 0) {
+        notify('Take audio is still loading — try again in a moment.', 'info');
+        return;
+      }
+      await extractMidiToTimeline(channelsToMono(pcm.channels), pcm.sampleRate, track.name, take.startTick);
+    },
+    [extractMidiToTimeline, notify]
   );
 
   const handleResampleSequenceToPad = useCallback(
@@ -5541,6 +6366,7 @@ export default function App() {
           getLivePadBuffer: (padId) => mpcAudio.getPadBuffer(padId),
           performFx: mpcAudio.getPerformFx(),
           submixMix: submixMixRef.current,
+          padFx: buildPadFxExportOptions(padFxPluginsRef.current),
         });
         mpcAudio.setPadBuffer(targetPadId, result.buffer);
         const cleanName = `RS ${seq.name}`.slice(0, 20);
@@ -5880,10 +6706,48 @@ export default function App() {
       setLiveLoopPadState(padId, { ...st, token: claimToken });
       const previousBuffer = mpcAudio.getPadBuffer(padId);
       try {
+        if (st.isOverdub === true) {
+          // Overdub: layer the new pass onto the existing loop; the loop length never changes.
+          const overdub = await mpcAudio.finishLiveLoopOverdub(padId, { bpm: lockedBpm });
+          if (liveLoopStatesRef.current[padId]?.token !== claimToken) {
+            // Stale overdub (Stop All / Clear / program switch while finishing): discard the result and
+            // never write back, so a newly loaded program or cleared pad is not overwritten.
+            return;
+          }
+          liveLoopUndoBuffersRef.current.set(padId, overdub.previousBuffer);
+          setLiveLoopUndoPadIds((cur) => new Set(cur).add(padId));
+          setBufferRevision((r) => r + 1);
+          setProjectAudioRev((r) => r + 1);
+          const barSec = barDurationSec(lockedBpm);
+          const ovdBars = overdub.bars;
+          const ovdClosingAt = loopStartAt + ovdBars * barSec;
+          const ovdNow = mpcAudio.ctx?.currentTime ?? ovdClosingAt;
+          const ovdLaunchAt = ovdNow + 0.008;
+          // Phase from the loop's own start so closing a multibar overdub early stays sample-phase locked
+          const ovdElapsed = Math.max(0, ovdLaunchAt - loopStartAt);
+          const ovdPhase = overdub.buffer.duration > 0.05 ? ovdElapsed % overdub.buffer.duration : 0;
+          // Hot-swap the running loop for the layered buffer, phase-aligned with the bar grid
+          mpcAudio.startLoopingPad(findPadById(padId), 0.95, ovdLaunchAt, {
+            padLookup: lookupPadById,
+            loopPhaseOffsetSec: ovdPhase,
+          });
+          setLiveLoopPadState(padId, {
+            ...st,
+            status: 'playing',
+            isOverdub: false,
+            recordedBars: ovdBars,
+            progress: computeBarProgress(ovdNow, ovdClosingAt, barSec, Math.max(1, ovdBars)),
+            transitionAt: undefined,
+            loopStartAt: ovdClosingAt,
+            token: claimToken,
+          });
+          notify(`Overdub layered on ${padId}.`, 'success');
+          return;
+        }
         const { buffer, bars } = await mpcAudio.finishLiveLoopCapture(padId, { bpm: lockedBpm, requestedBars });
         if (liveLoopStatesRef.current[padId]?.token !== claimToken) {
           // Cancelled (Stop All / program switch) while finishing: leave the pad's old sample untouched
-          if (previousBuffer) mpcAudio.setPadBuffer(padId, previousBuffer);
+          if (!st.isOverdub && previousBuffer) mpcAudio.setPadBuffer(padId, previousBuffer);
           return;
         }
         const patch: Partial<PadConfig> = {
@@ -5900,6 +6764,14 @@ export default function App() {
         // Same persistence path as mic / resample captures: the pad config marks the sample as custom,
         // so autosave / .mpc.json serialize the engine buffer and Program switching snapshots it.
         handleUpdatePad(padId, patch);
+        // A fresh take replaces the loop, so any earlier pre-overdub buffer no longer applies
+        if (liveLoopUndoBuffersRef.current.delete(padId)) {
+          setLiveLoopUndoPadIds((cur) => {
+            const nextIds = new Set(cur);
+            nextIds.delete(padId);
+            return nextIds;
+          });
+        }
         setBufferRevision((r) => r + 1);
         setProjectAudioRev((r) => r + 1);
         const updatedPad: PadConfig = { ...findPadById(padId), ...patch };
@@ -5925,7 +6797,20 @@ export default function App() {
       } catch (err: any) {
         if (liveLoopStatesRef.current[padId]?.token === claimToken) {
           mpcAudio.cancelLiveLoopCapture();
-          setLiveLoopPadState(padId, null);
+          if (st.isOverdub === true) {
+            // A failed / cancelled overdub leaves the original loop intact: go back to its normal state
+            const stillLooping = mpcAudio.isPadLooping(padId);
+            setLiveLoopPadState(padId, {
+              ...st,
+              status: stillLooping ? 'playing' : 'stopped',
+              isOverdub: false,
+              transitionAt: undefined,
+              progress: stillLooping ? st.progress : 0,
+              token: claimToken,
+            });
+          } else {
+            setLiveLoopPadState(padId, null);
+          }
           notify(err?.message || 'Could not finish the live loop capture.', 'error');
         }
       } finally {
@@ -6007,7 +6892,7 @@ export default function App() {
         return;
       }
 
-      const action = resolveLiveLoopTapAction(status, hasAudio);
+      const action = resolveLiveLoopTapAction(status, hasAudio, liveLoopRecMode);
       switch (action) {
         case 'arm-record': {
           if (pad.hasCustomSample && pad.triggerMode !== 'loop' && !shiftKey) {
@@ -6079,13 +6964,100 @@ export default function App() {
           notify(`Armed ${pad.id}: recording starts on the next bar.`, 'info');
           return;
         }
+        case 'arm-overdub': {
+          const loopBuffer = mpcAudio.getPadBuffer(pad.id);
+          if (!hasAudio || !loopBuffer) {
+            notify(`Pad ${pad.id} has no loop to overdub yet.`, 'info');
+            return;
+          }
+          const busy =
+            liveLoopCommittingRef.current.size > 0 ||
+            Object.values(liveLoopStatesRef.current).some(
+              (s) => s.padId !== pad.id && (s.status === 'armed' || s.status === 'recording')
+            );
+          if (busy || mpcAudio.isLiveLoopCaptureActive()) {
+            notify('Another pad is capturing a loop. Tap it to finish, or press Stop Loops.', 'info');
+            return;
+          }
+          const lockedBpm = bpmNow;
+          const loopBars = pad.loopBars || 1;
+          const external = liveLoopSource === 'mic' || liveLoopSource === 'usb';
+          // Start the pass on a loop boundary so the new audio lines up with the loop's own downbeat
+          const targetStartAt = nextBarBoundaryTime(
+            now,
+            existing?.loopStartAt ?? anchor ?? now,
+            lockedBpm,
+            4 * loopBars,
+            external ? 0.3 : 0.05
+          );
+          const token = ++liveLoopTokenCounterRef.current;
+          liveLoopLockedBpmRef.current.set(pad.id, lockedBpm);
+          liveLoopCaptureReadyRef.current.delete(pad.id);
+          // The loop keeps playing underneath: only the capture is armed, the voice is never stopped
+          setLiveLoopPadState(pad.id, {
+            padId: pad.id,
+            status: 'armed',
+            lengthBars: loopBars as LiveLoopLengthBars,
+            recordedBars: loopBars,
+            progress: 0,
+            captureSource: liveLoopSource,
+            isOverdub: true,
+            transitionAt: targetStartAt,
+            loopStartAt: targetStartAt,
+            token,
+          });
+          scheduleLiveLoopDeadline(pad.id, token, targetStartAt + barDurationSec(lockedBpm) * loopBars + 0.14);
+          mpcAudio
+            .startLiveLoopCapture(liveLoopSource, {
+              startAtTime: targetStartAt,
+              deviceId: selectedUsbInputId || undefined,
+            })
+            .then(() => {
+              if (liveLoopStatesRef.current[pad.id]?.token === token) liveLoopCaptureReadyRef.current.add(pad.id);
+              else mpcAudio.cancelLiveLoopCapture();
+            })
+            .catch((err: any) => {
+              if (liveLoopStatesRef.current[pad.id]?.token !== token) return; // cancelled on purpose
+              clearLiveLoopDeadline(pad.id);
+              const cur = liveLoopStatesRef.current[pad.id];
+              if (cur) {
+                setLiveLoopPadState(pad.id, {
+                  ...cur,
+                  status: mpcAudio.isPadLooping(pad.id) ? 'playing' : 'stopped',
+                  isOverdub: false,
+                  transitionAt: undefined,
+                  token: ++liveLoopTokenCounterRef.current,
+                });
+              }
+              const denied = err?.name === 'NotAllowedError' || err?.name === 'SecurityError';
+              notify(
+                denied
+                  ? `${liveLoopSource === 'usb' ? 'USB audio input' : 'Microphone'} permission was denied. Overdub not armed.`
+                  : err?.message || 'Could not start the overdub capture.',
+                'error'
+              );
+            });
+          notify(`Overdub armed on ${pad.id}: layering starts at the next loop downbeat.`, 'info');
+          return;
+        }
         case 'cancel-arm': {
           liveLoopTokenCounterRef.current += 1;
           clearLiveLoopDeadline(pad.id);
           mpcAudio.cancelLiveLoopCapture();
           liveLoopCaptureReadyRef.current.delete(pad.id);
           liveLoopLockedBpmRef.current.delete(pad.id);
-          setLiveLoopPadState(pad.id, null);
+          if (base.isOverdub === true) {
+            // Cancelling an overdub arm leaves the original loop playing
+            setLiveLoopPadState(pad.id, {
+              ...base,
+              status: mpcAudio.isPadLooping(pad.id) ? 'playing' : 'stopped',
+              isOverdub: false,
+              transitionAt: undefined,
+              token: ++liveLoopTokenCounterRef.current,
+            });
+          } else {
+            setLiveLoopPadState(pad.id, null);
+          }
           return;
         }
         case 'queue-stop-record': {
@@ -6155,6 +7127,7 @@ export default function App() {
       clearLiveLoopDeadline,
       ensureAudioReady,
       liveLoopBars,
+      liveLoopRecMode,
       liveLoopSource,
       lookupPadById,
       notify,
@@ -6167,6 +7140,86 @@ export default function App() {
   useEffect(() => {
     liveLoopTapRef.current = handleLiveLoopPadTap;
   }, [handleLiveLoopPadTap]);
+
+  const handleUndoLiveLoopOverdub = useCallback(
+    (padId: string) => {
+      const previous = liveLoopUndoBuffersRef.current.get(padId);
+      if (!previous) {
+        notify(`Nothing to undo on pad ${padId}.`, 'info');
+        return;
+      }
+      const st = liveLoopStatesRef.current[padId];
+      if (st?.status === 'armed' || st?.status === 'recording' || liveLoopCommittingRef.current.has(padId)) {
+        notify('Finish or cancel the current capture before undoing.', 'info');
+        return;
+      }
+      liveLoopUndoBuffersRef.current.delete(padId);
+      setLiveLoopUndoPadIds((cur) => {
+        const nextIds = new Set(cur);
+        nextIds.delete(padId);
+        return nextIds;
+      });
+      mpcAudio.setPadBuffer(padId, previous);
+      const ctx = mpcAudio.ctx;
+      if (ctx && st?.status === 'playing' && mpcAudio.isPadLooping(padId)) {
+        // Hot-swap the running loop for the pre-overdub buffer, phase-aligned with the bar grid
+        const nowSec = ctx.currentTime;
+        const phaseSec =
+          previous.duration > 0.05 ? Math.max(0, nowSec - (st.loopStartAt ?? nowSec)) % previous.duration : 0;
+        mpcAudio.startLoopingPad(findPadById(padId), 0.95, nowSec + 0.008, {
+          padLookup: lookupPadById,
+          loopPhaseOffsetSec: phaseSec,
+        });
+      }
+      setBufferRevision((r) => r + 1);
+      setProjectAudioRev((r) => r + 1);
+      notify(`Overdub undone on ${padId}.`, 'success');
+    },
+    [findPadById, lookupPadById, notify]
+  );
+
+  const handleClearLoopPad = useCallback(
+    (padId: string) => {
+      if (liveLoopCommittingRef.current.has(padId)) {
+        notify('Loop is still being finalized. Try again in a moment.', 'info');
+        return;
+      }
+      const st = liveLoopStatesRef.current[padId];
+      if (st?.status === 'armed' || st?.status === 'recording') {
+        liveLoopTokenCounterRef.current += 1;
+        clearLiveLoopDeadline(padId);
+        mpcAudio.cancelLiveLoopCapture();
+      }
+      liveLoopCaptureReadyRef.current.delete(padId);
+      liveLoopLockedBpmRef.current.delete(padId);
+      mpcAudio.stopLoopingPad(padId);
+      mpcAudio.clearPadBuffer(padId);
+      handleUpdatePad(padId, {
+        triggerMode: 'oneshot',
+        hasCustomSample: false,
+        loopBpm: undefined,
+        loopBars: undefined,
+        shortLabel: 'EMPTY',
+      });
+      liveLoopUndoBuffersRef.current.delete(padId);
+      setLiveLoopUndoPadIds((cur) => {
+        if (!cur.has(padId)) return cur;
+        const nextIds = new Set(cur);
+        nextIds.delete(padId);
+        return nextIds;
+      });
+      setLiveLoopPadState(padId, null);
+      setBufferRevision((r) => r + 1);
+      setProjectAudioRev((r) => r + 1);
+      notify(`Pad ${padId} loop cleared.`, 'info');
+    },
+    [clearLiveLoopDeadline, handleUpdatePad, notify, setLiveLoopPadState]
+  );
+
+  // Tempo-synced 4/4 sidechain pump: push settings to the engine, then keep quarter-note ducks queued
+  useEffect(() => {
+    mpcAudio.setSidechainPump(sidechainPumpDepth, sidechainPumpTarget);
+  }, [sidechainPumpDepth, sidechainPumpTarget]);
 
   const handleStopAllLiveLoops = useCallback(() => {
     resetLiveLoops();
@@ -6185,6 +7238,25 @@ export default function App() {
       ),
     [liveLoopStates]
   );
+
+  // Pump scheduler: while the transport runs (or loops are sounding) queue ~250 ms of quarter-note ducks
+  // ahead of the audio clock, anchored to bar 1 so the pump stays locked to the sequencer grid.
+  useEffect(() => {
+    if (sidechainPumpDepth <= 0.001 || !(isPlaying || liveLoopBusy)) return;
+    const schedule = () => {
+      const ctx = mpcAudio.ctx;
+      if (!ctx) return;
+      const now = ctx.currentTime;
+      mpcAudio.scheduleSidechainPump(now, now + 0.25, barAnchorAudioTimeRef.current ?? now, bpmRef.current);
+    };
+    schedule();
+    const id = window.setInterval(schedule, 60);
+    return () => {
+      window.clearInterval(id);
+      // Cancel pending ducks and glide back to unity so stopping never leaves the buses ducked.
+      mpcAudio.clearSidechainPumpSchedule();
+    };
+  }, [isPlaying, liveLoopBusy, sidechainPumpDepth, sidechainPumpTarget]);
 
   // Single audio-clock UI loop: every transition is decided from ctx.currentTime, never setTimeout.
   useEffect(() => {
@@ -6778,6 +7850,9 @@ export default function App() {
     onPerformFx: (fxId, normalized) => {
       handlePerformFxRef.current(fxId, normalized);
     },
+    onPadFxKnob: (knobIndex, normalized) => {
+      handlePadFxKnobRef.current(knobIndex, normalized);
+    },
     onModWheel: (norm) => {
       setModWheel(norm);
       const cutoff = Math.round(180 + norm * norm * 10500);
@@ -6954,6 +8029,7 @@ export default function App() {
   // Transmit MIDI Start (0xFA) / Continue (0xFB) / Stop (0xFC) when role === 'send'
   const prevSyncPlayingRef = useRef(false);
   const prevSyncRunRef = useRef(transportRun);
+  padFxPickupModeRef.current = midi.profile.pickupMode;
   const notifySyncStartRef = useRef(midi.notifySyncTransportStart);
   notifySyncStartRef.current = midi.notifySyncTransportStart;
   const notifySyncStopRef = useRef(midi.notifySyncTransportStop);
@@ -7784,6 +8860,13 @@ export default function App() {
         onClearMonitor={midi.clearMonitor}
         onPanic={handlePanic}
       />
+      <VideoToKitModal
+        open={showVideoToKitModal}
+        onClose={() => setShowVideoToKitModal(false)}
+        activeBank={activeBank}
+        bpm={bpm}
+        onApplyKit={handleApplyVideoKit}
+      />
       <FlStudioExportModal
         open={flExportOpen}
         onClose={() => setFlExportOpen(false)}
@@ -7832,6 +8915,7 @@ export default function App() {
           {/* Left: 4x4 MPC Pad Matrix */}
           <div className="lg:col-span-4 xl:col-span-4 flex flex-col">
             <MpcPadMatrix
+              padFxScope={padFxScope}
               activeBank={activeBank}
               pads={padBanks[activeBank]}
               selectedPadId={selectedPadId}
@@ -7892,6 +8976,15 @@ export default function App() {
               onLiveLoopBarsChange={setLiveLoopBars}
               liveLoopStates={liveLoopStates}
               onStopAllLiveLoops={handleStopAllLiveLoops}
+              liveLoopRecMode={liveLoopRecMode}
+              onLiveLoopRecModeChange={setLiveLoopRecMode}
+              canUndoLiveLoopOverdub={liveLoopUndoPadIds.has(selectedPadId)}
+              onUndoLiveLoopOverdub={handleUndoLiveLoopOverdub}
+              onClearLiveLoopPad={handleClearLoopPad}
+              sidechainPumpDepth={sidechainPumpDepth}
+              onSidechainPumpDepthChange={setSidechainPumpDepth}
+              sidechainPumpTarget={sidechainPumpTarget}
+              onSidechainPumpTargetChange={setSidechainPumpTarget}
             />
           </div>
 
@@ -7909,6 +9002,20 @@ export default function App() {
             >
             {activeScreen === 'sampler' && (
               <SampleEditorScreen
+                padFx={{
+                  scope: padFxScope,
+                  onScopeChange: handlePadFxScopeChange,
+                  fxEnabledCount: padFxFxEnabledCount,
+                  plugins: padFxPlugins,
+                  activePluginId: activePadFxPluginId,
+                  onPluginChange: handlePadFxPluginChange,
+                  bypass: padFxBypass,
+                  onBypassChange: handlePadFxBypassChange,
+                  params: padFxParams,
+                  onParamChange: handlePadFxParamChange,
+                  onImportPlugin: (file) => void handleImportCommunityFxPlugin(file),
+                  error: padFxError,
+                }}
                 pad={selectedPadConfig}
                 allPads={allPadsFlat}
                 audioBuffer={mpcAudio.getPadBuffer(selectedPadConfig.id)}
@@ -7963,6 +9070,9 @@ export default function App() {
                 onBounceChopFlipToBankD={handleBounceChopFlipToBankD}
                 onExportChopFlipWav={handleExportChopFlipWav}
                 onDetectRootNote={handleDetectRootNote}
+                onOpenVideoToKit={() => setShowVideoToKitModal(true)}
+                onExtractPadMidi={() => void handleExtractPadMidi()}
+                isExtractingMidi={isExtractingMidi}
                 layersDockedRight
                 isLayersOpen={rightSidebarTab === 'layers'}
                 onToggleLayers={() => setRightSidebarTab((t) => (t === 'layers' ? 'qlinks' : 'layers'))}
@@ -8315,6 +9425,7 @@ export default function App() {
                 onFreezeTakeLoop={handleFreezeTakeLoop}
                 onRedetectTakeTransients={handleRedetectTakeTransients}
                 onBounceTrackToChop={handleBounceTrackToChop}
+                onExtractTrackMidi={(trackId, takeId) => void handleExtractTrackMidi(trackId, takeId)}
               />
             )}
 
@@ -8472,6 +9583,14 @@ export default function App() {
                 onUpdatePad={handleUpdatePad}
                 timelineTracks={timelineSession?.tracks ?? []}
                 onUpdateTimelineTrack={handleUpdateTimelineTrack}
+                mixCoachResult={mixCoachResult}
+                isAnalyzingMix={isAnalyzingMix}
+                mixCoachAbMode={mixCoachAbMode}
+                canUndoMixCoach={canUndoMixCoach}
+                onAnalyzeMixCoach={() => void handleAnalyzeMixCoach()}
+                onApplyMixCoach={handleApplyMixCoach}
+                onToggleMixCoachAb={handleToggleMixCoachAb}
+                onUndoMixCoach={handleUndoMixCoach}
                 automationMode={automationMode}
                 onAutomationModeChange={setAutomationMode}
                 automationLanes={automationLanes}
@@ -8582,6 +9701,11 @@ export default function App() {
           onOctaveChange={(delta) => setBaseOctave((o) => Math.max(1, Math.min(5, o + delta)))}
           onKeybedTargetChange={setKeybedTarget}
           onSelectSoundDesign={handleLoadPreset}
+          quickPatchSlots={quickPatchSlots}
+          activeCatalogId={activeCatalogId}
+          onSelectQuickPatch={handleSelectQuickPatch}
+          onAssignQuickPatch={handleAssignQuickPatch}
+          onResetQuickPatches={handleResetQuickPatches}
           onPitchBendChange={(st) => {
             setPitchBend(st);
             mpcAudio.setPitchBend(st);

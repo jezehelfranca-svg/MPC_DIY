@@ -1,6 +1,6 @@
 # MPC Key Studio — Operator Manual
 
-**Version:** Commit `9ad5a77` (`feat/epic5-finger-drumming`) + Epic 1 multi-channel I/O, computer-audio sampling, USB sample browser & MIDI filtering (`feat/epic1-multichannel-io`) + Epic 6 Live Loop Pads / Ableton-style clip looping (`feat/epic6-live-loop-pads`)
+**Version:** Commit `9ad5a77` (`feat/epic5-finger-drumming`) + Epic 1 multi-channel I/O, computer-audio sampling, USB sample browser & MIDI filtering (`feat/epic1-multichannel-io`) + Epic 6 Live Loop Pads / Ableton-style clip looping (`feat/epic6-live-loop-pads`) + Epic 2 selective per-pad FX & modular `AudioWorklet` plugin rack (`feat/epic2-modular-fx`) + Epic 3 multimodal AI sampling, mixing & MIDI and Epic 4 Raspberry Pi USB-C Device/Host mode (`feat/epic3-epic4-complete`)
 
 **MPC Key Studio** is a browser-based hardware-style sampler, drum machine, chop workstation, multitrack sequencer, synthesizer, and harmony generator inspired by Akai MPC and LoopCraft workflows. It runs both as a standard web app and as a portable single-file offline HTML application (`dist-single/index.html`).
 
@@ -54,7 +54,7 @@ MPC Key Studio uses a fixed 5-zone hardware workstation layout:
 - **Left — 4×4 Pad Matrix:** 64 pads across Banks `A`–`D`, performance modes, `PROG` program switcher, `Paint Color`, `Bulk Select`, and Pad Utility (`COPY`, `SWAP`, `CLEAR`).
 - **Center — 8-Tab Touchscreen:** Switches between `Sampler`, `Chop Studio`, `Sequencer`, `Piano Roll`, `Synth & AI`, `Torus Matrix`, `Mixer`, and `Harmony Lab`.
 - **Right — Docked `Q-Links | Layers` Sidebar:** Fixed-height scrollable sidebar (`Q-Links` macro knobs or `Layers` editor) so adding pad layers never shifts the pads or keybed vertically.
-- **Bottom — Keybed (`MpcKeybed`):** Playable piano keyboard with **`Synth Engine`** / **`Keygroup`** target switch, Sound Design preset dropdown, Pitch/Mod wheels, and **`< Oct`** / **`Oct >`** octave buttons.
+- **Bottom — Keybed (`MpcKeybed`):** Playable piano keyboard with **`Synth Engine`** / **`Keygroup`** target switch, Sound Design preset dropdown, the **Quick Patch Bar** (8 one-tap synth presets, see [1-Tap Quick Synth Patch Bar](#1-tap-quick-synth-patch-bar-slots-18)), Pitch/Mod wheels, and **`< Oct`** / **`Oct >`** octave buttons.
 
 ### Transport Bar Controls
 | Control | Function |
@@ -140,10 +140,31 @@ Record what you play on keys, drums, or a mic and launch it as a looping clip on
 | **`REC`** (red, pulsing) | Recording. |
 | **`LOOP`** (green/cyan) | Loop is loaded; bright while playing, dim while stopped. |
 | **`NEXT`** (pulsing) | A start or stop is queued for the next bar line. |
+| **`OVD`** (pink / amber, pulsing) | An overdub pass is armed or recording on top of a playing loop. |
 
 A thin **bar-progress fill** along the bottom edge of the pad tracks the current position in the bar or loop.
 
 > Any pad can also be set to loop manually: in the Sampler `Edit` tab, set **`Play Mode`** to **`Loop (Toggle)`** (see Section 4).
+
+#### Overdub, Undo Ovd & Clear Pad
+The Live Loop toolbar adds a **`Replace | Overdub`** toggle plus **`Undo Ovd`** and **`Clear Pad`** buttons.
+- **`Replace`** (default): tapping a playing loop queues a stop, as described above.
+- **`Overdub`:** tapping a playing loop keeps it playing and arms a new pass that starts on the loop's next downbeat. The pad shows **`OVD`**. When the pass ends (the loop's own length, or tap again to close it on a bar line), the new audio is layered onto the loop. The loop length never changes. Tap during the armed state to cancel and leave the loop untouched.
+- **`Undo Ovd`:** restores the loop as it was before the last overdub on the selected pad, swapping it in without stopping playback. Single level; enabled only when the selected pad has an overdub to undo. A new `Replace` take, **`Clear Pad`**, **New Project**, or a **program switch** discards it.
+- **`Clear Pad`:** stops the selected loop pad, cancels any capture on it, and resets it to an empty one-shot pad (label `EMPTY`). Enabled when the selected pad is a loop pad.
+
+#### 4/4 Sidechain Pump
+The compact **`4/4 Pump`** slider (`0–100%`) in the Live Loop toolbar ducks the sound on every quarter-note beat, locked to the transport tempo and bar grid, for a classic dance-music pumping effect.
+- **`0%`** is off (default). Higher values duck deeper.
+- **`Target`:** **`Loops`** ducks only the Live Loop pads; **`+Synth`** also ducks the Keybed / synth engine. Drums are not affected.
+- The pump runs while the transport plays or any loop is sounding, and is reset when you press **Stop All**.
+
+### 1-Tap Quick Synth Patch Bar (Slots 1–8)
+The Keybed header holds a compact row of **8 one-tap synth presets**. Each button shows its slot number (`1`–`8`) and a short label; the slot matching the currently loaded Sound Design preset is highlighted.
+- **Load:** tap a slot to switch the synth to that preset instantly (the Sound Design dropdown follows).
+- **`Save → Slot`:** load the sound you want, click **`Save → Slot`**, then tap a slot `1`–`8` to store the current preset there. Save mode exits after one assignment (click `Save → Slot` again to cancel). Only catalog Sound Design presets can be stored.
+- **`Reset`:** restores the default 8 slots.
+- Slots are remembered between sessions on this device.
 
 ### Reading Pad Badges
 - **`L2`–`L4`:** Number of active layers on the pad.
@@ -205,6 +226,31 @@ Click **`Layers (N)`** in the right-hand sidebar (next to `Q-Links`) or click th
    - Add target pads from any bank (`A01`–`D16`) to fire in lockstep whenever the primary pad is struck.
    - Links are cycle-safe, and Keygroup melodic playback automatically skips links so chords/notes never cause feedback loops.
 
+### Selective Per-Pad FX & Modular Plugin Rack
+Route only the pads you choose through a modular `AudioWorklet` FX plugin, keeping drums dry.
+
+- **`Send to Pad FX`:** Per-pad toggle in the Sampler. Pads with it enabled show an **`FX`** badge on the pad matrix.
+- **Scope toggle:** In the Pad FX rack, **`All Pads`** processes every pad; **`Selected Pads (N)`** processes only the pads with `Send to Pad FX` enabled.
+- **Built-in plugins:**
+  - **`Bitbratz`:** Primary knobs `SmpRate` (sample-rate decimation), `Bits` (bit-depth quantization), `Mix` (dry/wet). **`Shift`** knobs: `Filter` (resonant low-pass), `Stutter` (transient-triggered buffer repeat), `Seq` (tempo-synced 6-step modulation sequencer).
+  - **`GenLoss`:** Primary knobs `Wow` (slow pitch drift), `Saturate` (tape saturation), `Volume` (output level). **`Shift`** knobs: `Flutter` (fast pitch jitter), `Failure` (random signal dropouts), `Model` (12 tape/media EQ presets, e.g. `4-Track`, Cassette, VHS, Dictaphone, Reel-to-Reel).
+- **`Shift`:** Toggles the rack between the 3 primary knobs and the 3 shifted knobs.
+- **`Bypass`:** Passes audio around the active plugin without removing it.
+- **`Import .js Plugin`:** Load a community `AudioWorkletProcessor` `.js` file (**512 KB max**); it appears in the plugin list beside the built-ins.
+- **Export:** Offline WAV export renders Pad FX. The HTML5 Mobile fallback engine has no `AudioWorklet` path, so it plays **dry**.
+
+### Video → 16-Pad Beat Kit
+Turn any video's soundtrack into a playable kit. In the Sampler, click **`Video → Kit`**:
+
+1. **Load a video:** drop or pick an `.mp4` / `.mov` / `.webm` file, or capture live from your camera + mic (up to 30 s).
+2. **Analysis:** files up to 18 MB are analyzed by **Gemini AI** (`POST /api/ai/video-to-kit`); larger files, or any AI failure or missing `GEMINI_API_KEY`, fall back automatically to the built-in **Local DSP** analyser.
+3. **Pick a target bank** (`A`–`D`) and optionally tick **load starter pattern**, then **Apply**.
+
+The decoded audio is sliced onto up to 16 pads of that bank. Each pad gets a name and label, slice start/end, tune, decay, filter cutoff, gain and pan, plus a small thumbnail frame from the video shown faintly behind the pad label. The starter beat fills the active sequence's pad tracks. The whole import is **one Undo step**.
+
+### Extract MIDI from a Pad
+Click **`Extract MIDI`** in the Sampler to transcribe the selected pad's sample (trim region respected). Pitched notes are sent to Gemini (`POST /api/ai/audio-to-midi`), falling back to a local monophonic pitch tracker, and land as a new keys track with one MIDI clip on the multitrack Timeline (a timeline is created if none exists). A toast reports `Extracted N MIDI notes (Gemini AI / Local DSP)`.
+
 > **Tip:** Right-side **`Q-Links`** offers 6 parameter pages (`Pad`, `Synth`, `FX`, `Perf`, `Mix`, `Harm`) with an `Auto` indicator when Mixer automation is active.
 
 ---
@@ -258,6 +304,7 @@ Open **`Sequencer` (`Alt+3` or `F6`)** and choose one of 6 views:
 - **Audio Tracks:** Record microphone/line audio directly onto timeline lanes, calibrate audio latency, manage multiple **Take Lanes**, comp phrases in **Phrase Comping**, and edit timing/loops in the **Audio Loop Editor**.
 - **MIDI Overdub:** Record and layer MIDI performances onto instrument/drum tracks.
 - **`Bounce → Chop`:** Click **`Bounce → Chop`** on any timeline track to render that track offline into a stereo WAV sample and load it straight into **Chop Studio** for re-slicing and flipping.
+- **`Extract MIDI` (Audio → MIDI):** On an audio track with a recorded take, click **`Extract MIDI`** to transcribe the latest take (or a chosen take lane) into a new keys track with a MIDI clip aligned to the take's start. Uses Gemini AI with an automatic Local DSP fallback.
 
 ---
 
@@ -316,6 +363,14 @@ Open **`Mixer` (`Alt+7` or `F9`)** for gain staging, submix routing, and automat
   - **`Master Out`**
 - **Per-Pad Bank Strips & Timeline Strips:** Adjust gain, pan, mute, and click the **`DRM` / `S1` / `S2`** pills to route any pad to `Sampler Bus`, `Submix 1`, or `Submix 2`.
 
+### AI Mix & Automation Coach (3-Band EQ + A/B + Undo)
+Every multitrack Timeline track strip has a **3-band EQ** (`Lo` low shelf @ 120 Hz, `Mid` peak @ 1 kHz, `Hi` high shelf @ 8 kHz, ±12 dB). The **`AI Mix Coach`** panel suggests gain, pan and EQ for every track:
+
+1. Build or load a multitrack Timeline, then open **`AI Mix Coach`** (or click **`Analyze`**). A 4-bar loop is bounced and sent to `POST /api/ai/mix-assist`; if Gemini is unavailable the **Local DSP** coach (track-role presets plus tonal-balance analysis of the bounce) is used instead.
+2. Click **`Apply Mix`** to write the suggested gain, pan and EQ onto the tracks. Your original values are snapshotted first.
+3. Use **`A/B Compare`** (`Original` ⇄ `AI Mix`) to switch live between your mix and the suggestion without losing either.
+4. **`Undo`** restores your original mix and clears the A/B state. Each apply, toggle and undo is also a normal Undo/Redo step.
+
 ### Mixer `I/O` View (Multi-Channel Routing)
 Use the **`Mix | I/O`** toggle at the top of the Mixer to switch to the routing view for sending tracks to separate outputs of a multi-channel interface or virtual loopback driver (e.g. BlackHole, VB-Matrix, PipeWire):
 
@@ -334,12 +389,21 @@ Click **`MIDI`** in the Transport Bar to open MIDI Settings:
 1. **Device & Port Routing:** Select your controller (Akai MPK mini IV profile or generic/legacy MIDI) and configure port and MIDI channel isolation so keyboard keys drive the Keybed/Synth while hardware pads trigger the 4×4 Pad Matrix.
 2. **Default Hardware Mapping:**
    - **MIDI Notes `36–51`:** Trigger pads `01–16` of the currently active Bank (`A`–`D`).
-   - **MIDI `CC 20–27`:** Control the 8 **Perform FX** strip macros.
+   - **MIDI `CC 20–27`:** Control the 8 **Perform FX** strip macros (default) or the active Pad FX plugin (see **K1–K8 Knob Target** below).
+   - **`K1–K8 Knob Target (CC20–27)`:** Chooses what the eight knobs control. **`Perform FX`** drives the Perform FX strip; **`Pad FX Plugin`** drives the active Pad FX plugin (pick the plugin in **Sampler → Edit**). Mapping: **K1–K3** = the 3 primary parameters, **K4–K6** = the 3 `Shift` parameters, **K7** = `Mix` / `Volume`, **K8** = `Bypass` (on at 50% or higher). With the Pad FX target, knobs honor the **`Knob Pickup`** setting: in **`Pickup (Wait for match)`** mode (soft-takeover), a knob changes a parameter only after it reaches the parameter's current value, so there are no sudden jumps; **`Immediate`** applies the knob position right away.
 3. **`MIDI In Port Mode`:** `Specific port` listens to only the selected input port; `All ports` merges every connected MIDI input.
 4. **`MIDI In Channel`:** `All` accepts every channel, or choose `Ch 1–16` to accept messages on that channel only.
 5. **`Program Change (0xC0)`:** When enabled with the toggle in MIDI Settings, Program Change messages switch **Drum Programs** when received on the pad channel, or **Synth presets** when received on keyboard channels.
 6. **`Pad LED Feedback` & `LED Output Port` (optional):** Off by default. When enabled, Live Loop states (recording, playing, stopped) are sent as MIDI to the chosen **`LED Output Port`** (`Auto / Off` sends nothing) so compatible pad controllers can mirror them. Results are controller-dependent: only controllers that accept pad LED messages over MIDI will light up.
 7. **MIDI Clock Sync:** Enable MIDI Sync when locking tempo/transport to external hardware or a host DAW.
+
+### Raspberry Pi USB-C Device / Host Mode (Optional Hardware Build)
+When MPC Key Studio runs on a Raspberry Pi (Linux, served by `server.ts`), open **MIDI Settings → `USB Hardware Mode`** and choose:
+
+- **`Device (computer/iPad)`:** The Pi's USB-C port becomes a USB gadget exposing a **26-channel UAC2 audio interface + USB MIDI** to a computer or iPad.
+- **`Host (keys, drives, audio)`:** The gadget is torn down and the port switches to host role for USB keyboards, flash drives and audio interfaces.
+
+The toggle calls `POST /api/system/usb-mode`, which runs `scripts/usb-mode.sh` (needs root, plus the `dwc2` / `libcomposite` kernel modules — add `dtoverlay=dwc2` to `/boot/firmware/config.txt`). The status line shows the detected mode. On Windows/macOS the setting reports "unsupported" and does nothing.
 
 ---
 

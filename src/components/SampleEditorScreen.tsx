@@ -11,6 +11,8 @@ import {
   Dices,
   AudioLines,
   FolderOpen,
+  Clapperboard,
+  Music2,
 } from 'lucide-react';
 import {
   computeSampleSlices,
@@ -38,6 +40,7 @@ import {
 import { extractWaveformPeaks, getPreviewPadBuffer } from '../engine/sampleFactory';
 import { ChopFlipPanel } from './ChopFlipPanel';
 import { UsbSampleBrowser } from './UsbSampleBrowser';
+import { PadFxRack, type PadFxRackProps } from './PadFxRack';
 
 const BANK_ORDER: PadBankId[] = ['A', 'B', 'C', 'D'];
 const PAD_COLORS: PadAccentColor[] = ['rose', 'amber', 'sky', 'emerald', 'violet'];
@@ -442,10 +445,17 @@ interface SampleEditorScreenProps {
   onExportChopFlipWav: (slices: SampleSlice[], slots: ChopSlot[]) => void;
   /** Auto-detects the pad's keynote from its trimmed buffer; the Detect button is disabled when absent. */
   onDetectRootNote?: () => void;
+  /** Epic 3: open the Video → Kit modal. */
+  onOpenVideoToKit?: () => void;
+  /** Epic 3: extract MIDI from the current pad sample. */
+  onExtractPadMidi?: () => void;
+  isExtractingMidi?: boolean;
   /** Dock Pad Layers in the right sidebar instead of replacing the center waveform/editor. */
   layersDockedRight?: boolean;
   isLayersOpen?: boolean;
   onToggleLayers?: () => void;
+  /** Pad FX rack state (all optional so existing callers compile; the rack renders inert without handlers). */
+  padFx?: PadFxRackProps;
 }
 
 export const SampleEditorScreen: React.FC<SampleEditorScreenProps> = ({
@@ -481,9 +491,13 @@ export const SampleEditorScreen: React.FC<SampleEditorScreenProps> = ({
   onBounceChopFlipToBankD,
   onExportChopFlipWav,
   onDetectRootNote,
+  onOpenVideoToKit,
+  onExtractPadMidi,
+  isExtractingMidi = false,
   layersDockedRight = false,
   isLayersOpen = false,
   onToggleLayers,
+  padFx,
 }) => {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
@@ -845,6 +859,30 @@ export const SampleEditorScreen: React.FC<SampleEditorScreenProps> = ({
             onLoadFile={onUploadFile}
             selectedPadLabel={pad.name}
           />
+
+          <button
+            type="button"
+            data-testid="video-to-kit-btn"
+            onClick={() => onOpenVideoToKit?.()}
+            disabled={!onOpenVideoToKit}
+            title="Slice a video's audio into a 16-pad kit with thumbnails"
+            className="px-2.5 py-1.5 rounded bg-[#1b202e] hover:bg-[#252d40] border border-[#2d3548] text-xs font-medium text-violet-300 flex items-center gap-1 whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
+          >
+            <Clapperboard className="w-3 h-3" />
+            <span>Video → Kit</span>
+          </button>
+          <button
+            type="button"
+            data-testid="extract-midi-pad-btn"
+            onClick={() => onExtractPadMidi?.()}
+            disabled={!onExtractPadMidi || isExtractingMidi}
+            aria-busy={isExtractingMidi}
+            title="Extract a MIDI clip from this pad's sample"
+            className="px-2.5 py-1.5 rounded bg-[#1b202e] hover:bg-[#252d40] border border-[#2d3548] text-xs font-medium text-emerald-300 flex items-center gap-1 whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
+          >
+            <Music2 className="w-3 h-3" />
+            <span>{isExtractingMidi ? 'Extracting…' : 'Extract MIDI'}</span>
+          </button>
 
           <button
             type="button"
@@ -1302,6 +1340,24 @@ export const SampleEditorScreen: React.FC<SampleEditorScreenProps> = ({
         </div>
 
         <div className="bg-[#0d1018] border border-[#1f2533] rounded-md p-2.5 flex flex-col justify-between">
+          <span className="text-[11px] text-[#96a2b8] mb-1">Pad FX</span>
+          <button
+            type="button"
+            data-testid="pad-fx-enabled-toggle"
+            aria-pressed={pad.fxEnabled === true}
+            onClick={() => onUpdatePad(pad.id, { fxEnabled: pad.fxEnabled === true ? undefined : true })}
+            title="Route this pad through the Pad FX plugin (when scope is Selected Pads)"
+            className={`rounded border px-2 py-1 text-xs font-semibold cursor-pointer transition-colors ${
+              pad.fxEnabled === true
+                ? 'bg-violet-500/25 border-violet-400 text-violet-100'
+                : 'bg-[#141824] border-[#2a3142] text-[#96a2b8] hover:border-[#4a5775]'
+            }`}
+          >
+            Send to Pad FX
+          </button>
+        </div>
+
+        <div className="bg-[#0d1018] border border-[#1f2533] rounded-md p-2.5 flex flex-col justify-between">
           <span className="text-[11px] text-[#96a2b8] mb-1">Pad Color</span>
           <div role="group" aria-label="Pad color" className="flex items-center gap-1.5 py-0.5">
             {PAD_COLORS.map((c) => (
@@ -1352,6 +1408,8 @@ export const SampleEditorScreen: React.FC<SampleEditorScreenProps> = ({
             </button>
           </div>
         </div>
+
+        <PadFxRack {...padFx} />
       </div>
       )}
     </div>

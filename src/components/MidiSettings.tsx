@@ -6,7 +6,7 @@
  * Bank B Kit/Perform mode, Knob Pickup mode, Software Control Learn table,
  * live MIDI Monitor log, and Panic button.
  */
-import React from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   Activity,
   AlertTriangle,
@@ -17,8 +17,16 @@ import {
   Radio,
   ShieldCheck,
   Trash2,
+  Usb,
   X,
 } from 'lucide-react';
+import {
+  USB_MODE_LABELS,
+  getUsbHardwareMode,
+  setUsbHardwareMode,
+  type UsbHardwareMode,
+  type UsbModeResponse,
+} from '../engine/usbMode';
 import {
   BANK_A_LABELS,
   BANK_B_PERFORM_LABELS,
@@ -80,6 +88,122 @@ const TRANSPORT_ACTIONS: TransportActionId[] = [
   'undo',
   'hold',
 ];
+
+/** Task 4.2: Raspberry Pi USB-C Device/Host switch with a live status readout. */
+const UsbHardwareModeSection: React.FC = () => {
+  const [response, setResponse] = useState<UsbModeResponse | null>(null);
+  const [pendingMode, setPendingMode] = useState<UsbHardwareMode | null>(null);
+  const [loading, setLoading] = useState(true);
+  const mountedRef = useRef(true);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+
+  const refresh = useCallback(async () => {
+    setLoading(true);
+    const res = await getUsbHardwareMode();
+    if (!mountedRef.current) return;
+    setResponse(res);
+    setLoading(false);
+  }, []);
+
+  useEffect(() => {
+    void refresh();
+  }, [refresh]);
+
+  const choose = async (mode: UsbHardwareMode) => {
+    if (pendingMode) return;
+    setPendingMode(mode);
+    const res = await setUsbHardwareMode(mode);
+    if (!mountedRef.current) return;
+    setPendingMode(null);
+    setResponse(res);
+  };
+
+  const reported = response?.status?.mode ?? 'unknown';
+  const unsupported = response?.unsupportedPlatform === true;
+  const statusText = loading
+    ? 'Checking USB mode…'
+    : unsupported
+      ? 'Unavailable on this platform'
+      : reported === 'unknown'
+        ? 'Unknown'
+        : USB_MODE_LABELS[reported];
+
+  return (
+    <div
+      data-testid="usb-hardware-mode"
+      className="p-3 rounded-md border border-[#22293a] bg-[#0c1019] flex flex-col gap-2"
+    >
+      <h3 className="font-mono text-[11px] uppercase tracking-wider text-[#9aa5ba] font-semibold flex items-center gap-1.5">
+        <Usb className="w-3.5 h-3.5 text-sky-400" />
+        USB Mode (Raspberry Pi Hardware)
+      </h3>
+      <div
+        role="group"
+        aria-label="USB Hardware Mode"
+        className="grid grid-cols-1 sm:grid-cols-2 gap-1.5 bg-[#121723] border border-[#2a3348] rounded p-1"
+      >
+        {(['device', 'host'] as UsbHardwareMode[]).map((mode) => {
+          const active = !unsupported && reported === mode;
+          return (
+            <button
+              key={mode}
+              type="button"
+              data-testid={`usb-mode-${mode}`}
+              aria-pressed={active}
+              disabled={pendingMode !== null}
+              onClick={() => void choose(mode)}
+              className={`py-1.5 px-2 rounded text-[11px] font-semibold cursor-pointer transition-colors whitespace-nowrap disabled:opacity-60 disabled:cursor-wait ${
+                active ? 'bg-sky-500 text-slate-950' : 'text-[#9aa5ba] hover:text-white'
+              }`}
+            >
+              {pendingMode === mode ? 'Switching…' : USB_MODE_LABELS[mode]}
+            </button>
+          );
+        })}
+      </div>
+      <div
+        data-testid="usb-mode-status"
+        role="status"
+        className="flex flex-wrap items-center justify-between gap-2 px-2.5 py-2 rounded border border-[#1f2636] bg-[#080b12] font-mono text-[10px]"
+      >
+        <span className="text-[#c8d2e6]">
+          Current: <span className="text-sky-300">{statusText}</span>
+          {response?.status && !unsupported && (
+            <span className="text-[#7f8ba3]">
+              {' '}
+              · gadget {response.status.gadgetBound ? 'bound' : 'unbound'}
+              {response.status.udc ? ` · UDC ${response.status.udc}` : ''}
+              {response.status.role ? ` · role ${response.status.role}` : ''}
+            </span>
+          )}
+        </span>
+        <button
+          type="button"
+          data-testid="usb-mode-refresh"
+          disabled={loading || pendingMode !== null}
+          onClick={() => void refresh()}
+          className="text-[#7f8ba3] hover:text-white cursor-pointer disabled:opacity-50"
+        >
+          Refresh
+        </button>
+      </div>
+      {response && response.message && (
+        <p
+          data-testid="usb-mode-message"
+          className={`text-[10px] ${response.ok ? 'text-emerald-300' : 'text-amber-300'}`}
+        >
+          {response.message}
+        </p>
+      )}
+    </div>
+  );
+};
 
 export const MidiSettings: React.FC<MidiSettingsProps> = ({
   open,
@@ -556,6 +680,25 @@ export const MidiSettings: React.FC<MidiSettingsProps> = ({
                     <option value="pickup">Pickup (Wait for match)</option>
                   </select>
                 </label>
+
+                <label className="col-span-2 flex flex-col gap-1">
+                  <span className="text-[11px] text-[#9aa5ba]">K1–K8 Knob Target (CC20–27)</span>
+                  <select
+                    aria-label="K1–K8 Knob Target"
+                    data-testid="midi-fx-knob-target"
+                    value={profile.fxKnobTarget === 'padfx' ? 'padfx' : 'perform'}
+                    onChange={(e) =>
+                      onProfileChange((prev) => ({
+                        ...prev,
+                        fxKnobTarget: e.target.value === 'padfx' ? 'padfx' : 'perform',
+                      }))
+                    }
+                    className="bg-[#121723] border border-[#2a3348] rounded px-2 py-1 text-xs text-white cursor-pointer"
+                  >
+                    <option value="perform">Perform FX</option>
+                    <option value="padfx">Pad FX Plugin</option>
+                  </select>
+                </label>
               </div>
             </div>
           </div>
@@ -992,6 +1135,9 @@ export const MidiSettings: React.FC<MidiSettingsProps> = ({
               </div>
             )}
           </div>
+
+          {/* Task 4.2: Raspberry Pi USB Device/Host mode */}
+          <UsbHardwareModeSection />
 
           {/* 5. Live MIDI Event Monitor */}
           <div className="p-3 rounded-md border border-[#22293a] bg-[#0c1019] flex flex-col gap-2">

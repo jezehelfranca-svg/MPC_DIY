@@ -38,6 +38,8 @@ import {
 } from './sequencerLogic';
 import { resolveSpansToScheduledSteps } from './flow/resolveEvents';
 import type { FlowScene, TimedSectionSpan } from './flow/model';
+import { ensureWorkletModule, getPluginDefaultParams } from './fx/pluginRegistry';
+import type { MpcFxPlugin, MpcFxPluginState, PadFxScope } from './fx/types';
 
 export interface ScheduledStepTime {
   bar: number;
@@ -453,6 +455,7 @@ export interface RenderSequenceWavOptions {
   /** Perform FX knob settings to bake into the render (tape stop is live-only). */
   performFx?: PerformFxValues;
   submixMix?: SubmixMixValues;
+  padFx?: PadFxExportOptions;
 }
 
 export interface RenderedWavResult {
@@ -461,6 +464,92 @@ export interface RenderedWavResult {
   durationSec: number;
   byteLength: number;
   buffer: AudioBuffer;
+  /** Non-fatal export notes (e.g. Pad FX skipped because AudioWorklet is unavailable offline). */
+  warnings?: string[];
+}
+
+/** Pad FX baked into an offline export: same per-bus insert and scope rules as the live engine. */
+export interface PadFxExportOptions {
+  plugin: MpcFxPlugin;
+  state: MpcFxPluginState;
+  scope: PadFxScope;
+}
+
+interface OfflinePadFxRouter {
+  /** Returns the destination `pad` should connect to: an FX insert input in front of `bus`, or `bus` itself. */
+  route: (pad: PadConfig, bus: AudioNode) => AudioNode;
+  /** True once any offline worklet reported `onprocessorerror` (its output cannot be trusted). */
+  hasWorkletFailed: () => boolean;
+}
+
+/** Warning recorded when the offline render is redone without Pad FX after a processor error. */
+const PAD_FX_EXPORT_FAILED_WARNING = 'Pad FX processor failed during WAV export; exported dry instead.';
+
+/**
+ * Loads the plugin's worklet module into `ctx` (before rendering starts) and returns a per-bus router.
+ * Returns null, with a warning recorded, when FX is bypassed-off, or AudioWorklet is unavailable or fails.
+ */
+async function createOfflinePadFxRouter(
+  ctx: OfflineAudioContext,
+  padFx: PadFxExportOptions | undefined,
+  bpm: number | undefined,
+  warnings: string[]
+): Promise<OfflinePadFxRouter | null> {
+  if (!padFx || padFx.state.bypass) return null;
+  const { plugin, scope } = padFx;
+  const warn = (message: string) => {
+    warnings.push(message);
+    console.warn(message);
+  };
+  if (!ctx.audioWorklet || typeof AudioWorkletNode === 'undefined') {
+    warn(`Pad FX "${plugin.name}" skipped: AudioWorklet is not available in the offline renderer.`);
+    return null;
+  }
+  try {
+    await ensureWorkletModule(ctx, plugin.processorName, plugin.sourceCode);
+  } catch (err) {
+    warn(`Pad FX "${plugin.name}" skipped: ${err instanceof Error ? err.message : String(err)}`);
+    return null;
+  }
+
+  const params = { ...getPluginDefaultParams(plugin), ...padFx.state.params };
+  const inserts = new Map<AudioNode, AudioNode>();
+  let failed = false;
+  let workletFailed = false;
+  return {
+    hasWorkletFailed: () => workletFailed,
+    route(pad, bus) {
+      if (failed) return bus;
+      if (!(scope === 'all' || (scope === 'selected' && pad.fxEnabled === true))) return bus;
+      const existing = inserts.get(bus);
+      if (existing) return existing;
+      try {
+        const input = ctx.createGain();
+        const node = new AudioWorkletNode(ctx, plugin.processorName, {
+          numberOfInputs: 1,
+          numberOfOutputs: 1,
+          outputChannelCount: [2],
+        });
+        for (const [id, value] of Object.entries(params)) {
+          const param = node.parameters.get(id);
+          if (param) param.setValueAtTime(value, 0);
+          else node.port.postMessage({ type: 'param', id, value });
+        }
+        node.onprocessorerror = () => {
+          workletFailed = true;
+        };
+        if (bpm) node.parameters.get('bpm')?.setValueAtTime(bpm, 0);
+        input.connect(node);
+        node.connect(bus);
+        inserts.set(bus, input);
+        return input;
+      } catch (err) {
+        failed = true;
+        warn(`Pad FX "${plugin.name}" skipped: ${err instanceof Error ? err.message : String(err)}`);
+        return bus;
+      }
+    },
+  };
 }
 
 async function renderEventsToWavBlob(params: {
@@ -479,6 +568,7 @@ async function renderEventsToWavBlob(params: {
   bpm?: number;
   performFx?: PerformFxValues;
   submixMix?: SubmixMixValues;
+  padFx?: PadFxExportOptions;
 }): Promise<RenderedWavResult> {
   if (typeof window === 'undefined' || typeof OfflineAudioContext === 'undefined') {
     throw new Error('Offline audio rendering is not supported in this browser.');
@@ -555,6 +645,11 @@ async function renderEventsToWavBlob(params: {
   sub2Bus.gain.value = submix?.sub2Muted ? 0 : (submix?.sub2Volume ?? 1);
   sub2Bus.connect(masterGain);
 
+  // Pad FX inserts in front of the drum / sub buses (module loaded before scheduling and rendering)
+  const exportWarnings: string[] = [];
+  const padFxRouter = await createOfflinePadFxRouter(offlineCtx, params.padFx, params.bpm, exportWarnings);
+  const routePad = (pad: PadConfig, bus: AudioNode): AudioNode => padFxRouter?.route(pad, bus) ?? bus;
+
   // Pad buffer cache for this offline render
   const padBufferCache = new Map<string, AudioBuffer | null>();
   const getPadRenderBuffer = (pad: PadConfig, reverse: boolean = pad.reverse): AudioBuffer | null => {
@@ -589,7 +684,7 @@ async function renderEventsToWavBlob(params: {
   const padEnv: OfflinePadEnv = {
     ctx: offlineCtx,
     bus: drumBus,
-    getBus: (pad) => (pad.submix === 'sub1' ? sub1Bus : pad.submix === 'sub2' ? sub2Bus : drumBus),
+    getBus: (pad) => routePad(pad, pad.submix === 'sub1' ? sub1Bus : pad.submix === 'sub2' ? sub2Bus : drumBus),
     padById,
     cycle: new Map(),
     choke: new Map(),
@@ -651,9 +746,9 @@ async function renderEventsToWavBlob(params: {
       const panner = offlineCtx.createStereoPanner();
       panner.pan.setValueAtTime(pad.pan, startTime);
       gain.connect(panner);
-      panner.connect(drumBus);
+      panner.connect(routePad(pad, drumBus));
     } else {
-      gain.connect(drumBus);
+      gain.connect(routePad(pad, drumBus));
     }
     const key = `${voiceId}:${noteName}`;
     const previous = keygroupVoices.get(key);
@@ -739,6 +834,14 @@ async function renderEventsToWavBlob(params: {
   masterGain.gain.linearRampToValueAtTime(0.0001, renderDurationSec);
 
   const rendered = await offlineCtx.startRendering();
+
+  // A crashed processor leaves silence or garbage in the bounce: redo the render dry and say so.
+  if (padFxRouter?.hasWorkletFailed()) {
+    console.warn(PAD_FX_EXPORT_FAILED_WARNING);
+    const dry = await renderEventsToWavBlob({ ...params, padFx: undefined });
+    return { ...dry, warnings: [...exportWarnings, PAD_FX_EXPORT_FAILED_WARNING, ...(dry.warnings ?? [])] };
+  }
+
   const left = rendered.getChannelData(0);
   const right = rendered.numberOfChannels > 1 ? rendered.getChannelData(1) : left;
   const wavBytes = encodeStereoPcmToWav(left, right, rendered.sampleRate);
@@ -750,6 +853,7 @@ async function renderEventsToWavBlob(params: {
     durationSec: Number(renderDurationSec.toFixed(2)),
     byteLength: wavBytes.byteLength,
     buffer: rendered,
+    ...(exportWarnings.length > 0 ? { warnings: exportWarnings } : {}),
   };
 }
 
@@ -779,6 +883,7 @@ export async function renderSequenceToWavBlob(
     bpm: options.bpm,
     performFx: options.performFx,
     submixMix: options.submixMix,
+    padFx: options.padFx,
   });
 }
 
@@ -798,6 +903,8 @@ export interface RenderSongWavOptions {
   getLivePadBuffer: (padId: string) => AudioBuffer | null;
   performFx?: PerformFxValues;
   submixMix?: SubmixMixValues;
+  /** Pad FX plugin baked into the bounce (skipped with a result warning when offline AudioWorklet is unavailable). */
+  padFx?: PadFxExportOptions;
 }
 
 export async function renderSongToWavBlob(
@@ -828,6 +935,7 @@ export async function renderSongToWavBlob(
     bpm: options.bpm,
     performFx: options.performFx,
     submixMix: options.submixMix,
+    padFx: options.padFx,
   });
 }
 
@@ -850,6 +958,7 @@ export interface RenderFlowSpansWavOptions {
   getLivePadBuffer: (padId: string) => AudioBuffer | null;
   performFx?: PerformFxValues;
   submixMix?: SubmixMixValues;
+  padFx?: PadFxExportOptions;
 }
 
 /**
@@ -887,6 +996,7 @@ export async function renderFlowSpansToWavBlob(
     bpm: options.bpm,
     performFx: options.performFx,
     submixMix: options.submixMix,
+    padFx: options.padFx,
   });
 }
 
@@ -1356,6 +1466,10 @@ export interface RenderTimelineTrackSampleOptions {
   sampleRate?: number;
   /** Source audio for audio tracks (take / clip `audioAssetId`). Audio tracks render silent without it. */
   getAudioAssetBuffer?: (audioAssetId: string) => AudioBuffer | null;
+  /** Pad FX plugin baked into pad hits (skipped with a console warning when offline AudioWorklet is unavailable). */
+  padFx?: PadFxExportOptions;
+  /** Project tempo, forwarded to the plugin's `bpm` AudioParam when it has one. */
+  bpm?: number;
 }
 
 /**
@@ -1400,9 +1514,11 @@ export async function renderTimelineTrackToAudioSample(
     for (const pad of opts.padBanks[bank] ?? []) padById.set(pad.id, pad);
   }
   const bufferCache = new Map<string, AudioBuffer | null>();
+  const padFxRouter = await createOfflinePadFxRouter(ctx, opts.padFx, opts.bpm, []);
   const env: OfflinePadEnv = {
     ctx,
     bus: trackBus,
+    getBus: (pad) => padFxRouter?.route(pad, trackBus) ?? trackBus,
     padById,
     cycle: new Map(),
     choke: new Map(),
@@ -1475,6 +1591,10 @@ export async function renderTimelineTrackToAudioSample(
   }
 
   const rendered = await ctx.startRendering();
+  if (padFxRouter?.hasWorkletFailed()) {
+    console.warn(PAD_FX_EXPORT_FAILED_WARNING);
+    return renderTimelineTrackToAudioSample({ ...opts, padFx: undefined });
+  }
   const left = Float32Array.from(rendered.getChannelData(0));
   const right = rendered.numberOfChannels > 1 ? Float32Array.from(rendered.getChannelData(1)) : Float32Array.from(left);
   const frames = Math.min(left.length, right.length);
