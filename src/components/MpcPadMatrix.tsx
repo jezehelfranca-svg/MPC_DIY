@@ -316,6 +316,7 @@ export const MpcPadMatrix: React.FC<MpcPadMatrixProps> = ({
   // Pads whose pointer-down was consumed by a utility/mute/erase action: their
   // pointer-up must not reach onPadUp since no voice was started.
   const interceptedPads = useRef<Set<number>>(new Set());
+  const activePointersByPad = useRef<Map<number, Set<number>>>(new Map());
   const mutedCount = mutedPadCount ?? pads.filter((p) => p.muted).length;
   const muteModeAvailable = typeof onTogglePadMute === 'function';
   const cancelUtility = useCallback(() => setPendingUtility(null), []);
@@ -432,7 +433,17 @@ export const MpcPadMatrix: React.FC<MpcPadMatrixProps> = ({
   const awaitingDestination =
     performMode === 'drums' && (pendingUtility?.kind === 'copy' || pendingUtility?.kind === 'swap');
 
-  const releasePad = (padIndex: number) => {
+  const releasePad = (padIndex: number, pointerId?: number) => {
+    if (pointerId !== undefined) {
+      const holders = activePointersByPad.current.get(padIndex);
+      if (holders) {
+        holders.delete(pointerId);
+        if (holders.size > 0) return;
+        activePointersByPad.current.delete(padIndex);
+      }
+    } else {
+      activePointersByPad.current.delete(padIndex);
+    }
     if (interceptedPads.current.delete(padIndex)) return;
     onPadUp(padIndex);
   };
@@ -1086,6 +1097,9 @@ export const MpcPadMatrix: React.FC<MpcPadMatrixProps> = ({
               data-loop-status={loopStatus}
               aria-pressed={isMuteMode ? pad.muted : undefined}
               onPointerDown={(e) => {
+                if (e.pointerType === 'touch') {
+                  e.preventDefault();
+                }
                 if (awaitingDestination) {
                   e.preventDefault();
                   interceptedPads.current.add(padIndex);
@@ -1112,6 +1126,14 @@ export const MpcPadMatrix: React.FC<MpcPadMatrixProps> = ({
                   toggleBulkPad(pad.id);
                   return;
                 }
+                try {
+                  e.currentTarget.setPointerCapture(e.pointerId);
+                } catch {
+                  // Ignore synthetic pointer events
+                }
+                const holders = activePointersByPad.current.get(padIndex) ?? new Set<number>();
+                holders.add(e.pointerId);
+                activePointersByPad.current.set(padIndex, holders);
                 const vel = computePointerVelocity(e);
                 if (showZones) {
                   const rect = e.currentTarget.getBoundingClientRect();
@@ -1125,10 +1147,21 @@ export const MpcPadMatrix: React.FC<MpcPadMatrixProps> = ({
                 }
                 onPadDown(padIndex, vel, undefined, e.shiftKey);
               }}
-              onPointerUp={() => releasePad(padIndex)}
-              onPointerLeave={() => releasePad(padIndex)}
-              onPointerCancel={() => releasePad(padIndex)}
-              className={`relative h-[68px] sm:h-[74px] rounded-md border-2 p-2 flex flex-col justify-between text-left transition-all duration-75 select-none cursor-pointer focus-visible:outline-2 focus-visible:outline-amber-400 ${
+              onPointerUp={(e) => {
+                try {
+                  if (e.currentTarget.hasPointerCapture(e.pointerId)) {
+                    e.currentTarget.releasePointerCapture(e.pointerId);
+                  }
+                } catch {
+                  // Ignore synthetic pointer events
+                }
+                releasePad(padIndex, e.pointerId);
+              }}
+              onPointerLeave={(e) => {
+                if (e.pointerType === 'mouse') releasePad(padIndex, e.pointerId);
+              }}
+              onPointerCancel={(e) => releasePad(padIndex, e.pointerId)}
+              className={`touch-surface relative h-[78px] sm:h-[74px] rounded-md border-2 p-2 flex flex-col justify-between text-left transition-all duration-75 select-none cursor-pointer focus-visible:outline-2 focus-visible:outline-amber-400 ${
                 hasThumbnail ? 'isolate overflow-hidden' : ''
               } ${
                 isFlashing

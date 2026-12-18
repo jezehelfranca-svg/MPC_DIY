@@ -3,7 +3,7 @@
  * and tap-state logic. No Web Audio / DOM access, so everything here is unit-testable.
  */
 
-export type LiveLoopCaptureSource = 'synth' | 'drums' | 'mic' | 'usb';
+export type LiveLoopCaptureSource = 'all' | 'synth' | 'drums' | 'mic' | 'usb';
 /** `0` = free: record until a bar-quantized stop, then round to the nearest whole bar count. */
 export type LiveLoopLengthBars = 0 | 1 | 2 | 4 | 8;
 /** `replace` re-records over the loop; `overdub` layers new audio onto the existing loop length. */

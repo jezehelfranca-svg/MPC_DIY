@@ -23,6 +23,7 @@ import {
   type LiveLoopCaptureSource,
   type LiveLoopLengthBars,
 } from './liveLoop';
+import { DEFAULT_INPUT_TRIGGER_THRESHOLD, findAudioInputOnsetIndex } from './circleLooper';
 import { computePumpBeatEvents, type SidechainPumpTarget } from './sidechainPump';
 
 import {
@@ -188,6 +189,11 @@ interface LiveLoopCaptureSession {
   firstFrame: number;
   capturedFrames: number;
   flushWaiters: Array<() => void>;
+  /** When true, drops leading silence until incoming pad/key/audio exceeds `inputThreshold`. */
+  waitForInput: boolean;
+  inputThreshold: number;
+  inputTriggered: boolean;
+  onInputTriggered?: (actualStartTimeSec: number) => void;
 }
 
 /** Longest single capture kept in memory (seconds). */
@@ -333,6 +339,8 @@ export class MpcAudioEngine {
   private drumBus: GainNode | null = null;
   /** Playing loop pads route here (not the drum bus) so capturing 'drums' never re-records them. */
   private loopBus: GainNode | null = null;
+  /** Sums drumBus + sub1 + sub2 + synthMasterBus (excluding loopBus) so 'all' captures every live sound without loop feedback. */
+  private performanceCaptureBus: GainNode | null = null;
   /** Sums synth dry + chorus / delay / reverb wet returns so capturing 'synth' hears the full FX sound. */
   private synthMasterBus: GainNode | null = null;
   /** Sidechain-pump duck stage between `loopBus` and master. */
@@ -386,6 +394,12 @@ export class MpcAudioEngine {
   private keygroupVoices = new Map<string, ActivePadVoice[]>();
   /** Live loop-mode pad voices (one loop per pad; may briefly hold a fading predecessor). */
   private loopingPadVoices = new Map<string, ActivePadVoice[]>();
+  /** Dedicated 16-circle live looper buffers and playing voices (independent of MPC pads). */
+  private circleLoopBuffers = new Map<string, AudioBuffer>();
+  private circleLoopVoices = new Map<
+    string,
+    { source: AudioBufferSourceNode; gain: GainNode; startAt: number; loopBpm: number }
+  >();
   private liveLoopCapture: LiveLoopCaptureSession | null = null;
   private liveLoopCapturePending = false;
   /** Bumped by `cancelLiveLoopCapture` so an in-flight start (awaiting permission / worklet) aborts. */
@@ -588,6 +602,15 @@ export class MpcAudioEngine {
       this.sub2Bus = ctx.createGain();
       this.sub2Bus.gain.value = this.sub2Muted ? 0 : this.sub2Volume;
       this.sub2Bus.connect(this.masterGain);
+
+      // Unified live-performance capture bus: sums all playable sound sources (Pads + Submixes + Synth)
+      // while completely excluding `loopBus` so layering circular loops never feeds back.
+      this.performanceCaptureBus = ctx.createGain();
+      this.performanceCaptureBus.gain.value = 1;
+      this.drumBus.connect(this.performanceCaptureBus);
+      this.sub1Bus.connect(this.performanceCaptureBus);
+      this.sub2Bus.connect(this.performanceCaptureBus);
+      this.synthMasterBus.connect(this.performanceCaptureBus);
 
       // Synth bus -> FX chain
       this.synthBus = ctx.createGain();
@@ -2916,6 +2939,7 @@ export class MpcAudioEngine {
     }
     this.stopAllLoopingPads();
     this.loopingPadVoices.clear();
+    this.stopAllCircleLoops();
     this.stopAumDrone(true);
     this.resetSidechainPumpGains();
   }
@@ -3536,6 +3560,23 @@ export class MpcAudioEngine {
   }
 
   private storeCaptureChunk(session: LiveLoopCaptureSession, frame: number, left: Float32Array, right: Float32Array): void {
+    if (session.waitForInput && !session.inputTriggered) {
+      const onset = findAudioInputOnsetIndex(left, right, session.inputThreshold);
+      if (onset < 0) return;
+      // Preserve ~1.5 ms pre-roll lookback so the initial attack transient is never clipped
+      const sliceFrom = Math.max(0, onset - 64);
+      session.inputTriggered = true;
+      session.startFrame = frame + sliceFrom;
+      session.nominalStartTime = session.startFrame / session.sampleRate;
+      const slicedL = sliceFrom > 0 ? left.slice(sliceFrom) : left;
+      const slicedR = sliceFrom > 0 ? right.slice(sliceFrom) : right;
+      session.firstFrame = session.startFrame;
+      session.chunksL.push(slicedL);
+      session.chunksR.push(slicedR);
+      session.capturedFrames += slicedL.length;
+      session.onInputTriggered?.(session.nominalStartTime);
+      return;
+    }
     if (session.capturedFrames >= session.sampleRate * LIVE_LOOP_MAX_CAPTURE_SEC) return;
     if (session.firstFrame < 0) session.firstFrame = frame;
     session.chunksL.push(left);
@@ -3581,7 +3622,13 @@ export class MpcAudioEngine {
    */
   public async startLiveLoopCapture(
     source: LiveLoopCaptureSource,
-    options: { startAtTime: number; deviceId?: string }
+    options: {
+      startAtTime: number;
+      deviceId?: string;
+      waitForInput?: boolean;
+      inputThreshold?: number;
+      onInputTriggered?: (actualStartTimeSec: number) => void;
+    }
   ): Promise<{ actualStartAtTime: number }> {
     if (this.liveLoopCapture || this.liveLoopCapturePending) {
       throw new Error('A live loop capture is already in progress.');
@@ -3613,15 +3660,23 @@ export class MpcAudioEngine {
         inputSource = ctx.createMediaStreamSource(stream);
         tapNode = inputSource;
       } else {
-        tapNode = source === 'synth' ? this.synthMasterBus : this.drumBus;
+        tapNode =
+          source === 'all'
+            ? this.performanceCaptureBus
+            : source === 'synth'
+              ? this.synthMasterBus
+              : this.drumBus;
       }
       if (!tapNode) throw new Error('Capture source is not available.');
       if (ctx.state !== 'running') await ctx.resume().catch(() => undefined);
       if (epoch !== this.liveLoopCaptureEpoch) throw new Error('Live loop capture was cancelled.');
 
       const sampleRate = ctx.sampleRate;
-      const latencyFrames = external ? Math.round((this.measureAudioLatencyHintMs() / 1000) * sampleRate) : 0;
-      const startFrame = Math.max(0, Math.round(options.startAtTime * sampleRate) + latencyFrames);
+      const waitForInput = options.waitForInput === true;
+      const latencyFrames = external && !waitForInput ? Math.round((this.measureAudioLatencyHintMs() / 1000) * sampleRate) : 0;
+      const startFrame = waitForInput
+        ? Math.max(0, Math.round(ctx.currentTime * sampleRate))
+        : Math.max(0, Math.round(options.startAtTime * sampleRate) + latencyFrames);
 
       let workletNode: AudioWorkletNode | null = null;
       if (ctx.audioWorklet && typeof AudioWorkletNode !== 'undefined') {
@@ -3659,6 +3714,10 @@ export class MpcAudioEngine {
         firstFrame: -1,
         capturedFrames: 0,
         flushWaiters: [],
+        waitForInput,
+        inputThreshold: options.inputThreshold ?? DEFAULT_INPUT_TRIGGER_THRESHOLD,
+        inputTriggered: !waitForInput,
+        onInputTriggered: options.onInputTriggered,
       };
       if (workletNode) {
         workletNode.port.onmessage = (ev: MessageEvent) => {
@@ -3831,6 +3890,227 @@ export class MpcAudioEngine {
     this.liveLoopCaptureEpoch++;
     const session = this.liveLoopCapture;
     if (session) this.teardownLiveLoopCapture(session);
+  }
+
+  // -------------------------
+  // 16-CIRCLE LIVE LOOPER ENGINE (independent of MPC Pads)
+  // -------------------------
+  public getCircleLoopBuffer(circleId: string): AudioBuffer | undefined {
+    return this.circleLoopBuffers.get(circleId);
+  }
+
+  public setCircleLoopBuffer(circleId: string, buffer: AudioBuffer | null): void {
+    if (buffer) {
+      this.circleLoopBuffers.set(circleId, buffer);
+    } else {
+      this.stopCircleLoop(circleId);
+      this.circleLoopBuffers.delete(circleId);
+    }
+  }
+
+  public isCircleLoopPlaying(circleId: string): boolean {
+    return this.circleLoopVoices.has(circleId);
+  }
+
+  public startCircleLoop(
+    circleId: string,
+    gainValue: number,
+    atTime: number,
+    options: { loopBpm?: number; phaseOffsetSec?: number } = {}
+  ): void {
+    const buffer = this.circleLoopBuffers.get(circleId);
+    if (!buffer) return;
+    this.init();
+    const ctx = this.ctx;
+    const dest = this.loopBus ?? this.masterGain;
+    if (!ctx || !dest) return;
+
+    this.stopCircleLoop(circleId, atTime);
+    const now = ctx.currentTime;
+    const startAt = Math.max(now, atTime);
+    const source = ctx.createBufferSource();
+    source.buffer = buffer;
+    source.loop = true;
+    source.loopStart = 0;
+    source.loopEnd = buffer.duration;
+
+    const recBpm = options.loopBpm && options.loopBpm > 0 ? options.loopBpm : this.tempoBpm;
+    const rate = recBpm > 0 && this.tempoBpm > 0 ? Math.max(0.5, Math.min(2, this.tempoBpm / recBpm)) : 1;
+    source.playbackRate.setValueAtTime(rate, startAt);
+
+    const gain = ctx.createGain();
+    const targetGain = Math.max(0, Math.min(1, gainValue));
+    gain.gain.setValueAtTime(0.0001, startAt);
+    gain.gain.linearRampToValueAtTime(Math.max(0.0001, targetGain), startAt + 0.006);
+
+    source.connect(gain);
+    gain.connect(dest);
+
+    const offset =
+      options.phaseOffsetSec && buffer.duration > 0.05
+        ? Math.max(0, options.phaseOffsetSec % buffer.duration)
+        : 0;
+    const entry = { source, gain, startAt, loopBpm: recBpm };
+    this.circleLoopVoices.set(circleId, entry);
+    source.onended = () => {
+      if (this.circleLoopVoices.get(circleId) === entry) {
+        this.circleLoopVoices.delete(circleId);
+      }
+      try {
+        source.disconnect();
+        gain.disconnect();
+      } catch (_) {}
+    };
+    try {
+      source.start(startAt, offset);
+    } catch (_) {
+      this.circleLoopVoices.delete(circleId);
+    }
+  }
+
+  public setCircleLoopGain(circleId: string, gainValue: number): void {
+    const entry = this.circleLoopVoices.get(circleId);
+    if (!entry || !this.ctx) return;
+    const now = this.ctx.currentTime;
+    const target = Math.max(0, Math.min(1, gainValue));
+    try {
+      entry.gain.gain.setTargetAtTime(target, now, 0.015);
+    } catch (_) {}
+  }
+
+  public stopCircleLoop(circleId: string, atTime?: number): void {
+    const entry = this.circleLoopVoices.get(circleId);
+    if (!entry || !this.ctx) return;
+    const now = this.ctx.currentTime;
+    const at = Math.max(now, atTime ?? now);
+    const deferred = at > now + 0.005;
+    if (!deferred) this.circleLoopVoices.delete(circleId);
+    const fadeSec = 0.012;
+    try {
+      if (entry.startAt >= at) {
+        entry.source.stop(now);
+      } else {
+        fadeOutAt(entry.gain.gain, at, fadeSec);
+        entry.source.stop(at + fadeSec + 0.015);
+      }
+    } catch (_) {}
+  }
+
+  public stopAllCircleLoops(atTime?: number): void {
+    for (const circleId of Array.from(this.circleLoopVoices.keys())) {
+      this.stopCircleLoop(circleId, atTime);
+    }
+  }
+
+  public clearAllCircleLoops(): void {
+    this.stopAllCircleLoops();
+    this.circleLoopBuffers.clear();
+  }
+
+  /** Stops the active capture, quantizes to whole bars, and stores it in `circleLoopBuffers` (leaves MPC pads untouched). */
+  public async finishCircleLoopCapture(
+    circleId: string,
+    options: { bpm: number; requestedBars: LiveLoopLengthBars; beatsPerBar?: number }
+  ): Promise<{ buffer: AudioBuffer; bars: number }> {
+    const session = this.liveLoopCapture;
+    const ctx = this.ctx;
+    if (!session || !ctx) throw new Error('No live loop capture in progress.');
+    const epoch = this.liveLoopCaptureEpoch;
+    if ('port' in session.node) {
+      const port = session.node.port;
+      await new Promise<void>((resolve) => {
+        session.flushWaiters.push(resolve);
+        port.postMessage({ type: 'flush' });
+        window.setTimeout(resolve, 250);
+      });
+    }
+    this.teardownLiveLoopCapture(session);
+    if (epoch !== this.liveLoopCaptureEpoch) throw new Error('Live loop capture was cancelled.');
+    if (session.chunksL.length === 0) throw new Error('No audio was captured.');
+
+    const gap = Math.min(
+      Math.max(0, session.firstFrame - session.startFrame),
+      Math.round(session.sampleRate * LIVE_LOOP_MAX_CAPTURE_SEC)
+    );
+    const left = gap > 0 ? [new Float32Array(gap), ...session.chunksL] : session.chunksL;
+    const right = gap > 0 ? [new Float32Array(gap), ...session.chunksR] : session.chunksR;
+    const quantized = quantizeLoopPcm(
+      left,
+      right,
+      session.sampleRate,
+      options.bpm,
+      options.requestedBars,
+      options.beatsPerBar ?? 4,
+      0
+    );
+    const buffer = ctx.createBuffer(2, Math.max(1, quantized.totalFrames), session.sampleRate);
+    buffer.copyToChannel(quantized.left, 0);
+    buffer.copyToChannel(quantized.right, 1);
+    this.circleLoopBuffers.set(circleId, buffer);
+    return { buffer, bars: quantized.bars };
+  }
+
+  /** Layers a captured overdub pass onto an existing circle loop buffer and returns `previousBuffer` for undo. */
+  public async finishCircleLoopOverdub(
+    circleId: string,
+    options: { bpm: number; beatsPerBar?: number }
+  ): Promise<{ buffer: AudioBuffer; previousBuffer: AudioBuffer; bars: number }> {
+    const previousBuffer = this.circleLoopBuffers.get(circleId);
+    if (!previousBuffer) {
+      throw new Error('Cannot overdub: this loop circle has no recording yet.');
+    }
+    const session = this.liveLoopCapture;
+    const ctx = this.ctx;
+    if (!session || !ctx) throw new Error('No live loop capture in progress.');
+    const epoch = this.liveLoopCaptureEpoch;
+    if ('port' in session.node) {
+      const port = session.node.port;
+      await new Promise<void>((resolve) => {
+        session.flushWaiters.push(resolve);
+        port.postMessage({ type: 'flush' });
+        window.setTimeout(resolve, 250);
+      });
+    }
+    this.teardownLiveLoopCapture(session);
+    if (epoch !== this.liveLoopCaptureEpoch) throw new Error('Live loop capture was cancelled.');
+    if (this.circleLoopBuffers.get(circleId) !== previousBuffer) {
+      throw new Error('Loop circle changed while overdub was finishing.');
+    }
+    if (session.chunksL.length === 0) throw new Error('No audio was captured.');
+
+    const beatsPerBar = options.beatsPerBar ?? 4;
+    const gap = Math.min(
+      Math.max(0, session.firstFrame - session.startFrame),
+      Math.round(session.sampleRate * LIVE_LOOP_MAX_CAPTURE_SEC)
+    );
+    const left = gap > 0 ? [new Float32Array(gap), ...session.chunksL] : session.chunksL;
+    const right = gap > 0 ? [new Float32Array(gap), ...session.chunksR] : session.chunksR;
+    const loopSec = previousBuffer.length / previousBuffer.sampleRate;
+    const bars = Math.max(1, Math.round((loopSec * options.bpm) / (60 * beatsPerBar)));
+    const quantized = quantizeLoopPcm(
+      left,
+      right,
+      session.sampleRate,
+      options.bpm,
+      bars as LiveLoopLengthBars,
+      beatsPerBar,
+      0
+    );
+
+    let overL = quantized.left;
+    let overR = quantized.right;
+    if (session.sampleRate !== previousBuffer.sampleRate) {
+      overL = resampleLinear(overL, session.sampleRate, previousBuffer.sampleRate);
+      overR = resampleLinear(overR, session.sampleRate, previousBuffer.sampleRate);
+    }
+    const prevL = previousBuffer.getChannelData(0);
+    const prevR = previousBuffer.numberOfChannels > 1 ? previousBuffer.getChannelData(1) : prevL;
+    const mixed = overdubLoopPcm(prevL, prevR, overL, overR);
+    const buffer = ctx.createBuffer(2, previousBuffer.length, previousBuffer.sampleRate);
+    buffer.copyToChannel(mixed.left, 0);
+    buffer.copyToChannel(mixed.right, 1);
+    this.circleLoopBuffers.set(circleId, buffer);
+    return { buffer, previousBuffer, bars };
   }
 
   // -------------------------

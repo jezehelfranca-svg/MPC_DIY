@@ -1,7 +1,13 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Volume2 } from 'lucide-react';
 import { TransportBar } from './components/TransportBar';
+import { MobileBottomDock } from './components/MobileBottomDock';
 import { MpcPadMatrix, type PadPerformMode } from './components/MpcPadMatrix';
+import {
+  isIosDevice,
+  resolveMobileDeckForScreenNavigation,
+  type MobileDeckTab,
+} from './engine/mobileLayout';
 import { QLinkPanel, type QLinkBank, type QLinkParam } from './components/QLinkPanel';
 import { PadLayersPanel, SampleEditorScreen, type PadCaptureSource } from './components/SampleEditorScreen';
 import { SequencerScreen } from './components/SequencerScreen';
@@ -10,6 +16,8 @@ import { TorusMatrixScreen } from './components/TorusMatrixScreen';
 import { MixerScreen } from './components/MixerScreen';
 import { HarmonyLabScreen } from './components/HarmonyLabScreen';
 import { PianoRollScreen } from './components/PianoRollScreen';
+import { LoopCirclesScreen } from './components/LoopCirclesScreen';
+import { useCircleLooper } from './hooks/useCircleLooper';
 import {
   buildPianoRollStepMap,
   pianoRollOnsetSec,
@@ -526,9 +534,9 @@ function isTextEntryTarget(el: Element | null): boolean {
   return false;
 }
 
-type ActiveScreen = 'sampler' | 'chop' | 'sequencer' | 'pianoroll' | 'synth' | 'torus' | 'mixer' | 'harmony';
+type ActiveScreen = 'sampler' | 'chop' | 'sequencer' | 'pianoroll' | 'synth' | 'torus' | 'mixer' | 'harmony' | 'loops';
 
-/** Alt+1..8, in tab order. */
+/** Alt+1..9, in tab order. */
 const SCREEN_HOTKEY_ORDER: readonly ActiveScreen[] = [
   'sampler',
   'chop',
@@ -538,6 +546,7 @@ const SCREEN_HOTKEY_ORDER: readonly ActiveScreen[] = [
   'torus',
   'mixer',
   'harmony',
+  'loops',
 ];
 
 /** F5 is left to the browser (reload). */
@@ -674,6 +683,12 @@ function mixCoachRecommendationValues(
 export default function App() {
   // Navigation & Audio State
   const [activeScreen, setActiveScreen] = useState<ActiveScreen>('sampler');
+  const [mobileDeck, setMobileDeck] = useState<MobileDeckTab>('pads');
+  const isIos = useMemo(
+    () => typeof navigator !== 'undefined' && isIosDevice(navigator.userAgent, navigator.maxTouchPoints),
+    [],
+  );
+  const [iosAudioBannerDismissed, setIosAudioBannerDismissed] = useState(false);
   const [sequencerSubViewRequest, setSequencerSubViewRequest] = useState<{
     view: 'grid' | 'playlist' | 'song' | 'scenes' | 'flow' | 'timeline';
     nonce: number;
@@ -1420,6 +1435,16 @@ export default function App() {
       automationLanes: automationLanesRef.current,
     };
   }, []);
+
+  const circleLooper = useCircleLooper({
+    ensureAudioReady,
+    bpmRef,
+    isPlayingRef,
+    mainMetronomeOnRef: metronomeRef,
+    barAnchorAudioTimeRef,
+    selectedUsbInputId,
+    notify,
+  });
 
   const syncHistoryCounts = useCallback(() => {
     const h = historyRef.current;
@@ -5110,8 +5135,9 @@ export default function App() {
     midiPanicRef.current();
     mpcAudio.stopAll();
     resetLiveLoops();
+    circleLooper.stopAllCircles(true);
     setActiveNotes(new Set());
-  }, [clearLydian, resetLiveLoops, stopAum, stopChopFlip, stopSequencer]);
+  }, [circleLooper.stopAllCircles, clearLydian, resetLiveLoops, stopAum, stopChopFlip, stopSequencer]);
 
   const handlePanic = useCallback(() => {
     haltAllPlayback();
@@ -8668,14 +8694,15 @@ export default function App() {
     { id: 'torus', label: 'Torus Matrix' },
     { id: 'mixer', label: 'Mixer' },
     { id: 'harmony', label: 'Harmony Lab' },
+    { id: 'loops', label: 'Loop Circles' },
   ];
 
   return (
-    <div className="min-h-screen flex flex-col bg-[#0b0d12] text-[#e8ecf4]">
+    <div className="min-h-[100dvh] flex flex-col bg-[#0b0d12] text-[#e8ecf4]">
       {/* Toast Feedback Layer */}
       <div
         aria-live="polite"
-        className="fixed top-16 right-4 z-50 flex flex-col gap-2 pointer-events-none max-w-xs w-full px-2 sm:px-0"
+        className="fixed top-16 right-3 sm:right-4 z-50 flex flex-col gap-2 pointer-events-none max-w-xs w-[calc(100vw-1.5rem)] sm:w-full safe-top"
       >
         {toasts.map((t) => (
           <div
@@ -8694,8 +8721,8 @@ export default function App() {
       </div>
 
       {/* Strict 3-Zone Top Bar */}
-      <header className="bg-[#0e1118] border-b border-[#222836] sticky top-0 z-30">
-        <div className="max-w-[1440px] mx-auto px-4 h-12 flex items-center justify-between gap-8">
+      <header className="bg-[#0e1118] border-b border-[#222836] sticky top-0 z-30 safe-top safe-x">
+        <div className="max-w-[1440px] mx-auto px-3 sm:px-4 h-12 flex items-center justify-between gap-4 sm:gap-8">
           {/* Zone 1: Single-line Brand Wordmark */}
           <h1 className="font-display text-base sm:text-lg font-bold tracking-tight text-white whitespace-nowrap shrink-0">
             MPC Key Studio
@@ -8704,7 +8731,7 @@ export default function App() {
           {/* Zone 2: Clean Single-Line Navigation Links (Desktop) */}
           <nav
             aria-label="Workstation Views"
-            className="hidden md:flex items-center gap-6"
+            className="hidden md:flex items-center gap-4 xl:gap-5 overflow-x-auto no-scrollbar"
           >
             {navItems.map((item) => {
               const active = activeScreen === item.id;
@@ -8712,7 +8739,10 @@ export default function App() {
                 <button
                   key={item.id}
                   type="button"
-                  onClick={() => setActiveScreen(item.id)}
+                  onClick={() => {
+                    setActiveScreen(item.id);
+                    setMobileDeck((cur) => resolveMobileDeckForScreenNavigation(cur));
+                  }}
                   aria-current={active ? 'page' : undefined}
                   className={`py-1 text-sm font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer border-b-2 ${
                     active
@@ -8810,7 +8840,54 @@ export default function App() {
         onLoadProjectFile={(file) => void handleLoadProjectFile(file)}
         onNewProject={() => newProjectDialog.current?.showModal()}
         onOpenHelp={() => setShowShortcuts(true)}
+        htmlAudioFallback={htmlAudioFallback}
+        onToggleHtmlAudioFallback={(enabled) => {
+          setHtmlAudioFallback(enabled);
+          mpcAudio.setHtmlAudioFallback(enabled);
+          if (!enabled) mpcAudio.unlockFromGesture();
+          mpcAudio.playTestChime();
+          notify(
+            enabled
+              ? 'Switched to Mobile <audio> fallback mode.'
+              : 'Switched to low-latency Web Audio engine.',
+            'info',
+          );
+        }}
       />
+
+      {/* iPhone Safari One-Tap Audio Unlock Banner */}
+      {isIos && !audioReady && !iosAudioBannerDismissed && (
+        <div
+          data-testid="ios-audio-unlock-banner"
+          className="bg-amber-500/12 border-b border-amber-500/35 px-3 py-2 flex items-center justify-between gap-2 text-xs text-amber-100 safe-x"
+        >
+          <span className="leading-snug">
+            Tap to unlock iPhone audio (check that the side Silent switch is off).
+          </span>
+          <div className="flex items-center gap-1.5 shrink-0">
+            <button
+              type="button"
+              onClick={() => {
+                mpcAudio.unlockFromGesture();
+                ensureAudioReady();
+                mpcAudio.playTestChime();
+                setIosAudioBannerDismissed(true);
+              }}
+              className="px-2.5 py-1.5 rounded bg-amber-500 text-slate-950 font-semibold text-xs cursor-pointer"
+            >
+              Enable Sound
+            </button>
+            <button
+              type="button"
+              aria-label="Dismiss iPhone audio hint"
+              onClick={() => setIosAudioBannerDismissed(true)}
+              className="px-2 py-1.5 rounded bg-[#1c212e] text-[#9aa5ba] text-xs cursor-pointer"
+            >
+              ×
+            </button>
+          </div>
+        </div>
+      )}
 
       <dialog
         ref={newProjectDialog}
@@ -8882,12 +8959,13 @@ export default function App() {
       />
 
       {/* Main Hardware Workstation Chassis */}
-      <main className="flex-1 max-w-[1440px] w-full mx-auto px-4 py-3 flex flex-col gap-3">
-        {/* Mobile View Switcher (non-sticky so sticky height stays well under 15%) */}
+      <main className="flex-1 max-w-[1440px] w-full mx-auto px-2.5 sm:px-4 py-2.5 sm:py-3 pb-24 lg:pb-3 safe-x flex flex-col gap-3">
+        {/* Mobile Studio Screen Switcher (shown on < md inside Studio deck, or quick jump on mobile) */}
         <div
           role="tablist"
           aria-label="Mobile Workstation Views"
-          className="flex md:hidden items-center gap-1.5 overflow-x-auto pb-1"
+          data-testid="mobile-screen-switcher"
+          className={`${mobileDeck === 'screen' ? 'flex' : 'hidden'} md:hidden items-center gap-1.5 overflow-x-auto no-scrollbar pb-0.5`}
         >
           {navItems.map((item) => {
             const active = activeScreen === item.id;
@@ -8897,8 +8975,11 @@ export default function App() {
                 type="button"
                 role="tab"
                 aria-selected={active}
-                onClick={() => setActiveScreen(item.id)}
-                className={`px-3 py-1.5 rounded-md text-xs font-semibold whitespace-nowrap shrink-0 cursor-pointer ${
+                onClick={() => {
+                  setActiveScreen(item.id);
+                  setMobileDeck('screen');
+                }}
+                className={`min-h-[36px] px-3 py-1.5 rounded-md text-xs font-semibold whitespace-nowrap shrink-0 cursor-pointer ${
                   active
                     ? 'bg-rose-600 text-white'
                     : 'bg-[#151926] text-[#9aa5ba] border border-[#242b3c]'
@@ -8910,10 +8991,51 @@ export default function App() {
           })}
         </div>
 
+        {/* Mobile Live Loop Recording Banner (visible while performing on Pads / Keys on iPhone) */}
+        {circleLooper.activeCaptureCircle && mobileDeck !== 'screen' && (
+          <div
+            data-testid="mobile-loop-rec-banner"
+            className="lg:hidden flex items-center justify-between gap-2 px-3 py-2 rounded-lg bg-rose-500/15 border border-rose-500/50 text-xs text-rose-100"
+          >
+            <div className="flex items-center gap-2 min-w-0">
+              <span className="w-2 h-2 rounded-full bg-rose-500 animate-pulse shrink-0" />
+              <span className="font-semibold truncate">
+                {circleLooper.activeCaptureCircle.status === 'armed'
+                  ? circleLooper.activeCaptureCircle.loopStartAt === undefined
+                    ? `Waiting for input · ${circleLooper.activeCaptureCircle.name} (Beat ${circleLooper.looperBeat}/4)`
+                    : `Armed · ${circleLooper.activeCaptureCircle.name}`
+                  : `Recording · ${circleLooper.activeCaptureCircle.name} (Beat ${circleLooper.looperBeat}/4)`}
+              </span>
+            </div>
+            <div className="flex items-center gap-1.5 shrink-0">
+              <button
+                type="button"
+                onClick={() => circleLooper.tapCircle(circleLooper.activeCaptureCircle!.id)}
+                className="px-2.5 py-1 rounded bg-rose-600 text-white font-semibold cursor-pointer"
+              >
+                {circleLooper.activeCaptureCircle.status === 'armed' ? 'Cancel' : 'Finish'}
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setActiveScreen('loops');
+                  setMobileDeck('screen');
+                }}
+                className="px-2.5 py-1 rounded bg-[#1c2232] border border-[#343f57] text-[#e2e8f0] font-semibold cursor-pointer"
+              >
+                Loops
+              </button>
+            </div>
+          </div>
+        )}
+
         {/* Upper Deck: 16 MPC Pads + Central Multi-Mode Touchscreen + Q-Link Encoders */}
         <div className="grid grid-cols-1 lg:grid-cols-12 gap-3 items-stretch">
           {/* Left: 4x4 MPC Pad Matrix */}
-          <div className="lg:col-span-4 xl:col-span-4 flex flex-col">
+          <div
+            data-testid="deck-pads-panel"
+            className={`${mobileDeck === 'pads' ? 'flex' : 'hidden'} lg:flex lg:col-span-4 xl:col-span-4 flex-col min-w-0`}
+          >
             <MpcPadMatrix
               padFxScope={padFxScope}
               activeBank={activeBank}
@@ -8991,9 +9113,10 @@ export default function App() {
           {/* Center: Multi-Mode MPC Touchscreen LCD */}
           <section
             aria-label="MPC Touchscreen Display"
-            className={`${
+            data-testid="deck-screen-panel"
+            className={`${mobileDeck === 'screen' ? 'flex' : 'hidden'} lg:flex ${
               rightSidebarTab === 'layers' ? 'lg:col-span-5 xl:col-span-5' : 'lg:col-span-6 xl:col-span-6'
-            } bg-[#131722] border border-[#232938] rounded-lg p-4 flex flex-col`}
+            } bg-[#131722] border border-[#232938] rounded-lg p-3 sm:p-4 flex-col min-w-0 overflow-x-hidden`}
           >
             <ErrorBoundary
               key={activeScreen}
@@ -9523,6 +9646,37 @@ export default function App() {
               />
             )}
 
+            {activeScreen === 'loops' && (
+              <LoopCirclesScreen
+                circles={circleLooper.circles}
+                selectedCircleId={circleLooper.selectedCircleId}
+                captureSource={circleLooper.captureSource}
+                loopBars={circleLooper.loopBars}
+                tapMode={circleLooper.tapMode}
+                waitForInput={circleLooper.waitForInput}
+                metronomeOn={circleLooper.metronomeOn}
+                looperBeat={circleLooper.looperBeat}
+                looperClockActive={circleLooper.looperClockActive}
+                bpm={bpm}
+                currentStep={currentStep}
+                isPlaying={isPlaying}
+                onSelectCircle={circleLooper.setSelectedCircleId}
+                onTapCircle={circleLooper.tapCircle}
+                onCaptureSourceChange={circleLooper.setCaptureSource}
+                onLoopBarsChange={circleLooper.setLoopBars}
+                onTapModeChange={circleLooper.setTapMode}
+                onWaitForInputChange={circleLooper.setWaitForInput}
+                onMetronomeOnChange={circleLooper.setMetronomeOn}
+                onUpdateCircle={circleLooper.updateCircle}
+                onArmOverdubCircle={circleLooper.armOverdubCircle}
+                onUndoCircleOverdub={circleLooper.undoCircleOverdub}
+                onClearCircle={circleLooper.clearCircle}
+                onPlayAllCircles={circleLooper.playAllCircles}
+                onStopAllCircles={() => circleLooper.stopAllCircles(false)}
+                onClearAllCircles={circleLooper.clearAllCircles}
+              />
+            )}
+
             {activeScreen === 'mixer' && (
               <MixerScreen
                 activeBank={activeBank}
@@ -9620,9 +9774,10 @@ export default function App() {
 
           {/* Right: Q-Link Encoders or Docked Pad Layers Sidebar */}
           <div
-            className={`${
+            data-testid="deck-fx-panel"
+            className={`${mobileDeck === 'fx' ? 'flex' : 'hidden'} lg:flex ${
               rightSidebarTab === 'layers' ? 'lg:col-span-3 xl:col-span-3' : 'lg:col-span-2 xl:col-span-2'
-            } flex flex-col gap-2`}
+            } flex-col gap-2 min-w-0`}
           >
             <div
               role="tablist"
@@ -9685,10 +9840,24 @@ export default function App() {
                 />
               </aside>
             )}
+            {/* Mobile-only PerformFX Strip inside Q-Links / FX deck for direct touch performance */}
+            <div className="lg:hidden">
+              <PerformFxStrip
+                values={performFx}
+                hold={performHold}
+                onChange={handlePerformFx}
+                onHoldChange={setPerformHold}
+                onReset={handlePerformReset}
+              />
+            </div>
           </div>
         </div>
 
         {/* Lower Deck: Full-Width MPC Keybed MIDI Controller */}
+        <div
+          data-testid="deck-keys-panel"
+          className={`${mobileDeck === 'keys' ? 'block' : 'hidden'} lg:block min-w-0`}
+        >
         <MpcKeybed
           baseOctave={baseOctave}
           activeNotes={activeNotes}
@@ -9721,7 +9890,19 @@ export default function App() {
           onNoteOn={(n, v) => triggerNoteOn(n, v)}
           onNoteOff={triggerNoteOff}
         />
+        </div>
       </main>
+
+      {/* Fixed Thumb-Friendly Bottom Deck Navigation for iPhone / Mobile (< lg) */}
+      <MobileBottomDock
+        activeDeck={mobileDeck}
+        onSelectDeck={setMobileDeck}
+        activeBank={activeBank}
+        baseOctave={baseOctave}
+        activeScreen={activeScreen}
+        isRecording={isRecording || isOverdub}
+        isPlaying={isPlaying}
+      />
     </div>
   );
 }

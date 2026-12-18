@@ -1,4 +1,4 @@
-import React, { useRef } from 'react';
+import React, { useRef, useState } from 'react';
 import {
   Play,
   Square,
@@ -17,6 +17,10 @@ import {
   AlertTriangle,
   Clock,
   X,
+  SlidersHorizontal,
+  ChevronDown,
+  ChevronUp,
+  Smartphone,
 } from 'lucide-react';
 import { getCountInBeats, isCountInAccentBeat, type CountInBars } from '../engine/mpcWorkflows';
 import type { PlaybackSource } from '../engine/flow';
@@ -105,6 +109,9 @@ interface TransportBarProps {
   onOpenMidiSettings?: () => void;
   midiSyncStatus?: MidiSyncRuntimeStatus;
   onDismissSyncWarning?: () => void;
+  // ── iPhone / Mobile Audio helper ──
+  htmlAudioFallback?: boolean;
+  onToggleHtmlAudioFallback?: (enabled: boolean) => void;
 }
 
 export const TransportBar: React.FC<TransportBarProps> = ({
@@ -153,8 +160,11 @@ export const TransportBar: React.FC<TransportBarProps> = ({
   onOpenMidiSettings,
   midiSyncStatus,
   onDismissSyncWarning,
+  htmlAudioFallback = false,
+  onToggleHtmlAudioFallback,
 }) => {
   const loadInputRef = useRef<HTMLInputElement>(null);
+  const [mobileToolsOpen, setMobileToolsOpen] = useState(false);
   const countInTotal = getCountInBeats(countInBars);
   const countingIn = countInBeat != null && countInTotal > 0 && countInBeat >= 0 && countInBeat < countInTotal;
   const countAccent = countingIn && isCountInAccentBeat(countInBeat);
@@ -172,8 +182,354 @@ export const TransportBar: React.FC<TransportBarProps> = ({
   return (
     <section
       aria-label="MPC Transport Controls"
-      className="bg-[#12151e] border-b border-[#232836] px-4 py-2.5"
+      className="bg-[#12151e] border-b border-[#232836] px-2.5 sm:px-4 py-2 md:py-2.5 safe-x"
     >
+      {/* Shared hidden project file input (used by both mobile and desktop buttons) */}
+      <input
+        ref={loadInputRef}
+        type="file"
+        accept=".json,.mpc.json,application/json"
+        className="hidden"
+        tabIndex={-1}
+        aria-hidden="true"
+        onChange={(e) => {
+          const file = e.target.files?.[0];
+          // Reset so picking the same file again still fires onChange.
+          e.target.value = '';
+          if (file) onLoadProjectFile?.(file);
+        }}
+      />
+
+      {/* ── iPhone / Compact Mobile Transport (< md) ── */}
+      <div className="md:hidden flex flex-col gap-2" data-testid="mobile-transport-bar">
+        <div className="flex items-center justify-between gap-1.5">
+          {/* Core Play / Stop / Rec touch targets */}
+          <div className="flex items-center gap-1 shrink-0">
+            <button
+              type="button"
+              onClick={onTogglePlay}
+              aria-pressed={isPlaying}
+              aria-label={isPlaying ? 'Pause' : 'Play'}
+              data-testid="mobile-play-btn"
+              className={`min-h-[40px] min-w-[42px] px-2.5 rounded-md text-xs font-semibold flex items-center justify-center gap-1 transition-colors cursor-pointer ${
+                isPlaying
+                  ? 'bg-emerald-600 text-white'
+                  : 'bg-[#1c212e] active:bg-[#252c3d] text-[#dce2ee] border border-[#2d3548]'
+              }`}
+            >
+              <Play className="w-4 h-4 fill-current" />
+            </button>
+
+            <button
+              type="button"
+              onClick={onStop}
+              aria-label="Stop"
+              data-testid="mobile-stop-btn"
+              className="min-h-[40px] min-w-[40px] px-2 rounded-md text-xs font-semibold bg-[#1c212e] active:bg-[#252c3d] text-[#dce2ee] border border-[#2d3548] flex items-center justify-center transition-colors cursor-pointer"
+            >
+              <Square className="w-3.5 h-3.5 fill-current" />
+            </button>
+
+            <button
+              type="button"
+              onClick={onToggleRecord}
+              aria-pressed={isRecording}
+              aria-label="Record"
+              data-testid="mobile-rec-btn"
+              className={`min-h-[40px] min-w-[40px] px-2 rounded-md text-xs font-semibold flex items-center justify-center transition-colors cursor-pointer ${
+                isRecording
+                  ? 'bg-rose-600 text-white'
+                  : 'bg-[#1c212e] active:bg-[#2b1f28] text-rose-300 border border-[#3a2630]'
+              }`}
+            >
+              <Circle className="w-3.5 h-3.5 fill-current" />
+            </button>
+          </div>
+
+          {/* Compact Bar:Beat + BPM Tap LCD */}
+          <div className="flex-1 min-w-0 bg-[#090b10] border border-[#242a38] rounded-md px-2 py-1 flex items-center justify-between gap-1.5">
+            <div className="min-w-0">
+              <div className="font-mono text-[11px] font-semibold text-amber-400 tabular-nums leading-tight">
+                {stepLabel}
+              </div>
+              <div className="font-mono text-[9px] text-[#7f8ba1] uppercase leading-tight whitespace-nowrap">
+                {countingIn
+                  ? `CNT ${countInBeat + 1}/${countInTotal}`
+                  : `${bpm} BPM · ${
+                      playbackSource === 'timeline'
+                        ? 'TL'
+                        : playbackSource === 'flow'
+                          ? 'FLW'
+                          : playbackSource === 'take'
+                            ? 'TAK'
+                            : playbackSource === 'song'
+                              ? 'SNG'
+                              : 'PTN'
+                    }`}
+              </div>
+            </div>
+            <button
+              type="button"
+              onClick={onTapTempo}
+              className="min-h-[30px] px-2 rounded bg-[#1b202e] active:bg-[#262d40] border border-[#2f374b] text-[10px] font-semibold text-[#d2dae8] shrink-0 cursor-pointer"
+            >
+              Tap
+            </button>
+          </div>
+
+          {/* Click + Tools Drawer Toggle */}
+          <div className="flex items-center gap-1 shrink-0">
+            <button
+              type="button"
+              onClick={onToggleMetronome}
+              aria-pressed={metronomeOn}
+              aria-label="Toggle Metronome Click"
+              className={`min-h-[40px] min-w-[38px] px-2 rounded-md flex items-center justify-center transition-colors cursor-pointer ${
+                metronomeOn
+                  ? 'bg-amber-500/20 text-amber-300 border border-amber-500/50'
+                  : 'bg-[#1c212e] text-[#9aa5ba] border border-[#2d3548]'
+              }`}
+            >
+              {metronomeOn ? <Volume2 className="w-4 h-4" /> : <VolumeX className="w-4 h-4" />}
+            </button>
+
+            <button
+              type="button"
+              data-testid="mobile-tools-toggle"
+              aria-expanded={mobileToolsOpen}
+              aria-label="Toggle Studio Transport Tools"
+              onClick={() => setMobileToolsOpen((open) => !open)}
+              className={`min-h-[40px] px-2.5 rounded-md text-[11px] font-semibold flex items-center gap-1 border transition-colors cursor-pointer ${
+                mobileToolsOpen
+                  ? 'bg-amber-500 text-slate-950 border-amber-400'
+                  : 'bg-[#1c212e] text-[#d2dae8] border-[#2d3548]'
+              }`}
+            >
+              <SlidersHorizontal className="w-3.5 h-3.5" />
+              <span>Tools</span>
+              {mobileToolsOpen ? <ChevronUp className="w-3 h-3" /> : <ChevronDown className="w-3 h-3" />}
+            </button>
+          </div>
+        </div>
+
+        {/* Collapsible iPhone Transport & Project Drawer */}
+        {mobileToolsOpen && (
+          <div
+            data-testid="mobile-tools-drawer"
+            className="bg-[#0d1018] border border-[#242b3c] rounded-lg p-2.5 flex flex-col gap-2.5"
+          >
+            {/* Row 1: Tempo + Swing */}
+            <div className="grid grid-cols-2 gap-2">
+              <div className="bg-[#131722] border border-[#232938] rounded-md px-2.5 py-2 flex items-center justify-between gap-2">
+                <label htmlFor="mobile-transport-bpm" className="text-[11px] font-medium text-[#8d98ae]">
+                  BPM
+                </label>
+                <input
+                  id="mobile-transport-bpm"
+                  type="number"
+                  inputMode="numeric"
+                  min={40}
+                  max={200}
+                  value={bpm}
+                  onChange={(e) => onBpmChange(Math.max(40, Math.min(200, Number(e.target.value) || 92)))}
+                  className="w-16 bg-[#0b0e15] border border-[#2b3245] rounded px-2 py-1 font-mono font-semibold text-[#f1f5f9] tabular-nums text-right"
+                />
+              </div>
+
+              <div className="bg-[#131722] border border-[#232938] rounded-md px-2.5 py-2 flex flex-col gap-1">
+                <div className="flex items-center justify-between text-[11px]">
+                  <label htmlFor="mobile-transport-swing" className="text-[#8d98ae]">Swing</label>
+                  <span className="font-mono text-amber-300 tabular-nums">{swing}%</span>
+                </div>
+                <input
+                  id="mobile-transport-swing"
+                  type="range"
+                  min={50}
+                  max={75}
+                  step={1}
+                  value={swing}
+                  onChange={(e) => onSwingChange(Number(e.target.value))}
+                  className="studio-slider w-full"
+                />
+              </div>
+            </div>
+
+            {/* Row 2: Overdub, Rec WAV, ERASE, Count-in, Stop All */}
+            <div className="grid grid-cols-3 gap-1.5">
+              <button
+                type="button"
+                onClick={onToggleOverdub}
+                aria-pressed={isOverdub}
+                className={`min-h-[38px] px-2 rounded-md text-xs font-semibold cursor-pointer ${
+                  isOverdub
+                    ? 'bg-amber-500 text-slate-950'
+                    : 'bg-[#1c212e] text-[#c7d0e0] border border-[#2d3548]'
+                }`}
+              >
+                Overdub
+              </button>
+
+              <button
+                type="button"
+                onClick={onToggleMasterRecording}
+                aria-pressed={isMasterRecording || masterRecArmed}
+                className={`min-h-[38px] px-2 rounded-md text-xs font-semibold flex items-center justify-center gap-1 cursor-pointer ${
+                  masterRecArmed
+                    ? 'bg-rose-900/60 text-rose-200 border border-rose-500/60 animate-pulse'
+                    : isMasterRecording
+                      ? 'bg-rose-600 text-white animate-pulse'
+                      : 'bg-[#1c212e] text-rose-300 border border-[#3a2630]'
+                }`}
+              >
+                <span>●</span>
+                <span>{masterRecArmed ? 'Armed' : isMasterRecording ? recClock : 'Rec WAV'}</span>
+              </button>
+
+              <button
+                type="button"
+                onClick={onPanic}
+                className="min-h-[38px] px-2 rounded-md text-xs font-semibold bg-[#1c212e] text-rose-200 border border-rose-500/35 flex items-center justify-center gap-1 cursor-pointer"
+              >
+                <OctagonX className="w-3.5 h-3.5" />
+                <span>Stop All</span>
+              </button>
+
+              <button
+                type="button"
+                onClick={onToggleErase}
+                disabled={!onToggleErase}
+                aria-pressed={eraseActive}
+                className={`min-h-[38px] px-2 rounded-md text-xs font-semibold flex items-center justify-center gap-1 cursor-pointer disabled:opacity-40 ${
+                  eraseActive
+                    ? 'bg-amber-500 text-slate-950'
+                    : 'bg-[#1c212e] text-amber-300 border border-[#3a3126]'
+                }`}
+              >
+                <Eraser className="w-3.5 h-3.5" />
+                <span>ERASE</span>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => onCountInBarsChange?.(NEXT_COUNT_IN[countInBars])}
+                disabled={!onCountInBarsChange}
+                className={`min-h-[38px] px-2 rounded-md text-xs font-medium flex items-center justify-center gap-1 cursor-pointer disabled:opacity-40 ${
+                  countInBars > 0
+                    ? 'bg-sky-500/15 text-sky-200 border border-sky-500/50'
+                    : 'bg-[#1c212e] text-[#9aa5ba] border border-[#2d3548]'
+                }`}
+              >
+                <Timer className="w-3.5 h-3.5" />
+                <span>{COUNT_IN_LABEL[countInBars]}</span>
+              </button>
+
+              <div className="grid grid-cols-2 gap-1">
+                <button
+                  type="button"
+                  onClick={onUndo}
+                  disabled={!canUndo || !onUndo}
+                  aria-label="Undo"
+                  className="min-h-[38px] rounded-md bg-[#1c212e] text-[#c7d0e0] border border-[#2d3548] flex items-center justify-center disabled:opacity-40 cursor-pointer"
+                >
+                  <Undo2 className="w-4 h-4" />
+                </button>
+                <button
+                  type="button"
+                  onClick={onRedo}
+                  disabled={!canRedo || !onRedo}
+                  aria-label="Redo"
+                  className="min-h-[38px] rounded-md bg-[#1c212e] text-[#c7d0e0] border border-[#2d3548] flex items-center justify-center disabled:opacity-40 cursor-pointer"
+                >
+                  <Redo2 className="w-4 h-4" />
+                </button>
+              </div>
+            </div>
+
+            {/* Row 3: Project + MIDI + Help */}
+            <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-[#1e2432]">
+              <div className="flex items-center gap-1.5 min-w-0">
+                <span className="text-xs font-semibold text-[#dce2ee] truncate max-w-[150px]">{projectName}</span>
+                <span className={`px-1.5 py-0.5 rounded border font-mono text-[10px] shrink-0 ${badge.className}`}>
+                  {badge.label}
+                </span>
+              </div>
+              <div className="flex flex-wrap items-center gap-1.5">
+                <button
+                  type="button"
+                  onClick={onSaveProjectFile}
+                  disabled={!onSaveProjectFile}
+                  className="min-h-[34px] px-2.5 rounded text-xs font-medium bg-[#1c212e] text-[#dce2ee] border border-[#2d3548] flex items-center gap-1 cursor-pointer disabled:opacity-40"
+                >
+                  <Save className="w-3.5 h-3.5" />
+                  <span>Save</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => loadInputRef.current?.click()}
+                  disabled={!onLoadProjectFile}
+                  className="min-h-[34px] px-2.5 rounded text-xs font-medium bg-[#1c212e] text-[#dce2ee] border border-[#2d3548] flex items-center gap-1 cursor-pointer disabled:opacity-40"
+                >
+                  <FolderOpen className="w-3.5 h-3.5" />
+                  <span>Load</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={onNewProject}
+                  disabled={!onNewProject}
+                  className="min-h-[34px] px-2.5 rounded text-xs font-medium bg-[#1c212e] text-[#dce2ee] border border-[#2d3548] flex items-center gap-1 cursor-pointer disabled:opacity-40"
+                >
+                  <FilePlus className="w-3.5 h-3.5" />
+                  <span>New</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={onOpenMidiSettings}
+                  className="min-h-[34px] px-2.5 rounded text-xs font-mono bg-[#181d2b] text-amber-300 border border-[#2a3348] flex items-center gap-1 cursor-pointer"
+                >
+                  <Radio className="w-3.5 h-3.5" />
+                  <span>MIDI</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={onOpenHelp}
+                  disabled={!onOpenHelp}
+                  aria-label="Help and shortcuts"
+                  className="min-h-[34px] min-w-[34px] rounded text-xs font-bold bg-[#1c212e] text-[#dce2ee] border border-[#2d3548] flex items-center justify-center cursor-pointer disabled:opacity-40"
+                >
+                  ?
+                </button>
+              </div>
+            </div>
+
+            {/* Row 4: iPhone Audio Mode & Home Screen Tip */}
+            <div className="bg-[#131722] border border-[#232938] rounded-md px-2.5 py-2 flex items-center justify-between gap-2 text-[11px] text-[#9aa5ba]">
+              <div className="flex items-start gap-2 min-w-0">
+                <Smartphone className="w-4 h-4 text-amber-400 shrink-0 mt-0.5" />
+                <div className="leading-snug">
+                  <div className="text-[#e2e8f0] font-medium">iPhone Tip</div>
+                  <div>Turn silent switch off for sound. Share → Add to Home Screen for full-screen mode.</div>
+                </div>
+              </div>
+              {onToggleHtmlAudioFallback && (
+                <button
+                  type="button"
+                  onClick={() => onToggleHtmlAudioFallback(!htmlAudioFallback)}
+                  className={`min-h-[34px] px-2.5 rounded text-[11px] font-semibold shrink-0 border cursor-pointer ${
+                    htmlAudioFallback
+                      ? 'bg-amber-500 text-slate-950 border-amber-400'
+                      : 'bg-[#1c212e] text-[#dce2ee] border-[#2d3548]'
+                  }`}
+                >
+                  {htmlAudioFallback ? 'iOS Fallback On' : 'iOS Fallback'}
+                </button>
+              )}
+            </div>
+          </div>
+        )}
+      </div>
+
+      {/* ── Desktop & Tablet Transport (>= md) ── */}
+      <div className="hidden md:block">
       <div className="max-w-[1440px] mx-auto flex flex-wrap items-center justify-between gap-3">
         {/* Left: Core Hardware Transport Buttons */}
         <div className="flex items-center gap-1.5">
@@ -559,20 +915,6 @@ export const TransportBar: React.FC<TransportBarProps> = ({
               Load <span className="hidden sm:inline font-mono">.mpc.json</span>
             </span>
           </button>
-          <input
-            ref={loadInputRef}
-            type="file"
-            accept=".json,.mpc.json,application/json"
-            className="hidden"
-            tabIndex={-1}
-            aria-hidden="true"
-            onChange={(e) => {
-              const file = e.target.files?.[0];
-              // Reset so picking the same file again still fires onChange.
-              e.target.value = '';
-              if (file) onLoadProjectFile?.(file);
-            }}
-          />
           <button
             type="button"
             onClick={onNewProject}
@@ -594,6 +936,7 @@ export const TransportBar: React.FC<TransportBarProps> = ({
             ?
           </button>
         </div>
+      </div>
       </div>
 
       {/* Prominent Clock-Loss Warning Strip (PR 13) */}

@@ -19,7 +19,9 @@ export default defineConfig(({mode}) => {
             {
               name: 'strip-remote-fonts',
               transformIndexHtml(html: string): string {
-                return html.replace(/\s*<link[^>]*fonts\.(googleapis|gstatic)\.com[^>]*>/g, '');
+                return html
+                  .replace(/\s*<link[^>]*fonts\.(googleapis|gstatic)\.com[^>]*>/g, '')
+                  .replace(/\s*<link[^>]*href="\/(manifest\.json|apple-touch-icon\.png)"[^>]*>/g, '');
               },
             },
           ]

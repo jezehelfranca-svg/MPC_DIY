@@ -38,7 +38,7 @@ export const QuickPatchBar: React.FC<QuickPatchBarProps> = memo(
         data-testid="quick-patch-bar"
         role="group"
         aria-label="Quick Synth Patches"
-        className="flex flex-nowrap items-center gap-1 overflow-x-auto max-w-full"
+        className="flex flex-nowrap items-center gap-1 overflow-x-auto no-scrollbar max-w-full"
       >
         {slots.slice(0, 8).map((slot) => {
           const active = !!activeCatalogId && slot.catalogId === activeCatalogId;

@@ -551,7 +551,7 @@ export const SequencerScreen: React.FC<SequencerScreenProps> = ({
               </button>
             </div>
 
-            <div className="flex items-center gap-1.5 bg-[#0d1018] border border-sky-500/40 rounded px-1.5 py-1">
+            <div className="flex flex-wrap items-center gap-1.5 bg-[#0d1018] border border-sky-500/40 rounded px-1.5 py-1 max-w-full">
               <select
                 aria-label="Resample target pad"
                 value={resamplePadId}
