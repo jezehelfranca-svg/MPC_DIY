@@ -6746,6 +6746,13 @@ export default function App() {
         endNorm: 1,
         loopBpm: slot.recordedBpm,
         loopBars: bars,
+        // Drop stale layer / zone / slice config so playback uses the new single buffer
+        layers: undefined,
+        layerPlayMode: undefined,
+        zoneLayout: undefined,
+        sourcePadId: undefined,
+        chopSampleId: undefined,
+        release: undefined,
       });
       setBufferRevision((r) => r + 1);
       setProjectAudioRev((r) => r + 1);
