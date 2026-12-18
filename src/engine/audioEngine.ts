@@ -17,6 +17,8 @@ import { resolveLayersToTrigger, resolveSimultaneousPads } from './padLayers';
 import type { PadConfig, PadSubmixId } from './sequencerLogic';
 import { ensureWorkletModule, getPluginDefaultParams } from './fx/pluginRegistry';
 import type { MpcFxPlugin, MpcFxPluginState, PadFxScope } from './fx/types';
+import { PluginChainRuntime } from './plugins/pluginChain';
+import type { PluginSlot } from './plugins/pluginSlots';
 import {
   overdubLoopPcm,
   quantizeLoopPcm,
@@ -386,6 +388,8 @@ export class MpcAudioEngine {
   private patch: SynthPatch = JSON.parse(JSON.stringify(DEFAULT_PATCH));
   private synthVoices = new Map<string, ActiveSynthVoice>();
   private performFx: PerformFxChain | null = null;
+  private masterInserts: PluginChainRuntime | null = null;
+  private masterInsertSlots: readonly PluginSlot[] = [];
   private performGateTimer: number | null = null;
   private tempoBpm = 90;
   private tapeRate = 1;
@@ -569,7 +573,11 @@ export class MpcAudioEngine {
       // Performance FX strip sits between the mix and the master compressor
       this.performFx = new PerformFxChain(ctx);
       this.performFx.setTempo(this.tempoBpm, 0);
-      this.masterGain.connect(this.performFx.input);
+      // Master plugin inserts (WAM / built-in) sit between the mix and the Perform FX strip
+      this.masterInserts = new PluginChainRuntime(ctx);
+      this.masterGain.connect(this.masterInserts.input);
+      this.masterInserts.output.connect(this.performFx.input);
+      if (this.masterInsertSlots.length) void this.masterInserts.sync(this.masterInsertSlots);
       this.performFx.output.connect(this.compressor);
       this.compressor.connect(this.analyser);
       this.buildOutputStage(ctx, this.analyser);
@@ -717,6 +725,16 @@ export class MpcAudioEngine {
   // -------------------------------------------------------------------------
   // Pad FX (selective per-pad insert in front of the drum / sub / loop buses)
   // -------------------------------------------------------------------------
+
+  /** Master insert chain: the desired slots are remembered and applied as soon as the context exists. */
+  public setMasterInserts(slots: readonly PluginSlot[], opts: { applyState?: boolean } = {}): Promise<void> {
+    this.masterInsertSlots = slots;
+    return this.masterInserts ? this.masterInserts.sync(slots, opts) : Promise.resolve();
+  }
+
+  public getMasterInsertChain(): PluginChainRuntime | null {
+    return this.masterInserts;
+  }
 
   public setPadFxScope(scope: PadFxScope): void {
     this.padFxScope = scope === 'all' ? 'all' : 'selected';
