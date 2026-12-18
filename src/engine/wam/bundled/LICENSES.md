@@ -1,0 +1,33 @@
+# Bundled WAM plugins – credits & licenses
+
+Source: npm package `wam-community@0.4.9` (`dist/plugins/burns-audio/{delay,distortion,simpleEQ}/index.js`),
+which redistributes `burns-audio-wam@0.2.x` (https://github.com/boourns/burns-audio-wam),
+the "stock" plugins of https://sequencer.party by Tom Burns.
+Declared license (npm `burns-audio-wam` package.json): **MIT**. Files are unmodified webpack
+builds; any patching (import.meta.url, data: worklet URLs, descriptor injection) happens at
+load time in `../wamLoader.ts`. Each bundle also embeds `@webaudiomodules/sdk` (MIT) and `preact` (MIT).
+
+| File | Plugin | Identifier |
+|---|---|---|
+| delay.js.txt | Simple Delay | com.sequencerParty.simpleDelay |
+| distortion.js.txt | Simple Distortion | com.sequencerParty.simpleDistortion |
+| simpleEq.js.txt | Simple EQ | com.sequencerParty.simpleEQ |
+
+Note: the upstream repo contains no standalone LICENSE file; the MIT declaration is from package metadata.
+
+## MIT License (Tom Burns / Sequencer Party; WebAudioModules Working Group for the SDK; Jason Miller for preact)
+
+Permission is hereby granted, free of charge, to any person obtaining a copy of this software and
+associated documentation files (the "Software"), to deal in the Software without restriction,
+including without limitation the rights to use, copy, modify, merge, publish, distribute,
+sublicense, and/or sell copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all copies or
+substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT
+NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND
+NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM,
+DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT
+OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.

@@ -65,6 +65,7 @@ import {
   type PadFxScope,
   type StoredCommunityFxPlugin,
 } from './fx/types';
+import { sanitizeChains, type PluginChains } from './plugins/pluginSlots';
 
 const MAX_COMMUNITY_FX_PLUGINS = 16;
 const MAX_FX_STATE_PARAMS = 64;
@@ -131,6 +132,8 @@ export interface MpcProjectV1 {
   submixMix?: SubmixMix;
   /** Pad FX: which pads feed the Pad FX insert (default 'selected'). */
   padFxScope?: PadFxScope;
+  /** Plugin insert chains (WAM slots), keyed 'master' or 'track:<id>'. */
+  pluginChains?: PluginChains;
   /** Pad FX: the active plugin's id, bypass and parameter values (null = none loaded). */
   activePadFx?: MpcFxPluginState | null;
   /** Pad FX: user-imported plugins (source only; descriptors are re-derived on load). */
@@ -187,6 +190,8 @@ export interface ProjectSnapshot {
   padFxScope?: PadFxScope;
   activePadFx?: MpcFxPluginState | null;
   communityFxPlugins?: StoredCommunityFxPlugin[];
+  /** Plugin insert chains (master now, tracks later): WAM / built-in slots with saved plugin state. */
+  pluginChains?: PluginChains;
 }
 
 export function projectRequiresV2(
@@ -512,6 +517,10 @@ export function serializeProject(input: ProjectSnapshot, options: SerializeOptio
   if (input.submixMix) {
     const mix = sanitizeSubmixMix(input.submixMix);
     if (mix) doc.submixMix = mix;
+  }
+  if (input.pluginChains) {
+    const pluginChains = sanitizeChains(input.pluginChains);
+    if (Object.keys(pluginChains).length > 0) doc.pluginChains = pluginChains;
   }
   if (input.padFxScope !== undefined) doc.padFxScope = oneOf(input.padFxScope, PAD_FX_SCOPES, 'selected');
   if (input.activePadFx !== undefined) doc.activePadFx = sanitizeMpcFxPluginState(input.activePadFx);
@@ -1378,6 +1387,7 @@ export function deserializeProject(raw: unknown, options: DeserializeOptions = {
   const padFxScope = oneOf(raw.padFxScope, PAD_FX_SCOPES, 'selected');
   const activePadFx = sanitizeMpcFxPluginState(raw.activePadFx);
   const communityFxPlugins = sanitizeStoredCommunityFxPlugins(raw.communityFxPlugins, warnings);
+  const pluginChains = sanitizeChains(raw.pluginChains);
   const resolvedVersion: 1 | 2 =
     version === 2 || flowArrangement || takes || timelineSession || (automationLanes && automationLanes.length > 0)
       ? 2
@@ -1408,6 +1418,7 @@ export function deserializeProject(raw: unknown, options: DeserializeOptions = {
       padFxScope,
       ...(activePadFx ? { activePadFx } : {}),
       ...(communityFxPlugins.length > 0 ? { communityFxPlugins } : {}),
+      ...(Object.keys(pluginChains).length > 0 ? { pluginChains } : {}),
     },
   };
 }

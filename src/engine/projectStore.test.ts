@@ -911,6 +911,17 @@ test('Pad FX: pad.fxEnabled, padFxScope, activePadFx and communityFxPlugins roun
   assert.deepEqual(project.communityFxPlugins, communityFxPlugins);
 });
 
+test('Plugin chains: master WAM slots and saved plugin state round-trip; garbage is dropped', () => {
+  const slot = { id: 's1', kind: 'fx', source: 'wam', pluginId: 'com.sequencerParty.simpleDelay', bypass: false, mix: 0.4, state: { time: 0.3 } };
+  const json = JSON.stringify(serializeProject(makeSnapshot({ pluginChains: { master: [slot as never] } })));
+  const { project } = parseProjectJsonString(json) as { project: { pluginChains?: Record<string, unknown[]> } };
+  assert.deepEqual(project.pluginChains?.master, [slot]);
+  const bad = JSON.parse(json);
+  bad.pluginChains = { master: [{ kind: 'nope' }], __proto__: [] };
+  const again = parseProjectJsonString(JSON.stringify(bad)) as { project: { pluginChains?: unknown } };
+  assert.equal(again.project.pluginChains, undefined);
+});
+
 test('Pad FX: legacy projects default to padFxScope selected with no FX state', () => {
   const { project } = roundTrip(serializeProject(makeSnapshot()));
   assert.equal(project.padFxScope, 'selected');

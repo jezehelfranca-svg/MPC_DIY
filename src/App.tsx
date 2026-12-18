@@ -14,6 +14,8 @@ import { SequencerScreen } from './components/SequencerScreen';
 import { SynthAiScreen } from './components/SynthAiScreen';
 import { TorusMatrixScreen } from './components/TorusMatrixScreen';
 import { MixerScreen } from './components/MixerScreen';
+import { PluginSlotsPanel } from './components/PluginSlotsPanel';
+import { sanitizeChains, getChain, targetKey, type PluginSlot } from './engine/plugins/pluginSlots';
 import { HarmonyLabScreen } from './components/HarmonyLabScreen';
 import { PianoRollScreen } from './components/PianoRollScreen';
 import { LoopCirclesScreen } from './components/LoopCirclesScreen';
@@ -1169,6 +1171,9 @@ export default function App() {
   padFxParamsRef.current = padFxParams;
   /** Monotonic token: only the latest `loadPadFxPlugin` call may apply its post-load state. */
   const padFxLoadTokenRef = useRef(0);
+  // Master plugin inserts (WAM slots). The ref carries live plugin state captured for project save.
+  const [masterInserts, setMasterInserts] = useState<PluginSlot[]>([]);
+  const masterInsertsRef = useRef<PluginSlot[]>(masterInserts);
   const activePadFxStateRef = useRef<{ pluginId: string; bypass: boolean; params: Record<string, number> } | null>(null);
   activePadFxStateRef.current = activePadFxPluginId
     ? { pluginId: activePadFxPluginId, bypass: padFxBypass, params: padFxParams }
@@ -1302,6 +1307,27 @@ export default function App() {
   );
 
   /** Restores scope, community plugins and the active plugin from a project (also resets them for New Project). */
+  useEffect(() => {
+    const prev = masterInsertsRef.current;
+    masterInsertsRef.current = masterInserts.map((sl) => {
+      const old = prev.find((p) => p.id === sl.id);
+      return old && old.state != null && sl.state == null ? { ...sl, state: old.state } : sl;
+    });
+    void mpcAudio.setMasterInserts(masterInserts);
+  }, [masterInserts]);
+
+  // Capture live plugin state (knobs, presets inside the plugin) so Save keeps what you dialled in.
+  useEffect(() => {
+    if (masterInserts.length === 0) return;
+    const id = window.setInterval(async () => {
+      const chain = mpcAudio.getMasterInsertChain();
+      if (!chain) return;
+      const states = await chain.captureStates();
+      masterInsertsRef.current = masterInsertsRef.current.map((sl) => (sl.id in states ? { ...sl, state: states[sl.id] } : sl));
+    }, 1500);
+    return () => window.clearInterval(id);
+  }, [masterInserts.length]);
+
   const restorePadFxFromProject = useCallback(
     (project: MpcProjectV1) => {
       clearPadFxPickupState();
@@ -5209,6 +5235,7 @@ export default function App() {
       automationLanes: automationLanesRef.current.length > 0 ? automationLanesRef.current : undefined,
       submixMix: { ...submixMixRef.current },
       padFxScope: padFxScopeRef.current,
+      ...(masterInsertsRef.current.length > 0 ? { pluginChains: { [targetKey({ type: 'master' })]: masterInsertsRef.current } } : {}),
       ...(activePadFxStateRef.current ? { activePadFx: { ...activePadFxStateRef.current } } : {}),
       ...(padFxPluginsRef.current.some((p) => !p.builtIn)
         ? {
@@ -5398,6 +5425,9 @@ export default function App() {
       playbackSourceRef.current = project.flowArrangement?.enabled ? 'flow' : 'pattern';
       setPlaybackSource(project.flowArrangement?.enabled ? 'flow' : 'pattern');
       restorePadFxFromProject(project);
+      const restoredInserts = getChain(sanitizeChains(project.pluginChains), { type: 'master' });
+      masterInsertsRef.current = restoredInserts;
+      setMasterInserts(restoredInserts);
       setBufferRevision((r) => r + 1);
     },
     [haltAllPlayback, resetLiveLoops, restorePadFxFromProject]
@@ -9196,6 +9226,14 @@ export default function App() {
                 outputStatusMessage={outputStatusMessage}
                 maxOutputChannels={maxOutputChannels}
               />
+            )}
+            {activeScreen === 'mixer' && (
+              <details className="shrink-0 border-t border-[#2a3142] bg-[#0a0d14] px-3 py-2">
+                <summary className="cursor-pointer text-xs font-bold uppercase tracking-wider text-amber-300">
+                  Master plugin inserts (WAM) {masterInserts.length > 0 ? `· ${masterInserts.length}` : ''}
+                </summary>
+                <PluginSlotsPanel chain={masterInserts} onChange={setMasterInserts} runtime={mpcAudio.getMasterInsertChain()} />
+              </details>
             )}
 
             {(activeScreen === 'sampler' || activeScreen === 'chop' || activeScreen === 'sequencer') && (
