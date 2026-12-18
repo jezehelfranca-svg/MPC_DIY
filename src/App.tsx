@@ -1317,16 +1317,26 @@ export default function App() {
   }, [masterInserts]);
 
   // Capture live plugin state (knobs, presets inside the plugin) so Save keeps what you dialled in.
+  // Bumping `pluginStateRev` marks the project dirty so autosave picks up the change.
+  const [pluginStateRev, setPluginStateRev] = useState(0);
+  const capturePluginStates = useCallback(async (): Promise<void> => {
+    const chain = mpcAudio.getMasterInsertChain();
+    if (!chain) return;
+    const states = await chain.captureStates();
+    let changed = false;
+    masterInsertsRef.current = masterInsertsRef.current.map((sl) => {
+      if (!(sl.id in states)) return sl;
+      if (JSON.stringify(sl.state) === JSON.stringify(states[sl.id])) return sl;
+      changed = true;
+      return { ...sl, state: states[sl.id] };
+    });
+    if (changed) setPluginStateRev((r) => r + 1);
+  }, []);
   useEffect(() => {
     if (masterInserts.length === 0) return;
-    const id = window.setInterval(async () => {
-      const chain = mpcAudio.getMasterInsertChain();
-      if (!chain) return;
-      const states = await chain.captureStates();
-      masterInsertsRef.current = masterInsertsRef.current.map((sl) => (sl.id in states ? { ...sl, state: states[sl.id] } : sl));
-    }, 1500);
+    const id = window.setInterval(() => void capturePluginStates(), 1500);
     return () => window.clearInterval(id);
-  }, [masterInserts.length]);
+  }, [masterInserts.length, capturePluginStates]);
 
   const restorePadFxFromProject = useCallback(
     (project: MpcProjectV1) => {
@@ -5428,6 +5438,8 @@ export default function App() {
       const restoredInserts = getChain(sanitizeChains(project.pluginChains), { type: 'master' });
       masterInsertsRef.current = restoredInserts;
       setMasterInserts(restoredInserts);
+      // Reused plugin instances must take the saved state too (the effect below only syncs the chain).
+      void mpcAudio.setMasterInserts(restoredInserts, { applyState: true });
       setBufferRevision((r) => r + 1);
     },
     [haltAllPlayback, resetLiveLoops, restorePadFxFromProject]
@@ -5640,6 +5652,8 @@ export default function App() {
     padFxBypass,
     padFxParams,
     communityFxPlugins,
+    masterInserts,
+    pluginStateRev,
   ]);
 
   // Flush a pending autosave when the tab hides or something throws
@@ -5670,8 +5684,9 @@ export default function App() {
     };
   }, []);
 
-  const handleSaveProjectFile = useCallback(() => {
+  const handleSaveProjectFile = useCallback(async () => {
     try {
+      await capturePluginStates(); // fresh plugin knob state, not the last 1.5 s poll
       const state = buildProjectState();
       const project = serializeProject({
         ...state,
@@ -5691,7 +5706,7 @@ export default function App() {
     } catch (err: any) {
       notify(err?.message || 'Could not save the project file.', 'error');
     }
-  }, [buildProjectState, notify]);
+  }, [buildProjectState, notify, capturePluginStates]);
 
   const handleLoadProjectFile = useCallback(
     async (file: File) => {

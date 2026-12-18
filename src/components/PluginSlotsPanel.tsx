@@ -60,7 +60,11 @@ const GuiMount: React.FC<{ runtime: PluginChainRuntime | null; slotId: string }>
     (async () => {
       try {
         const el = await wam.createGui();
-        if (cancelled || !host) return;
+        if (cancelled || !host) {
+          // Created after the panel closed: still run the plugin's GUI teardown.
+          try { (wam.module as unknown as { destroyGui?: (el: Element) => void }).destroyGui?.(el); } catch { /* ignore */ }
+          return;
+        }
         host.appendChild(el);
         mounted = el;
       } catch (e) {
@@ -69,7 +73,11 @@ const GuiMount: React.FC<{ runtime: PluginChainRuntime | null; slotId: string }>
     })();
     return () => {
       cancelled = true;
-      if (mounted && mounted.parentNode) mounted.parentNode.removeChild(mounted);
+      if (mounted) {
+        // Let the plugin tear down its own UI (unmounts components, cancels callbacks).
+        try { (wam.module as unknown as { destroyGui?: (el: Element) => void }).destroyGui?.(mounted); } catch { /* ignore */ }
+        if (mounted.parentNode) mounted.parentNode.removeChild(mounted);
+      }
     };
   }, [runtime, slotId]);
 

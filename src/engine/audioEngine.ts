@@ -727,9 +727,9 @@ export class MpcAudioEngine {
   // -------------------------------------------------------------------------
 
   /** Master insert chain: the desired slots are remembered and applied as soon as the context exists. */
-  public setMasterInserts(slots: readonly PluginSlot[]): Promise<void> {
+  public setMasterInserts(slots: readonly PluginSlot[], opts: { applyState?: boolean } = {}): Promise<void> {
     this.masterInsertSlots = slots;
-    return this.masterInserts ? this.masterInserts.sync(slots) : Promise.resolve();
+    return this.masterInserts ? this.masterInserts.sync(slots, opts) : Promise.resolve();
   }
 
   public getMasterInsertChain(): PluginChainRuntime | null {

@@ -19,6 +19,8 @@ interface SlotRuntime {
   error?: string;
   /** state last applied from the project, so a re-sync does not reset a tweaked plugin */
   appliedState: unknown;
+  /** the single in-flight load for this slot, shared by every sync() that arrives meanwhile */
+  loading?: Promise<void>;
 }
 
 export class PluginChainRuntime {
@@ -54,7 +56,7 @@ export class PluginChainRuntime {
   }
 
   /** Make the runtime match `desired`. Reuses loaded plugins for slots that stay. */
-  async sync(desired: readonly PluginSlot[]): Promise<void> {
+  async sync(desired: readonly PluginSlot[], opts: { applyState?: boolean } = {}): Promise<void> {
     const token = ++this.syncToken;
     const old = new Map(this.slots.map((s) => [s.id, s]));
     const next: SlotRuntime[] = [];
@@ -73,7 +75,15 @@ export class PluginChainRuntime {
     await Promise.all(
       desired.map(async (d, i) => {
         const rt = next[i];
-        if (rt.status === 'loading' && !rt.wam) await this.loadSlot(rt, d, token);
+        if (rt.status === 'loading' && !rt.wam) {
+          // Reuse the load already in flight instead of creating a second instance.
+          rt.loading ??= this.loadSlot(rt, d, token).finally(() => { rt.loading = undefined; });
+          await rt.loading;
+        } else if (opts.applyState && rt.wam && d.state != null) {
+          // Project restore: reused instances take the saved state too.
+          rt.appliedState = d.state;
+          try { await rt.wam.setState(d.state); } catch { /* ignore */ }
+        }
         // Loaded plugins keep their live state: project state is applied only when a plugin is first loaded.
       }),
     );
