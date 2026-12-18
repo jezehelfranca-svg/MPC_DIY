@@ -35,15 +35,6 @@ export interface LiveLoopPadState {
   token: number;
 }
 
-export type LiveLoopTapAction =
-  | 'arm-record'
-  | 'arm-overdub'
-  | 'cancel-arm'
-  | 'queue-stop-record'
-  | 'queue-stop'
-  | 'queue-start'
-  | 'cancel-queue';
-
 /** Overlap-add window for the post-loop tail (reverb / release that rings past the last bar line). */
 export const LIVE_LOOP_TAIL_SEC = 0.06;
 /** Longest boundary fade ever applied to a quantized loop. */
@@ -206,29 +197,6 @@ export function overdubLoopPcm(
     right[i] = softLimitSample(existingGain * exR[i] + newGain * nr);
   }
   return { left, right };
-}
-
-export function resolveLiveLoopTapAction(
-  status: LiveLoopPadStatus,
-  hasAudio: boolean,
-  recMode: LiveLoopRecMode = 'replace'
-): LiveLoopTapAction {
-  switch (status) {
-    case 'armed':
-      return 'cancel-arm';
-    case 'recording':
-      return 'queue-stop-record';
-    case 'playing':
-      return recMode === 'overdub' ? 'arm-overdub' : 'queue-stop';
-    case 'stopped':
-      return hasAudio ? 'queue-start' : 'arm-record';
-    case 'queued-start':
-    case 'queued-stop':
-      return 'cancel-queue';
-    case 'empty':
-    default:
-      return 'arm-record';
-  }
 }
 
 /** Pad LED velocity for a loop pad: 0 off/empty, 1 stopped, 21 playing, 5 armed/recording, 9 queued. */

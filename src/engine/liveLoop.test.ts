@@ -8,9 +8,7 @@ import {
   nextBarBoundaryTime,
   overdubLoopPcm,
   quantizeLoopPcm,
-  resolveLiveLoopTapAction,
   softLimitSample,
-  type LiveLoopPadStatus,
 } from './liveLoop';
 
 const close = (a: number, b: number, eps = 1e-9) => assert.ok(Math.abs(a - b) <= eps, `${a} !~ ${b}`);
@@ -136,22 +134,6 @@ test('quantizeLoopPcm mirrors a missing right channel from the left', () => {
   assert.equal(out.right[500], out.left[500]);
 });
 
-test('resolveLiveLoopTapAction maps every pad status', () => {
-  const cases: Array<[LiveLoopPadStatus, boolean, string]> = [
-    ['empty', false, 'arm-record'],
-    ['armed', false, 'cancel-arm'],
-    ['recording', false, 'queue-stop-record'],
-    ['playing', true, 'queue-stop'],
-    ['stopped', true, 'queue-start'],
-    ['stopped', false, 'arm-record'],
-    ['queued-start', true, 'cancel-queue'],
-    ['queued-stop', true, 'cancel-queue'],
-  ];
-  for (const [status, hasAudio, expected] of cases) {
-    assert.equal(resolveLiveLoopTapAction(status, hasAudio), expected, `${status}/${hasAudio}`);
-  }
-});
-
 test('getLoopPadLedVelocity returns the LED palette per status', () => {
   assert.equal(getLoopPadLedVelocity('empty', false), 0);
   assert.equal(getLoopPadLedVelocity('stopped', true), 1);
@@ -209,15 +191,4 @@ test('overdubLoopPcm applies gains and limits hot sums', () => {
   assert.ok(hot.left[0] > 0.9 && hot.left[0] <= 0.995);
   const empty = overdubLoopPcm(ex, ex, new Float32Array(0), new Float32Array(0));
   close(empty.left[0], 0.8, 1e-6);
-});
-
-test('resolveLiveLoopTapAction arms an overdub only for a playing pad in overdub mode', () => {
-  assert.equal(resolveLiveLoopTapAction('playing', true, 'overdub'), 'arm-overdub');
-  assert.equal(resolveLiveLoopTapAction('playing', true, 'replace'), 'queue-stop');
-  assert.equal(resolveLiveLoopTapAction('playing', true), 'queue-stop');
-  assert.equal(resolveLiveLoopTapAction('recording', true, 'overdub'), 'queue-stop-record');
-  assert.equal(resolveLiveLoopTapAction('stopped', true, 'overdub'), 'queue-start');
-  assert.equal(resolveLiveLoopTapAction('empty', false, 'overdub'), 'arm-record');
-  assert.equal(resolveLiveLoopTapAction('armed', false, 'overdub'), 'cancel-arm');
-  assert.equal(resolveLiveLoopTapAction('queued-start', true, 'overdub'), 'cancel-queue');
 });
