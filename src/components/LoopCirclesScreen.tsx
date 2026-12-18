@@ -49,6 +49,10 @@ interface LoopCirclesScreenProps {
   onPlayAllCircles: () => void;
   onStopAllCircles: () => void;
   onClearAllCircles: () => void;
+  /** Copies the circle's loop into the currently selected MPC pad as a loop-trigger pad. */
+  onSendCircleToPad: (circleId: string) => void;
+  /** Label of the pad that "Send to pad" will write to (e.g. "A05"). */
+  targetPadLabel: string;
 }
 
 const COLOR_THEME: Record<
@@ -159,6 +163,8 @@ export const LoopCirclesScreen: React.FC<LoopCirclesScreenProps> = ({
   onPlayAllCircles,
   onStopAllCircles,
   onClearAllCircles,
+  onSendCircleToPad,
+  targetPadLabel,
 }) => {
   const [confirmClearAll, setConfirmClearAll] = useState(false);
 
@@ -730,6 +736,17 @@ export const LoopCirclesScreen: React.FC<LoopCirclesScreenProps> = ({
             >
               <RotateCcw className="w-3 h-3" />
               <span>Undo</span>
+            </button>
+
+            <button
+              type="button"
+              data-testid={`circle-send-to-pad-${selectedCircle.id}`}
+              disabled={!selectedCircle.hasAudio || selectedCircle.status === 'recording' || selectedCircle.status === 'armed'}
+              onClick={() => onSendCircleToPad(selectedCircle.id)}
+              title={`Copy this loop into pad ${targetPadLabel} as a loop-trigger pad`}
+              className="min-h-[32px] px-2.5 py-1 rounded text-xs font-semibold bg-emerald-600/20 hover:bg-emerald-600/35 text-emerald-200 border border-emerald-500/40 disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer"
+            >
+              Send to pad {targetPadLabel}
             </button>
 
             <button
