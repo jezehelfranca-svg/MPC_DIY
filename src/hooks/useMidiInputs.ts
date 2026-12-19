@@ -10,8 +10,10 @@ import {
   loadSavedControllerProfile,
   resolveMidiNoteForPadIndex,
   saveControllerProfile,
+  updateFxKnobBinding,
   updateTransportBinding,
   type ControllerProfile,
+  type MidiFxKnobBinding,
   type MidiTransportBinding,
   type TransportActionId,
 } from '../engine/midi/profiles';
@@ -86,6 +88,10 @@ export interface UseMidiInputsResult {
   learnAction: TransportActionId | null;
   startLearn: (action: TransportActionId | null) => void;
   clearBinding: (action: TransportActionId) => void;
+  learnKnobIndex: number | null;
+  startLearnKnob: (knobIndex: number | null) => void;
+  clearKnobBinding: (knobIndex: number) => void;
+  clearAllKnobBindings: () => void;
   monitorLog: MidiMonitorEntry[];
   clearMonitor: () => void;
   panicMidi: () => void;
@@ -140,6 +146,7 @@ export function useMidiInputs(
     typeof navigator !== 'undefined' && typeof navigator.requestMIDIAccess === 'function' ? 'pending' : 'unsupported'
   );
   const [learnAction, setLearnAction] = useState<TransportActionId | null>(null);
+  const [learnKnobIndex, setLearnKnobIndex] = useState<number | null>(null);
   const [monitorLog, setMonitorLog] = useState<MidiMonitorEntry[]>([]);
   const [syncStatus, setSyncStatus] = useState<MidiSyncRuntimeStatus>(DEFAULT_SYNC_STATUS);
 
@@ -210,6 +217,7 @@ export function useMidiInputs(
       onSceneLaunch: (...args) => callbacksRef.current.onSceneLaunch(...args),
       onToggleHold: () => callbacksRef.current.onToggleHold(),
       onPerformFx: (...args) => callbacksRef.current.onPerformFx(...args),
+      onPadFxKnob: (...args) => callbacksRef.current.onPadFxKnob?.(...args),
       onModWheel: (...args) => callbacksRef.current.onModWheel(...args),
       onPitchBend: (...args) => callbacksRef.current.onPitchBend(...args),
       onTransportAction: (...args) => callbacksRef.current.onTransportAction(...args),
@@ -218,6 +226,10 @@ export function useMidiInputs(
       onLearnedBinding: (action: TransportActionId, binding: MidiTransportBinding) => {
         setLearnAction(null);
         setProfile((prev) => updateTransportBinding(prev, action, binding));
+      },
+      onLearnedFxKnob: (knobIndex: number, binding: MidiFxKnobBinding) => {
+        setLearnKnobIndex(null);
+        setProfile((prev) => updateFxKnobBinding(prev, knobIndex, binding));
       },
       onMonitor: (entry: MidiMonitorEntry) => {
         setMonitorLog((prev) => [entry, ...prev.slice(0, 29)]);
@@ -482,6 +494,7 @@ export function useMidiInputs(
 
   const startLearn = useCallback((action: TransportActionId | null) => {
     setLearnAction(action);
+    if (action !== null) setLearnKnobIndex(null);
     routerRef.current?.startLearn(action);
   }, []);
 
@@ -495,6 +508,29 @@ export function useMidiInputs(
     },
     [setProfile]
   );
+
+  const startLearnKnob = useCallback((knobIndex: number | null) => {
+    setLearnKnobIndex(knobIndex);
+    if (knobIndex !== null) setLearnAction(null);
+    routerRef.current?.startLearnKnob(knobIndex);
+  }, []);
+
+  const clearKnobBinding = useCallback(
+    (knobIndex: number) => {
+      setProfile((prev) => {
+        const nextBindings = { ...(prev.fxKnobBindings ?? {}) };
+        delete nextBindings[knobIndex];
+        return { ...prev, fxKnobBindings: nextBindings };
+      });
+    },
+    [setProfile]
+  );
+
+  const clearAllKnobBindings = useCallback(() => {
+    setLearnKnobIndex(null);
+    routerRef.current?.startLearnKnob(null);
+    setProfile((prev) => ({ ...prev, fxKnobBindings: {} }));
+  }, [setProfile]);
 
   const clearMonitor = useCallback(() => setMonitorLog([]), []);
 
@@ -743,6 +779,10 @@ export function useMidiInputs(
     learnAction,
     startLearn,
     clearBinding,
+    learnKnobIndex,
+    startLearnKnob,
+    clearKnobBinding,
+    clearAllKnobBindings,
     monitorLog,
     clearMonitor,
     panicMidi,

@@ -132,8 +132,10 @@ export interface MpcProjectV1 {
   submixMix?: SubmixMix;
   /** Pad FX: which pads feed the Pad FX insert (default 'selected'). */
   padFxScope?: PadFxScope;
-  /** Plugin insert chains (WAM slots), keyed 'master' or 'track:<id>'. */
+  /** Plugin insert chains (WAM slots), keyed 'master', 'pad', or 'track:<id>'. */
   pluginChains?: PluginChains;
+  /** Saved state blobs for WAM 2.0 instrument plugins, keyed by slot target (e.g. 'seq:...:...', 'timeline:...', 'pianoroll:...'). */
+  instrumentPluginStates?: Record<string, unknown>;
   /** Pad FX: the active plugin's id, bypass and parameter values (null = none loaded). */
   activePadFx?: MpcFxPluginState | null;
   /** Pad FX: user-imported plugins (source only; descriptors are re-derived on load). */
@@ -190,8 +192,10 @@ export interface ProjectSnapshot {
   padFxScope?: PadFxScope;
   activePadFx?: MpcFxPluginState | null;
   communityFxPlugins?: StoredCommunityFxPlugin[];
-  /** Plugin insert chains (master now, tracks later): WAM / built-in slots with saved plugin state. */
+  /** Plugin insert chains (master, pad, tracks): WAM / built-in slots with saved plugin state. */
   pluginChains?: PluginChains;
+  /** Saved state blobs for WAM 2.0 instrument plugins. */
+  instrumentPluginStates?: Record<string, unknown>;
 }
 
 export function projectRequiresV2(
@@ -522,6 +526,10 @@ export function serializeProject(input: ProjectSnapshot, options: SerializeOptio
     const pluginChains = sanitizeChains(input.pluginChains);
     if (Object.keys(pluginChains).length > 0) doc.pluginChains = pluginChains;
   }
+  if (input.instrumentPluginStates) {
+    const instStates = sanitizeInstrumentPluginStates(input.instrumentPluginStates);
+    if (Object.keys(instStates).length > 0) doc.instrumentPluginStates = instStates;
+  }
   if (input.padFxScope !== undefined) doc.padFxScope = oneOf(input.padFxScope, PAD_FX_SCOPES, 'selected');
   if (input.activePadFx !== undefined) doc.activePadFx = sanitizeMpcFxPluginState(input.activePadFx);
   if (Array.isArray(input.communityFxPlugins) && input.communityFxPlugins.length > 0) {
@@ -747,6 +755,9 @@ function sanitizeTrack(raw: unknown, stepsCount: number, where: string, warnings
     muted: bool(raw.muted, false),
   };
   if (isDrumInstrument(raw.harmonyKit)) track.harmonyKit = raw.harmonyKit;
+  if (typeof raw.instrumentPluginId === 'string' && raw.instrumentPluginId.trim() && raw.instrumentPluginId.length <= 200) {
+    track.instrumentPluginId = raw.instrumentPluginId.trim();
+  }
   if (typeof raw.padId === 'string') track.padId = raw.padId.slice(0, 16);
   if (typeof raw.synthNote === 'string') track.synthNote = raw.synthNote.slice(0, 32);
   if (Array.isArray(raw.synthNotes)) {
@@ -806,6 +817,21 @@ function sanitizePianoRollNotes(raw: unknown, stepsCount: number, where: string,
   return out;
 }
 
+function sanitizeInstrumentPluginStates(raw: unknown): Record<string, unknown> {
+  const out: Record<string, unknown> = {};
+  if (!isObject(raw)) return out;
+  const forbidden = new Set(['__proto__', 'constructor', 'prototype']);
+  for (const [k, v] of Object.entries(raw)) {
+    if (!k || k.length > 200 || forbidden.has(k) || v === undefined || v === null) continue;
+    try {
+      const json = JSON.stringify(v);
+      if (!json || json.length > 256 * 1024) continue;
+      out[k] = JSON.parse(json, (key, val) => (forbidden.has(key) ? undefined : val));
+    } catch { /* skip unserializable entry */ }
+  }
+  return out;
+}
+
 /** Piano-roll fields of a saved sequence. A pad reference that does not resolve reverts to the synth. */
 function sanitizePianoRoll(
   s: Raw,
@@ -813,13 +839,23 @@ function sanitizePianoRoll(
   padIds: Set<string>,
   where: string,
   warnings: string[]
-): Pick<SequencePattern, 'pianoRollNotes' | 'pianoRollTarget' | 'pianoRollPadId'> {
-  const out: Pick<SequencePattern, 'pianoRollNotes' | 'pianoRollTarget' | 'pianoRollPadId'> = {};
+): Pick<SequencePattern, 'pianoRollNotes' | 'pianoRollTarget' | 'pianoRollPadId' | 'pianoRollInstrumentId'> {
+  const out: Pick<SequencePattern, 'pianoRollNotes' | 'pianoRollTarget' | 'pianoRollPadId' | 'pianoRollInstrumentId'> = {};
   const notes = sanitizePianoRollNotes(s.pianoRollNotes, stepsCount, where, warnings);
   if (notes.length > 0) out.pianoRollNotes = notes;
 
-  if (s.pianoRollTarget === 'synth' || s.pianoRollTarget === 'keygroup') out.pianoRollTarget = s.pianoRollTarget;
-  else if (s.pianoRollTarget !== undefined) warnings.push(`${where}: unknown pianoRollTarget; using the synth.`);
+  if (s.pianoRollTarget === 'synth' || s.pianoRollTarget === 'keygroup' || s.pianoRollTarget === 'wam') {
+    out.pianoRollTarget = s.pianoRollTarget;
+  } else if (s.pianoRollTarget !== undefined) {
+    warnings.push(`${where}: unknown pianoRollTarget; using the synth.`);
+  }
+
+  if (typeof s.pianoRollInstrumentId === 'string' && s.pianoRollInstrumentId.trim() && s.pianoRollInstrumentId.length <= 200) {
+    out.pianoRollInstrumentId = s.pianoRollInstrumentId.trim();
+  } else if (out.pianoRollTarget === 'wam') {
+    warnings.push(`${where}: pianoRollInstrumentId missing; piano roll plays the synth.`);
+    out.pianoRollTarget = 'synth';
+  }
 
   const padId = s.pianoRollPadId;
   if (typeof padId === 'string' && padIds.has(padId)) {
@@ -1250,6 +1286,13 @@ export function deserializeProject(raw: unknown, options: DeserializeOptions = {
       if (trk.routeRemoveFromMain !== undefined) {
         trk.routeRemoveFromMain = trk.routeRemoveFromMain === true;
       }
+      if (trk.instrumentPluginId !== undefined) {
+        if (typeof trk.instrumentPluginId === 'string' && trk.instrumentPluginId.trim() && trk.instrumentPluginId.length <= 200) {
+          trk.instrumentPluginId = trk.instrumentPluginId.trim();
+        } else {
+          delete trk.instrumentPluginId;
+        }
+      }
       for (const eqKey of ['eqLowDb', 'eqMidDb', 'eqHighDb'] as const) {
         const rawEq: unknown = (trk as unknown as Raw)[eqKey];
         if (rawEq === undefined) continue;
@@ -1388,6 +1431,7 @@ export function deserializeProject(raw: unknown, options: DeserializeOptions = {
   const activePadFx = sanitizeMpcFxPluginState(raw.activePadFx);
   const communityFxPlugins = sanitizeStoredCommunityFxPlugins(raw.communityFxPlugins, warnings);
   const pluginChains = sanitizeChains(raw.pluginChains);
+  const instrumentPluginStates = sanitizeInstrumentPluginStates(raw.instrumentPluginStates);
   const resolvedVersion: 1 | 2 =
     version === 2 || flowArrangement || takes || timelineSession || (automationLanes && automationLanes.length > 0)
       ? 2
@@ -1419,6 +1463,7 @@ export function deserializeProject(raw: unknown, options: DeserializeOptions = {
       ...(activePadFx ? { activePadFx } : {}),
       ...(communityFxPlugins.length > 0 ? { communityFxPlugins } : {}),
       ...(Object.keys(pluginChains).length > 0 ? { pluginChains } : {}),
+      ...(Object.keys(instrumentPluginStates).length > 0 ? { instrumentPluginStates } : {}),
     },
   };
 }

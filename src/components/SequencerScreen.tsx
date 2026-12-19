@@ -1,4 +1,5 @@
 import { instrumentName } from '../engine/harmony/instruments';
+import { BUNDLED_INSTRUMENT_WAMS } from '../engine/wam/bundled/manifest';
 import React, { useEffect, useMemo, useState } from 'react';
 import {
   ArrowDown,
@@ -168,6 +169,10 @@ interface SequencerScreenProps {
   onBounceTrackToChop?: (trackId: string) => void;
   /** Epic 4: extract MIDI (Gemini AI / local DSP) from an audio track's take lane. */
   onExtractTrackMidi?: (trackId: string, takeId?: string) => void;
+  /** PR 3: Assign or clear a WAM 2.0 instrument plugin on a synth / chordProg track. */
+  onUpdateTrackInstrument?: (trackId: string, pluginId: string | null) => void;
+  /** PR 3: Open the native GUI / knobs modal for a track's active WAM instrument plugin. */
+  onOpenTrackInstrumentGui?: (trackId: string, pluginId: string) => void;
 }
 
 const STEP_COLOR: Record<PadAccentColor, string> = {
@@ -291,6 +296,8 @@ export const SequencerScreen: React.FC<SequencerScreenProps> = ({
   onRedetectTakeTransients,
   onBounceTrackToChop,
   onExtractTrackMidi,
+  onUpdateTrackInstrument,
+  onOpenTrackInstrumentGui,
 }) => {
   const [subView, setSubView] = useState<'grid' | 'playlist' | 'song' | 'scenes' | 'flow' | 'timeline'>('grid');
   const [viewedBar, setViewedBar] = useState<number>(0);
@@ -1131,7 +1138,7 @@ export const SequencerScreen: React.FC<SequencerScreenProps> = ({
           <div className="flex-1 overflow-x-auto rounded-md border border-[#212736] bg-[#0a0d14] p-2.5">
             <div className="min-w-[540px] flex flex-col gap-1.5">
               {/* Beat Header Row */}
-              <div className="grid grid-cols-[140px_repeat(16,minmax(0,1fr))] gap-1 items-center pb-1 border-b border-[#1c2230]">
+              <div className="grid grid-cols-[176px_repeat(16,minmax(0,1fr))] gap-1 items-center pb-1 border-b border-[#1c2230]">
                 <span className="text-[10px] font-mono text-[#6d7890] pl-1">
                   {seqBars > 1 ? `Bar ${viewedBar + 1} / Track` : 'Track / Pad'}
                 </span>
@@ -1166,35 +1173,68 @@ export const SequencerScreen: React.FC<SequencerScreenProps> = ({
               {seq.tracks.map((track) => (
                 <div
                   key={track.id}
-                  className={`grid grid-cols-[140px_repeat(16,minmax(0,1fr))] gap-1 items-center ${
+                  className={`grid grid-cols-[176px_repeat(16,minmax(0,1fr))] gap-1 items-center ${
                     track.muted ? 'opacity-45' : ''
                   }`}
                 >
-                  <div className="flex items-center gap-1 pr-1 min-w-0">
-                    <button
-                      type="button"
-                      onClick={() => onToggleTrackMute(track.id)}
-                      aria-label={`${track.muted ? 'Unmute' : 'Mute'} ${track.label}`}
-                      className="p-1 rounded text-[#8c97ad] hover:text-white hover:bg-[#1a2030] shrink-0 cursor-pointer"
-                    >
-                      {track.muted ? (
-                        <VolumeX className="w-3.5 h-3.5 text-rose-400" />
-                      ) : (
-                        <Volume2 className="w-3.5 h-3.5" />
-                      )}
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => onAuditionTrack(track.id)}
-                      className={`text-left text-xs font-medium truncate cursor-pointer ${
-                        track.type === 'chordProg'
-                          ? 'text-violet-300 hover:text-violet-200 font-semibold'
-                          : 'text-[#d6deec] hover:text-amber-300'
-                      }`}
-                      title={`Audition ${track.label}`}
-                    >
-                      {track.label}
-                    </button>
+                  <div className="flex flex-col gap-0.5 pr-1 min-w-0">
+                    <div className="flex items-center gap-1 min-w-0">
+                      <button
+                        type="button"
+                        onClick={() => onToggleTrackMute(track.id)}
+                        aria-label={`${track.muted ? 'Unmute' : 'Mute'} ${track.label}`}
+                        className="p-1 rounded text-[#8c97ad] hover:text-white hover:bg-[#1a2030] shrink-0 cursor-pointer"
+                      >
+                        {track.muted ? (
+                          <VolumeX className="w-3.5 h-3.5 text-rose-400" />
+                        ) : (
+                          <Volume2 className="w-3.5 h-3.5" />
+                        )}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => onAuditionTrack(track.id)}
+                        className={`text-left text-xs font-medium truncate cursor-pointer ${
+                          track.type === 'chordProg'
+                            ? 'text-violet-300 hover:text-violet-200 font-semibold'
+                            : 'text-[#d6deec] hover:text-amber-300'
+                        }`}
+                        title={`Audition ${track.label}`}
+                      >
+                        {track.label}
+                      </button>
+                    </div>
+                    {(track.type === 'synth' || track.type === 'chordProg') && onUpdateTrackInstrument && (
+                      <div className="flex items-center gap-1 pl-6 min-w-0">
+                        <select
+                          aria-label={`${track.label} Instrument`}
+                          data-testid={`seq-track-instrument-${track.id}`}
+                          value={track.instrumentPluginId ?? ''}
+                          onChange={(e) =>
+                            onUpdateTrackInstrument(track.id, e.target.value || null)
+                          }
+                          className="min-w-0 flex-1 rounded border border-[#2a3347] bg-[#121726] px-1 py-0.5 font-mono text-[9px] text-amber-200 cursor-pointer"
+                        >
+                          <option value="">MPC Synth</option>
+                          {BUNDLED_INSTRUMENT_WAMS.map((w) => (
+                            <option key={w.id} value={w.id}>
+                              {w.name}
+                            </option>
+                          ))}
+                        </select>
+                        {track.instrumentPluginId && onOpenTrackInstrumentGui && (
+                          <button
+                            type="button"
+                            data-testid={`seq-track-gui-${track.id}`}
+                            aria-label={`Open ${track.label} instrument GUI`}
+                            onClick={() => onOpenTrackInstrumentGui(track.id, track.instrumentPluginId!)}
+                            className="shrink-0 rounded border border-amber-500/40 bg-amber-500/15 px-1.5 py-0.5 font-mono text-[9px] text-amber-200 hover:bg-amber-500/30 cursor-pointer"
+                          >
+                            GUI
+                          </button>
+                        )}
+                      </div>
+                    )}
                   </div>
 
                   {Array.from({ length: 16 }, (_, localIdx) => {

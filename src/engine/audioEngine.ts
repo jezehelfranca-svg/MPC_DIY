@@ -18,6 +18,7 @@ import type { PadConfig, PadSubmixId } from './sequencerLogic';
 import { ensureWorkletModule, getPluginDefaultParams } from './fx/pluginRegistry';
 import type { MpcFxPlugin, MpcFxPluginState, PadFxScope } from './fx/types';
 import { PluginChainRuntime } from './plugins/pluginChain';
+import { WamInstrumentTrack } from './plugins/wamInstrumentTrack';
 import type { PluginSlot } from './plugins/pluginSlots';
 import {
   overdubLoopPcm,
@@ -390,6 +391,18 @@ export class MpcAudioEngine {
   private performFx: PerformFxChain | null = null;
   private masterInserts: PluginChainRuntime | null = null;
   private masterInsertSlots: readonly PluginSlot[] = [];
+  private padInserts: PluginChainRuntime | null = null;
+  private padInsertSlots: readonly PluginSlot[] = [];
+  /** True when the pad chain has WAMs, multiple slots, or <100% mix on slot 1 (uses unified padInserts bus). */
+  private useUnifiedPadInsertChain = false;
+  private trackInserts = new Map<string, PluginChainRuntime>();
+  private trackInsertSlots = new Map<string, readonly PluginSlot[]>();
+  private wamInstruments = new Map<string, WamInstrumentTrack>();
+  private wamInstrumentSpecs = new Map<
+    string,
+    { pluginId: string; dest: 'synth' | 'drum' | { trackId: string }; state?: unknown }
+  >();
+  private builtinFxResolver: ((pluginId: string) => MpcFxPlugin | null) | null = null;
   private performGateTimer: number | null = null;
   private tempoBpm = 90;
   private tapeRate = 1;
@@ -574,7 +587,10 @@ export class MpcAudioEngine {
       this.performFx = new PerformFxChain(ctx);
       this.performFx.setTempo(this.tempoBpm, 0);
       // Master plugin inserts (WAM / built-in) sit between the mix and the Perform FX strip
-      this.masterInserts = new PluginChainRuntime(ctx);
+      this.masterInserts = new PluginChainRuntime(ctx, {
+        initialBpm: this.tempoBpm,
+        ...(this.builtinFxResolver ? { resolveBuiltin: this.builtinFxResolver } : {}),
+      });
       this.masterGain.connect(this.masterInserts.input);
       this.masterInserts.output.connect(this.performFx.input);
       if (this.masterInsertSlots.length) void this.masterInserts.sync(this.masterInsertSlots);
@@ -610,6 +626,16 @@ export class MpcAudioEngine {
       this.sub2Bus = ctx.createGain();
       this.sub2Bus.gain.value = this.sub2Muted ? 0 : this.sub2Volume;
       this.sub2Bus.connect(this.masterGain);
+
+      // Unified Pad FX insert chain (used when pad chain has WAMs, 2-4 slots, or partial dry/wet mix)
+      this.padInserts = new PluginChainRuntime(ctx, {
+        initialBpm: this.tempoBpm,
+        ...(this.builtinFxResolver ? { resolveBuiltin: this.builtinFxResolver } : {}),
+      });
+      this.padInserts.output.connect(this.drumBus);
+      if (this.useUnifiedPadInsertChain && this.padInsertSlots.length) {
+        void this.padInserts.sync(this.padInsertSlots);
+      }
 
       // Unified live-performance capture bus: sums all playable sound sources (Pads + Submixes + Synth)
       // while completely excluding `loopBus` so layering circular loops never feeds back.
@@ -718,6 +744,11 @@ export class MpcAudioEngine {
         .catch(() => this.emitState());
     }
 
+    // Flush any WAM instruments requested before AudioContext initialization.
+    for (const [key, spec] of this.wamInstrumentSpecs.entries()) {
+      void this.ensureWamInstrument(key, spec.pluginId, spec.dest, spec.state);
+    }
+
     this.emitState();
     return true;
   }
@@ -725,6 +756,13 @@ export class MpcAudioEngine {
   // -------------------------------------------------------------------------
   // Pad FX (selective per-pad insert in front of the drum / sub / loop buses)
   // -------------------------------------------------------------------------
+
+  public setBuiltinFxResolver(fn: (pluginId: string) => MpcFxPlugin | null): void {
+    this.builtinFxResolver = fn;
+    this.masterInserts?.setBuiltinResolver(fn);
+    this.padInserts?.setBuiltinResolver(fn);
+    for (const chain of this.trackInserts.values()) chain.setBuiltinResolver(fn);
+  }
 
   /** Master insert chain: the desired slots are remembered and applied as soon as the context exists. */
   public setMasterInserts(slots: readonly PluginSlot[], opts: { applyState?: boolean } = {}): Promise<void> {
@@ -734,6 +772,200 @@ export class MpcAudioEngine {
 
   public getMasterInsertChain(): PluginChainRuntime | null {
     return this.masterInserts;
+  }
+
+  /** Unified Pad FX insert chain (used when pad chain has WAMs, >1 slot, or partial mix). */
+  public setPadInsertChain(
+    slots: readonly PluginSlot[],
+    useUnified: boolean,
+    opts: { applyState?: boolean } = {},
+  ): Promise<void> {
+    this.padInsertSlots = slots;
+    this.useUnifiedPadInsertChain = useUnified && slots.length > 0;
+    if (!this.padInserts) return Promise.resolve();
+    if (!this.useUnifiedPadInsertChain) return this.padInserts.sync([], opts);
+    return this.padInserts.sync(slots, opts);
+  }
+
+  public getPadInsertChain(): PluginChainRuntime | null {
+    return this.padInserts;
+  }
+
+  /** Per-track insert chain (post-EQ, pre-panner). Lazily splices into the track strip when non-empty. */
+  public setTrackInserts(
+    trackId: string,
+    slots: readonly PluginSlot[],
+    opts: { applyState?: boolean } = {},
+  ): Promise<void> {
+    if (slots.length === 0) {
+      this.trackInsertSlots.delete(trackId);
+      const existing = this.trackInserts.get(trackId);
+      if (!existing) return Promise.resolve();
+      const entry = this.timelineTrackBuses.get(trackId);
+      if (entry) this.unspliceTrackInsert(entry, existing);
+      existing.dispose();
+      this.trackInserts.delete(trackId);
+      return Promise.resolve();
+    }
+    this.trackInsertSlots.set(trackId, slots);
+    if (!this.ctx) return Promise.resolve();
+    let chain = this.trackInserts.get(trackId);
+    if (!chain) {
+      chain = new PluginChainRuntime(this.ctx, {
+        initialBpm: this.tempoBpm,
+        ...(this.builtinFxResolver ? { resolveBuiltin: this.builtinFxResolver } : {}),
+      });
+      this.trackInserts.set(trackId, chain);
+      const entry = this.timelineTrackBuses.get(trackId);
+      if (entry) this.spliceTrackInsert(entry, chain);
+    }
+    return chain.sync(slots, opts);
+  }
+
+  public getTrackInsertChain(trackId: string): PluginChainRuntime | null {
+    return this.trackInserts.get(trackId) ?? null;
+  }
+
+  public getTrackInsertTargetIds(): string[] {
+    return [...this.trackInserts.keys()];
+  }
+
+  // -------------------------------------------------------------------------
+  // WAM 2.0 Instrument Plugins (PR 3 / Epic 3)
+  // -------------------------------------------------------------------------
+
+  private resolveWamInstrumentDestination(dest: 'synth' | 'drum' | { trackId: string }): AudioNode | null {
+    if (dest === 'drum') return this.drumBus;
+    if (dest === 'synth') return this.synthBus;
+    return this.getOrCreateTimelineTrackBus(dest.trackId, false, 1, 0);
+  }
+
+  public ensureWamInstrument(
+    key: string,
+    pluginId: string,
+    dest: 'synth' | 'drum' | { trackId: string } = 'synth',
+    initialState?: unknown,
+  ): Promise<void> {
+    this.wamInstrumentSpecs.set(key, { pluginId, dest, ...(initialState !== undefined ? { state: initialState } : {}) });
+    if (!this.ctx) return Promise.resolve();
+    const destNode = this.resolveWamInstrumentDestination(dest);
+    let inst = this.wamInstruments.get(key);
+    if (!inst) {
+      inst = new WamInstrumentTrack(this.ctx, destNode ?? undefined);
+      this.wamInstruments.set(key, inst);
+    } else if (destNode) {
+      inst.setDestination(destNode);
+    }
+    return inst.load(pluginId, initialState);
+  }
+
+  public removeWamInstrument(key: string): void {
+    this.wamInstrumentSpecs.delete(key);
+    const existing = this.wamInstruments.get(key);
+    if (!existing) return;
+    existing.dispose();
+    this.wamInstruments.delete(key);
+  }
+
+  public getWamInstrument(key: string): WamInstrumentTrack | null {
+    return this.wamInstruments.get(key) ?? null;
+  }
+
+  public getWamInstrumentKeys(): string[] {
+    return [...this.wamInstruments.keys()];
+  }
+
+  public triggerWamInstrumentNoteOn(
+    key: string,
+    pluginId: string,
+    midi: number,
+    velocity = 0.82,
+    dest: 'synth' | 'drum' | { trackId: string } = 'synth',
+    channel = 0,
+  ): void {
+    this.runWhenRunning(() => {
+      const existing = this.wamInstruments.get(key);
+      if (existing && existing.getPluginId() === pluginId && existing.getStatus().status === 'ready') {
+        existing.noteOn(midi, velocity, undefined, channel);
+        return;
+      }
+      void this.ensureWamInstrument(key, pluginId, dest).then(() => {
+        this.wamInstruments.get(key)?.noteOn(midi, velocity, undefined, channel);
+      });
+    });
+  }
+
+  public triggerWamInstrumentNoteOff(key: string, midi: number, channel = 0): void {
+    this.wamInstruments.get(key)?.noteOff(midi, undefined, channel);
+  }
+
+  public scheduleWamInstrumentNote(
+    key: string,
+    pluginId: string,
+    midi: number,
+    velocity: number,
+    when: number,
+    durationSec: number,
+    dest: 'synth' | 'drum' | { trackId: string } = 'synth',
+    channel = 0,
+  ): void {
+    if (!this.ctx || this.ctx.state !== 'running') return;
+    const existing = this.wamInstruments.get(key);
+    if (existing && existing.getPluginId() === pluginId && existing.getStatus().status === 'ready') {
+      existing.scheduleNote(midi, velocity, when, durationSec, channel);
+      return;
+    }
+    void this.ensureWamInstrument(key, pluginId, dest).then(() => {
+      const inst = this.wamInstruments.get(key);
+      if (!inst || !this.ctx || this.ctx.state !== 'running') return;
+      inst.scheduleNote(midi, velocity, Math.max(this.ctx.currentTime, when), durationSec, channel);
+    });
+  }
+
+  public allNotesOffWamInstruments(): void {
+    for (const inst of this.wamInstruments.values()) {
+      inst.allNotesOff();
+    }
+  }
+
+  public async captureWamInstrumentStates(): Promise<Record<string, unknown>> {
+    const out: Record<string, unknown> = {};
+    for (const [key, inst] of this.wamInstruments.entries()) {
+      if (inst.getStatus().status !== 'ready') continue;
+      const st = await inst.getState();
+      if (st != null) out[key] = st;
+    }
+    return out;
+  }
+
+  private spliceTrackInsert(
+    entry: {
+      eq: { high: BiquadFilterNode };
+      panner: StereoPannerNode | null;
+      target: 'drum' | 'synth';
+    },
+    chain: PluginChainRuntime,
+  ): void {
+    const dest: AudioNode | null = entry.panner ?? (entry.target === 'drum' ? this.drumBus : this.synthBus);
+    if (!dest) return;
+    try { entry.eq.high.disconnect(dest); } catch { /* ignore */ }
+    try { chain.output.disconnect(); } catch { /* ignore */ }
+    entry.eq.high.connect(chain.input);
+    chain.output.connect(dest);
+  }
+
+  private unspliceTrackInsert(
+    entry: {
+      eq: { high: BiquadFilterNode };
+      panner: StereoPannerNode | null;
+      target: 'drum' | 'synth';
+    },
+    chain: PluginChainRuntime,
+  ): void {
+    const dest: AudioNode | null = entry.panner ?? (entry.target === 'drum' ? this.drumBus : this.synthBus);
+    try { entry.eq.high.disconnect(chain.input); } catch { /* ignore */ }
+    try { chain.output.disconnect(); } catch { /* ignore */ }
+    if (dest) entry.eq.high.connect(dest);
   }
 
   public setPadFxScope(scope: PadFxScope): void {
@@ -1623,7 +1855,11 @@ export class MpcAudioEngine {
     // Pad FX insert sits in front of the (drum / sub / loop / timeline track) bus, never straight into master;
     // timeline track buses (destinationOverride) are routed too so live playback matches the offline export.
     if (this.shouldRoutePadThroughFx(pad)) {
-      destBus = this.getOrCreatePadFxInsert(destBus).input;
+      if (this.useUnifiedPadInsertChain && this.padInserts) {
+        destBus = this.padInserts.input;
+      } else {
+        destBus = this.getOrCreatePadFxInsert(destBus).input;
+      }
     }
 
     const source = ctx.createBufferSource();
@@ -2158,6 +2394,19 @@ export class MpcAudioEngine {
       entry = { gain, eq: { low, mid, high }, panner, target: desiredTarget };
       this.applyTimelineTrackEq(entry, eqDb, true);
       this.timelineTrackBuses.set(trackId, entry);
+      const pendingSlots = this.trackInsertSlots.get(trackId);
+      if (pendingSlots && pendingSlots.length > 0) {
+        let chain = this.trackInserts.get(trackId);
+        if (!chain) {
+          chain = new PluginChainRuntime(ctx, {
+            initialBpm: this.tempoBpm,
+            ...(this.builtinFxResolver ? { resolveBuiltin: this.builtinFxResolver } : {}),
+          });
+          this.trackInserts.set(trackId, chain);
+        }
+        this.spliceTrackInsert(entry, chain);
+        void chain.sync(pendingSlots);
+      }
       this.applyTrackOutputRoute(trackId);
       return entry.gain;
     }
@@ -2173,6 +2422,8 @@ export class MpcAudioEngine {
       }
       tail.connect(targetBus);
       entry.target = desiredTarget;
+      const trackChain = this.trackInserts.get(trackId);
+      if (trackChain && !entry.panner) this.spliceTrackInsert(entry, trackChain);
       this.applyTrackOutputRoute(trackId);
     }
 
@@ -2367,6 +2618,13 @@ export class MpcAudioEngine {
       } catch (_) {}
       this.timelineTrackBuses.delete(trackId);
       this.trackOutputs.delete(trackId);
+      const removedChain = this.trackInserts.get(trackId);
+      if (removedChain) {
+        removedChain.dispose();
+        this.trackInserts.delete(trackId);
+      }
+      this.trackInsertSlots.delete(trackId);
+      this.removeWamInstrument(`timeline:${trackId}`);
     }
     for (const trackId of [...this.trackOutputs.keys()]) {
       if (!activeTrackIds.has(trackId) && !this.timelineTrackBuses.has(trackId)) this.trackOutputs.delete(trackId);
@@ -2537,6 +2795,7 @@ export class MpcAudioEngine {
   public scheduleTimelineNote(params: {
     trackId: string;
     instrument: InstrumentId | 'synth' | 'kit';
+    instrumentPluginId?: string;
     isDrum: boolean;
     midi: number;
     when: number;
@@ -2563,6 +2822,20 @@ export class MpcAudioEngine {
     const startAt = Math.max(ctx.currentTime, params.when);
     const gateSec = Math.max(0.03, params.durationSec);
     const vel = Math.max(0.02, Math.min(1.2, params.velocity));
+
+    if (params.instrumentPluginId) {
+      this.scheduleWamInstrumentNote(
+        `timeline:${params.trackId}`,
+        params.instrumentPluginId,
+        params.midi,
+        Math.min(1, vel),
+        startAt,
+        gateSec,
+        { trackId: params.trackId },
+        params.isDrum ? 9 : 0,
+      );
+      return;
+    }
 
     if (params.instrument === 'kit') {
       if (params.pad && !params.pad.muted) {
@@ -2788,6 +3061,7 @@ export class MpcAudioEngine {
     const now = this.ctx.currentTime;
     for (const voice of this.harmonyVoices) voice.stop(now);
     this.harmonyVoices.clear();
+    this.allNotesOffWamInstruments();
     for (const active of Array.from(this.activeTimelineAudioSources)) {
       try {
         active.gain.gain.cancelScheduledValues(0);
@@ -2946,6 +3220,7 @@ export class MpcAudioEngine {
     for (const note of Array.from(this.keygroupVoices.keys())) {
       this.releaseKeygroupNote(note);
     }
+    this.allNotesOffWamInstruments();
     if (this.ctx) {
       const now = this.ctx.currentTime;
       for (const active of Array.from(this.activePadVoices)) {
@@ -3078,6 +3353,9 @@ export class MpcAudioEngine {
     if (this.ctx && this.performFx) this.performFx.setTempo(this.tempoBpm, this.ctx.currentTime);
     if (this.ctx) {
       for (const insert of this.padFxInserts.values()) this.applyPadFxTempo(insert);
+      this.masterInserts?.setTempo(this.tempoBpm);
+      this.padInserts?.setTempo(this.tempoBpm);
+      for (const chain of this.trackInserts.values()) chain.setTempo(this.tempoBpm);
     }
     if (this.ctx) {
       // Loops recorded at a known tempo keep following the project tempo

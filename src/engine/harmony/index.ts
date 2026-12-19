@@ -12,4 +12,5 @@ export * from './chordRhythms';
 export * from './drums';
 export * from './patternManifest';
 export * from './midiImporter';
+export * from './bundledMidi';
 export * from './genrePresets';

@@ -1,0 +1,118 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Suno Reusable WAV Template + Harmony Lab Guide</title>
+<style>
+:root {
+ color-scheme: light dark;
+ --ff-sans: -apple-system, BlinkMacSystemFont, Roboto, sans-serif;
+ --ff-mono: ui-monospace, SFMono-Regular, monospace;
+ --surface: #0f0f0f; --surface-bright: #1f1f1f; --surface-dim: #171717;
+ --on-surface: #e6e6e6; --on-surface-variant: rgba(255,255,255,0.58);
+ --on-surface-low: rgba(255,255,255,0.12); --stroke: rgba(255,255,255,0.14);
+ --accent: #9dd2ff; --accent-bg: #18202c; --warning: #d9b566; --warning-bg: #221f18;
+}
+*, *::before, *::after { box-sizing: border-box; }
+body { margin: 0; background: var(--surface); color: var(--on-surface); font: 400 16px/24px var(--ff-sans); }
+main { max-width: 720px; margin: 0 auto; padding: 48px 20px; display: flex; flex-direction: column; gap: 24px; }
+h1 { font-size: 26px; margin: 0 0 8px; }
+h2 { font-size: 20px; margin: 0 0 10px; }
+code { font-family: var(--ff-mono); font-size: 13px; background: var(--surface-dim); padding: 1px 6px; border-radius: 6px; }
+pre { margin: 0; background: var(--surface-dim); padding: 14px 16px; border-radius: 12px; overflow-x: auto; }
+pre code { background: transparent; padding: 0; }
+.card { background: var(--surface-bright); border: 1px solid var(--stroke); border-radius: 16px; padding: 20px; display: flex; flex-direction: column; gap: 14px; }
+table { border-collapse: collapse; width: 100%; font-size: 14px; }
+th, td { text-align: left; padding: 8px 10px; border-top: 1px solid var(--on-surface-low); vertical-align: top; }
+th { color: var(--on-surface-variant); border-top: 0; border-bottom: 1px solid var(--stroke); }
+.muted { color: var(--on-surface-variant); font-size: 14px; }
+</style>
+</head>
+<body>
+<main>
+  <header>
+    <h1>Suno Reusable WAV Template + Harmony Lab Guide</h1>
+    <p class="muted">Practical workflow and copy-ready snippets for pairing bar-locked 1–4 bar Suno WAV loops with Harmony Lab procedural MIDI presets in <code>MPC_DIY</code> (<code>MpcProjectV1</code>, <code>schemaVersion: 2</code>).</p>
+  </header>
+
+  <section class="card">
+    <h2>Quick Sizing Rules</h2>
+    <ul>
+      <li><strong>1–4 bars</strong> per embedded WAV loop (target <strong>&lt; 2.5 MB</strong> base64)</li>
+      <li><strong>~7 MB</strong> Drive upload gateway cap</li>
+      <li><strong>960 PPQ</strong> MIDI grid resolution</li>
+      <li>Stereo PCM16 44.1 kHz ≈ ~176 KB/s raw (~235 KB/s base64); mono halves size.</li>
+    </ul>
+  </section>
+
+  <section class="card">
+    <h2>Workflow</h2>
+    <ol>
+      <li>Pick a steady-BPM 1–4 bar window and split stems (2-stem vocals or 12-stem drums/percussion).</li>
+      <li>Trim using <code>seconds = bars * beatsPerBar * 60 / BPM</code>, snapping to zero-crossings or downbeat transients.</li>
+      <li>Name predictably: <code>&lt;name&gt;_&lt;bpm&gt;bpm_&lt;key&gt;_&lt;bars&gt;bar_&lt;stem&gt;.wav</code>. Embed only short PCM16 loops or one-shots in <code>audioAssets</code>.</li>
+      <li>Slice across Bank C via <code>startNorm</code>/<code>endNorm</code> (<code>chokeGroup: 3</code>, <code>playMode: "oneshot"</code>) and pair a matching <code>GenrePreset</code> (<code>fretlessJungle</code>, <code>jacoGarage</code>, <code>neoSoul106</code>, <code>lofiRhodes84</code>).</li>
+    </ol>
+  </section>
+
+  <section class="card">
+    <h2>Accurate <code>MpcProjectV1</code> (<code>schemaVersion: 2</code>) Snippet</h2>
+    <p class="muted">Note: <code>audioAssets</code> stores planar little-endian Int16 PCM data (<code>sampleRate</code>, <code>channels</code>, <code>length</code>, <code>scale</code>, <code>pcm16Base64</code>).</p>
+    <pre><code>{
+  "schemaVersion": 2,
+  "audioAssets": {
+    "aud_burrow_dr2": {
+      "sampleRate": 44100,
+      "channels": 2,
+      "length": 251701,
+      "scale": 1,
+      "pcm16Base64": "&lt;PLANAR_LE_INT16_BASE64&gt;"
+    }
+  },
+  "padAudioRefs": {
+    "C1": "aud_burrow_dr2",
+    "C2": "aud_burrow_dr2",
+    "C3": "aud_burrow_dr2",
+    "C4": "aud_burrow_dr2"
+  },
+  "padBanks": {
+    "C": [
+      { "id": "C1", "startNorm": 0.00, "endNorm": 0.25, "playMode": "oneshot", "chokeGroup": 3 },
+      { "id": "C2", "startNorm": 0.25, "endNorm": 0.50, "playMode": "oneshot", "chokeGroup": 3 },
+      { "id": "C3", "startNorm": 0.50, "endNorm": 0.75, "playMode": "oneshot", "chokeGroup": 3 },
+      { "id": "C4", "startNorm": 0.75, "endNorm": 1.00, "playMode": "oneshot", "chokeGroup": 3 }
+    ]
+  }
+}</code></pre>
+  </section>
+
+  <section class="card">
+    <h2>Concrete Project Templates</h2>
+    <table>
+      <thead>
+        <tr><th>Template</th><th>BPM / Key</th><th>Loop Length</th><th>Paired Preset &amp; Note</th></tr>
+      </thead>
+      <tbody>
+        <tr><td>Elastic Fretless Bass</td><td>97.9 · Dm · 4/4</td><td>2-bar: 4.903 s · 4-bar: 9.806 s</td><td>Real drum stem + <code>fretlessJungle</code> (swap to <code>sd:rhodes-mk1</code> for keys).</td></tr>
+        <tr><td>Safe Inside the Burrow</td><td>84.1 · Em · 4/4</td><td>2-bar: 5.708 s · 4-bar: 11.415 s</td><td>Real Suno drums + <code>lofiRhodes84</code>. Bass led kick by −54.3 ms median; nudge +35 ms if needed.</td></tr>
+        <tr><td>Jaco Garage</td><td>132.0 · C Dor · 60%</td><td>2-bar: 3.636 s · 4-bar: 7.273 s</td><td>Shuffled top/percussion WAV + <code>jacoGarage</code>.</td></tr>
+        <tr><td>Vocal Chop Kit</td><td>Any steady BPM</td><td>1–2 bar phrase</td><td>Slice short Suno vocal phrase across Bank C (<code>chokeGroup: 3</code>, <code>oneshot</code>) + <code>vocalChopKit</code>.</td></tr>
+      </tbody>
+    </table>
+  </section>
+
+  <section class="card">
+    <h2>Tier 3: Turn Your Suno Library into One Granular Instrument (CRTE)</h2>
+    <p class="muted">Inspired by CRTE (featured in <em>You&apos;re sitting on an unlimited supply of unique sounds</em> — Troy), multi-sample granular synthesis points at a folder of audio files instead of a single sample. It sets drums and noise aside to keep playable pitched material, auto-detects pitch so every MIDI key plays in tune, and clusters sounds by sonic similarity on a 2D map.</p>
+    <ul>
+      <li><strong>Real-time controls:</strong> Move <strong>Circle A</strong> to morph between sonic regions; widen the circle radius to blend more samples; enable <strong>Circle B</strong> to layer two distinct regions as one instrument.</li>
+      <li><strong>Tier 1 — Harmony Lab MIDI:</strong> Chords, bass, keys, transposition, and <code>sd:*</code> presets inside <code>MPC_DIY</code>.</li>
+      <li><strong>Tier 2 — 1–4 Bar WAV Templates (<code>audioAssets</code>):</strong> Drum pockets, percussion grit, and Bank C vocal chops (<code>chokeGroup: 3</code>, <code>oneshot</code>).</li>
+      <li><strong>Tier 3 — CRTE Granular Tonal Pool:</strong> Use the in-app <strong>CRTE Granular</strong> tab to import a folder, auto-separate <code>drums_noise/</code> vs <code>tonal_pool/</code>, morph across your pitched Suno stems, and bounce evolving 2–4 bar textures back into pads or WAV.</li>
+    </ul>
+    <p class="muted"><strong>Folder Prep Checklist:</strong> Separate exports into <code>drums_noise/</code> (grooves, percussion, foley) and <code>tonal_pool/</code> (pitched stems &amp; one-shots). Keep Suno stems as dry as possible for cleaner pitch detection.</p>
+  </section>
+</main>
+</body>
+</html>

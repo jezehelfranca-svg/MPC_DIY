@@ -43,6 +43,21 @@ export interface MidiTransportBinding {
   verified: boolean;
 }
 
+export interface MidiFxKnobBinding {
+  /** 1-based MIDI channel (1..16) */
+  channel: number;
+  /** CC number (0..127) */
+  cc: number;
+  /** Optional port name where this knob was learned. */
+  portName?: string;
+}
+
+export const FX_CC_PRESETS: readonly { label: string; start: number; hint: string }[] = [
+  { label: 'CC 20–27', start: 20, hint: 'MPC Key Studio default' },
+  { label: 'CC 70–77', start: 70, hint: 'Akai MPK / DAW template' },
+  { label: 'CC 1–8', start: 1, hint: 'Akai MPK factory Program 1' },
+];
+
 export interface ControllerProfile {
   id: string;
   name: string;
@@ -62,6 +77,8 @@ export interface ControllerProfile {
   bankBMode: BankBMode;
   /** Starting CC for K1..K8 Performance FX knobs (default 20 -> CC20..27). */
   fxCcStart: number;
+  /** Optional per-knob (0..7) learned MIDI CC bindings overriding fxCcStart/keyChannel. */
+  fxKnobBindings?: Partial<Record<number, MidiFxKnobBinding>>;
   /** K1..K8 target: 'perform' (default) drives Performance FX; 'padfx' drives the selected Pad FX plugin. */
   fxKnobTarget?: FxKnobTarget;
   /** Absolute knob pickup behavior. */
@@ -177,6 +194,7 @@ export function createDefaultControllerProfile(preset: PadMapPresetId = 'legacy-
     padMapPreset: preset,
     bankBMode: preset === 'legacy-16' ? 'kit' : 'perform',
     fxCcStart: 20,
+    fxKnobBindings: {},
     fxKnobTarget: 'perform',
     pickupMode: 'immediate',
     transportBindings: {},
@@ -253,6 +271,57 @@ export function updateTransportBinding(
   return { ...profile, transportBindings };
 }
 
+export function sanitizeFxCcStart(value: unknown, fallback = 20): number {
+  if (typeof value !== 'number' || !Number.isFinite(value)) return fallback;
+  return Math.max(0, Math.min(120, Math.round(value)));
+}
+
+export function sanitizeFxKnobBindings(raw: unknown): Partial<Record<number, MidiFxKnobBinding>> {
+  const result: Partial<Record<number, MidiFxKnobBinding>> = {};
+  if (!raw || typeof raw !== 'object') return result;
+  for (let i = 0; i < 8; i++) {
+    const entry = (raw as Record<string, unknown>)[String(i)];
+    if (!entry || typeof entry !== 'object') continue;
+    const { channel, cc, portName } = entry as Partial<MidiFxKnobBinding>;
+    if (
+      typeof channel === 'number' &&
+      Number.isInteger(channel) &&
+      channel >= 1 &&
+      channel <= 16 &&
+      typeof cc === 'number' &&
+      Number.isInteger(cc) &&
+      cc >= 0 &&
+      cc <= 127
+    ) {
+      result[i] = {
+        channel,
+        cc,
+        ...(typeof portName === 'string' && portName ? { portName } : {}),
+      };
+    }
+  }
+  return result;
+}
+
+export function updateFxKnobBinding(
+  profile: ControllerProfile,
+  knobIndex: number,
+  binding: MidiFxKnobBinding
+): ControllerProfile {
+  if (!Number.isInteger(knobIndex) || knobIndex < 0 || knobIndex > 7) return profile;
+  const fxKnobBindings: Partial<Record<number, MidiFxKnobBinding>> = {
+    ...(profile.fxKnobBindings ?? {}),
+  };
+  for (let i = 0; i < 8; i++) {
+    const other = fxKnobBindings[i];
+    if (other && other.channel === binding.channel && other.cc === binding.cc) {
+      delete fxKnobBindings[i];
+    }
+  }
+  fxKnobBindings[knobIndex] = binding;
+  return { ...profile, fxKnobBindings };
+}
+
 const STORAGE_KEY = 'mpc_diy_midi_profile_v1';
 
 export function loadSavedControllerProfile(): ControllerProfile {
@@ -271,6 +340,8 @@ export function loadSavedControllerProfile(): ControllerProfile {
       ...parsed,
       keyChannel: Math.max(1, Math.min(16, Math.round(parsed.keyChannel ?? base.keyChannel))),
       padChannel: Math.max(1, Math.min(16, Math.round(parsed.padChannel ?? base.padChannel))),
+      fxCcStart: sanitizeFxCcStart(parsed.fxCcStart, base.fxCcStart),
+      fxKnobBindings: sanitizeFxKnobBindings(parsed.fxKnobBindings),
       bankBMode: parsed.bankBMode === 'perform' ? 'perform' : 'kit',
       pickupMode: parsed.pickupMode === 'pickup' ? 'pickup' : 'immediate',
       fxKnobTarget: parsed.fxKnobTarget === 'padfx' ? 'padfx' : 'perform',

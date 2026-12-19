@@ -5,6 +5,8 @@ export interface SchedulerPart {
   part: PartId;
   notes: NoteEvent[];
   instrument: InstrumentId;
+  /** Optional WAM 2.0 instrument plugin ID; when set, notes route via `onScheduleWamNote`. */
+  wamPluginId?: string;
   volume: number;
   muted: boolean;
 }
@@ -67,6 +69,15 @@ export class LoopScheduler {
     private getContext: () => AudioContext | null,
     private getDestination: () => AudioNode | null,
     private getDrumDestination?: () => AudioNode | null,
+    private onScheduleWamNote?: (
+      part: PartId,
+      pluginId: string,
+      midi: number,
+      velocity: number,
+      when: number,
+      durationSec: number,
+    ) => void,
+    private onStopWamNotes?: () => void,
   ) {}
 
   setParts(parts: SchedulerPart[], loopBeats: number): void {
@@ -123,6 +134,7 @@ export class LoopScheduler {
     }
     this.active = [];
     this.partGains.clear();
+    this.onStopWamNotes?.();
   }
 
   /** Current position within the loop, in beats (0..loopBeats). */
@@ -159,6 +171,19 @@ export class LoopScheduler {
         const gain = this.gainFor(ctx, dest, p);
         for (const { note, absBeat } of due) {
           const when = Math.max(now, this.anchorTime + (absBeat - this.anchorBeat) * secPerBeat);
+          if (p.wamPluginId && this.onScheduleWamNote) {
+            if (!p.muted && p.volume > 0) {
+              this.onScheduleWamNote(
+                p.part,
+                p.wamPluginId,
+                note.midi,
+                Math.min(1, note.velocity * clamp01(p.volume)),
+                when,
+                note.duration * secPerBeat,
+              );
+            }
+            continue;
+          }
           const voice = playNote(ctx, gain, p.instrument, note.midi, when, note.duration * secPerBeat, note.velocity);
           this.active.push({ voice, part: p.part });
         }

@@ -1,5 +1,6 @@
 import 'dotenv/config';
 import express from 'express';
+import http from 'node:http';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { GoogleGenAI, Type, ThinkingLevel } from '@google/genai';
@@ -118,6 +119,7 @@ function usbModeExec(mode: string): Promise<{ stdout: string; stderr: string }> 
 
 async function startServer() {
   const app = express();
+  const httpServer = http.createServer(app);
   // Large-body parsers are mounted per route and BEFORE the global parser (which skips already-parsed bodies),
   // so every other route keeps the default 1 MB cap.
   for (const largeRoute of ['/api/ai/video-to-kit', '/api/ai/mix-assist', '/api/ai/audio-to-midi']) {
@@ -575,7 +577,11 @@ async function startServer() {
   if (!isProd) {
     const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({
-      server: { middlewareMode: true, allowedHosts: true },
+      server: {
+        middlewareMode: true,
+        allowedHosts: true,
+        ws: { server: httpServer },
+      },
       appType: 'spa',
     });
     app.use(vite.middlewares);
@@ -587,7 +593,7 @@ async function startServer() {
     });
   }
 
-  app.listen(PORT, '0.0.0.0', () => {
+  httpServer.listen(PORT, '0.0.0.0', () => {
     console.log(`MPC Key Studio server listening on http://localhost:${PORT}`);
   });
 }

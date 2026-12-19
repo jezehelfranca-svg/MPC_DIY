@@ -543,3 +543,97 @@ test('Pad FX: loadSavedControllerProfile validates fxKnobTarget', () => {
     delete g.localStorage;
   }
 });
+
+test('Akai MPK K1..K8: fxCcStart 1 maps CC1..8 to Perform FX without Mod Wheel hijacking K1', () => {
+  const { log, profile, router, send } = createFilterHarness({ fxCcStart: 1 });
+  router.setProfile({ ...profile, fxCcStart: 1 });
+  for (let cc = 1; cc <= 8; cc++) send('perf-1', 'MPK mini IV MIDI Port', 0xb0, cc, 127);
+  assert.deepEqual(log, [
+    'fx:lpf:1.00',
+    'fx:hpf:1.00',
+    'fx:stutter:1.00',
+    'fx:cutter:1.00',
+    'fx:reverb:1.00',
+    'fx:delay:1.00',
+    'fx:tapestop:1.00',
+    'fx:lofi:1.00',
+  ]);
+});
+
+test('Akai MPK K1..K8: fxCcStart 70 maps CC70..77 to Perform FX and logs unmapped CCs', () => {
+  const { log, monitor, router, send } = createFilterHarness({ fxCcStart: 70 });
+  for (let cc = 70; cc <= 77; cc++) send('perf-1', 'MPK mini IV MIDI Port', 0xb0, cc, 64);
+  send('perf-1', 'MPK mini IV MIDI Port', 0xb0, 14, 90);
+  send('perf-1', 'MPK mini IV MIDI Port', 0xb9, 70, 90);
+  assert.equal(log.filter((l) => l.startsWith('fx:')).length, 8);
+  assert.ok(monitor.some((m) => m.includes('Unmapped CC (expected 70–77)')));
+  assert.ok(monitor.some((m) => m.includes('Ignored CC (Ch 10 ≠ Key Ch 1)')));
+});
+
+test('Akai MPK K1..K8: Learn maps knobs on any channel including CC1 and clears duplicates', () => {
+  const log: string[] = [];
+  const learned: Array<{ knob: number; channel: number; cc: number }> = [];
+  const profile = createDefaultControllerProfile('mpk-custom');
+  const router = new MidiRouter(profile, {
+    onNoteOn: () => {},
+    onNoteOff: () => {},
+    onPadDown: () => {},
+    onPadUp: () => {},
+    onSceneLaunch: () => {},
+    onToggleHold: () => {},
+    onPerformFx: (id, val) => log.push(`fx:${id}:${val.toFixed(2)}`),
+    onModWheel: (norm) => log.push(`mod:${norm.toFixed(2)}`),
+    onPitchBend: () => {},
+    onTransportAction: () => {},
+    onLearnedFxKnob: (knob, b) => learned.push({ knob, channel: b.channel, cc: b.cc }),
+  });
+  router.setResolvedPorts('perf-1', 'ctrl-1');
+
+  // Learn K1 on Ch 10 CC 1 (overrides Mod Wheel on Ch 10 without affecting Ch 1 Mod Wheel)
+  router.startLearnKnob(0);
+  router.handleMessage({ portId: 'perf-1', portName: 'MPK', data: [0xb9, 1, 80] });
+  assert.equal(router.getLearnKnobIndex(), null);
+  assert.deepEqual(learned, [{ knob: 0, channel: 10, cc: 1 }]);
+  assert.deepEqual(log, []); // learning consumes the CC
+
+  router.handleMessage({ portId: 'perf-1', portName: 'MPK', data: [0xb9, 1, 127] });
+  router.handleMessage({ portId: 'perf-1', portName: 'MPK', data: [0xb0, 1, 64] });
+  assert.deepEqual(log, ['fx:lpf:1.00', 'mod:0.50']);
+
+  // Re-learn the same Ch 10 CC 1 onto K2 -> K1 binding is cleared, K2 owns it
+  router.startLearnKnob(1);
+  router.handleMessage({ portId: 'perf-1', portName: 'MPK', data: [0xb9, 1, 40] });
+  log.length = 0;
+  router.handleMessage({ portId: 'perf-1', portName: 'MPK', data: [0xb9, 1, 127] });
+  assert.deepEqual(log, ['fx:hpf:1.00']);
+});
+
+test('loadSavedControllerProfile sanitizes fxCcStart and fxKnobBindings', () => {
+  const store = new Map<string, string>();
+  const g = globalThis as unknown as { localStorage?: unknown };
+  const prior = g.localStorage;
+  g.localStorage = {
+    getItem: (k: string) => store.get(k) ?? null,
+    setItem: (k: string, v: string) => void store.set(k, v),
+  };
+  try {
+    store.set(
+      'mpc_diy_midi_profile_v1',
+      JSON.stringify({
+        padMapPreset: 'mpk-custom',
+        fxCcStart: 999,
+        fxKnobBindings: {
+          0: { channel: 10, cc: 70, portName: 'MPK' },
+          1: { channel: 19, cc: 71 }, // invalid channel
+          2: { channel: 1, cc: 200 }, // invalid cc
+          8: { channel: 1, cc: 22 }, // invalid knob index
+        },
+      })
+    );
+    const loaded = loadSavedControllerProfile();
+    assert.equal(loaded.fxCcStart, 120);
+    assert.deepEqual(loaded.fxKnobBindings, { 0: { channel: 10, cc: 70, portName: 'MPK' } });
+  } finally {
+    g.localStorage = prior;
+  }
+});

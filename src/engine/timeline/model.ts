@@ -120,6 +120,8 @@ export interface TimelineTrack {
   delaySend: number;
   /** Sound target: 'synth', 'kit', 'audio', or a Harmony Lab InstrumentId. */
   instrument: InstrumentId | 'synth' | 'kit' | 'audio';
+  /** Optional WAM 2.0 instrument plugin ID (overrides `instrument` when set). */
+  instrumentPluginId?: string;
   /** Zero-based MIDI channel (0..15; 9 = drums). */
   midiChannel: number;
   /** General MIDI program number (0..127). */

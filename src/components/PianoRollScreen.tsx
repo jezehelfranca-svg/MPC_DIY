@@ -17,6 +17,7 @@ import {
   type PianoRollNote,
   type PianoRollScaleId,
 } from '../engine/pianoRoll';
+import { BUNDLED_INSTRUMENT_WAMS } from '../engine/wam/bundled/manifest';
 import { midiNumberToNoteName } from '../engine/musicTheory';
 import { createUniqueId, type PadConfig, type SequencePattern } from '../engine/sequencerLogic';
 
@@ -35,7 +36,8 @@ export interface PianoRollScreenProps {
    * with one `coalesce === false` call, which is the point to record an undo step.
    */
   onUpdateNotes: (notes: PianoRollNote[], coalesce?: boolean) => void;
-  onUpdateTarget: (target: 'synth' | 'keygroup', padId?: string) => void;
+  onUpdateTarget: (target: 'synth' | 'keygroup' | 'wam', padId?: string, instrumentId?: string) => void;
+  onOpenWamGui?: (pluginId: string) => void;
   onAuditionNoteDown: (midi: number, velocity: number) => void;
   onAuditionNoteUp: (midi: number) => void;
   onNotify?: (msg: string, tone?: 'info' | 'success' | 'error') => void;
@@ -141,6 +143,7 @@ export const PianoRollScreen: React.FC<PianoRollScreenProps> = ({
   onSelectedNoteIdsChange,
   onUpdateNotes,
   onUpdateTarget,
+  onOpenWamGui,
   onAuditionNoteDown,
   onAuditionNoteUp,
   onNotify,
@@ -169,6 +172,8 @@ export const PianoRollScreen: React.FC<PianoRollScreenProps> = ({
   ))].join(' · '), [notes]);
   const target = sequence.pianoRollTarget ?? 'synth';
   const targetPadId = sequence.pianoRollPadId ?? selectedPadId;
+  const targetWamId =
+    sequence.pianoRollInstrumentId ?? BUNDLED_INSTRUMENT_WAMS[0]?.id ?? '';
 
   // Latest callbacks, for handlers that can run after the render that created them
   const callbacksRef = useRef({ onUpdateNotes, onAuditionNoteDown, onAuditionNoteUp });
@@ -653,6 +658,15 @@ export const PianoRollScreen: React.FC<PianoRollScreenProps> = ({
           >
             Keygroup ({targetPadId})
           </button>
+          <button
+            type="button"
+            aria-pressed={target === 'wam'}
+            data-testid="piano-roll-target-wam"
+            onClick={() => onUpdateTarget('wam', undefined, targetWamId)}
+            className={segment(target === 'wam')}
+          >
+            WAM
+          </button>
         </div>
         {target === 'keygroup' && (
           <select
@@ -673,6 +687,33 @@ export const PianoRollScreen: React.FC<PianoRollScreenProps> = ({
               </optgroup>
             ))}
           </select>
+        )}
+        {target === 'wam' && (
+          <div className="flex items-center gap-1">
+            <select
+              aria-label="WAM instrument plugin"
+              data-testid="piano-roll-wam-select"
+              value={targetWamId}
+              onChange={(e) => onUpdateTarget('wam', undefined, e.target.value)}
+              className={`${toolbarSelect} max-w-[180px]`}
+            >
+              {BUNDLED_INSTRUMENT_WAMS.map((w) => (
+                <option key={w.id} value={w.id}>
+                  {w.name}
+                </option>
+              ))}
+            </select>
+            {onOpenWamGui && targetWamId && (
+              <button
+                type="button"
+                data-testid="piano-roll-wam-gui"
+                onClick={() => onOpenWamGui(targetWamId)}
+                className={`${toolbarButton} font-mono text-amber-300 border-amber-500/40`}
+              >
+                GUI
+              </button>
+            )}
+          </div>
         )}
 
         <div className="flex flex-wrap items-center gap-1 ml-auto">

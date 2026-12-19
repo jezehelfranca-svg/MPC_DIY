@@ -46,6 +46,7 @@ export interface ScheduledTimelineNoteEvent {
   clipId: string;
   trackKind: TrackKind;
   instrument: InstrumentId | 'synth' | 'kit';
+  instrumentPluginId?: string;
   isDrum: boolean;
   midi: number;
   /** Absolute timeline tick in [0, session.totalTicks). */
@@ -344,6 +345,7 @@ export function collectTimelineEventsInWindow(
         clipId: clip.id,
         trackKind: track.kind,
         instrument,
+        ...(track.instrumentPluginId ? { instrumentPluginId: track.instrumentPluginId } : {}),
         isDrum,
         midi: n.midi,
         startTick: n.startTick,

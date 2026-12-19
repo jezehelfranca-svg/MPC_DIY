@@ -27,6 +27,11 @@ import {
   TICKS_PER_SIXTEENTH,
   ticksToSeconds,
 } from '../engine/flow/model';
+import { BUNDLED_INSTRUMENT_WAMS } from '../engine/wam/bundled/manifest';
+import {
+  formatInstrumentPluginValue,
+  parseInstrumentPluginValue,
+} from '../engine/plugins/wamMidi';
 import {
   addAudioTrack,
   addTimelineTrack,
@@ -738,12 +743,22 @@ export const ArrangementTimeline: React.FC<ArrangementTimelineProps> = ({
                     <select
                       aria-label={`${track.name} Instrument`}
                       data-testid={`track-instrument-${track.id}`}
-                      value={track.instrument}
-                      onChange={(e) =>
-                        patchTrack(track.id, {
-                          instrument: e.target.value as InstrumentId | 'synth' | 'kit',
-                        })
+                      value={
+                        track.instrumentPluginId
+                          ? formatInstrumentPluginValue(track.instrumentPluginId)
+                          : track.instrument
                       }
+                      onChange={(e) => {
+                        const wamId = parseInstrumentPluginValue(e.target.value);
+                        if (wamId) {
+                          patchTrack(track.id, { instrumentPluginId: wamId });
+                        } else {
+                          patchTrack(track.id, {
+                            instrument: e.target.value as InstrumentId | 'synth' | 'kit',
+                            instrumentPluginId: undefined,
+                          });
+                        }
+                      }}
                       className="bg-[#121726] border border-[#263047] rounded px-1 py-0.5 text-[9px] font-mono text-amber-200 max-w-[108px] truncate cursor-pointer"
                     >
                       {isDrumTrack ? (
@@ -763,6 +778,13 @@ export const ArrangementTimeline: React.FC<ArrangementTimelineProps> = ({
                         <>
                           <optgroup label="MPC Synth">
                             <option value="synth">MPC Synth</option>
+                          </optgroup>
+                          <optgroup label="WAM Instruments">
+                            {BUNDLED_INSTRUMENT_WAMS.map((w) => (
+                              <option key={w.id} value={formatInstrumentPluginValue(w.id)}>
+                                {w.name}
+                              </option>
+                            ))}
                           </optgroup>
                           {MELODIC_BY_GROUP.map((grp) => (
                             <optgroup key={grp.group} label={grp.label}>

@@ -22,8 +22,8 @@ const DRUM_IDS = new Set(DRUM_STYLES.map((d) => d.id));
 const DRUM_KIT_IDS = new Set(INSTRUMENTS.filter((i) => i.group === 'drums').map((i) => i.id));
 
 test('every Genre Preset references valid voicing, chord rhythm, arp, bass, drum and kit IDs', () => {
-  assert.equal(GENRE_PRESETS.length, 12);
-  assert.equal(new Set(GENRE_PRESETS.map((p) => p.id)).size, 12);
+  assert.equal(GENRE_PRESETS.length, 17);
+  assert.equal(new Set(GENRE_PRESETS.map((p) => p.id)).size, 17);
 
   for (const preset of GENRE_PRESETS) {
     assert.equal(getGenrePreset(preset.id)?.id, preset.id);

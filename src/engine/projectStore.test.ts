@@ -911,11 +911,25 @@ test('Pad FX: pad.fxEnabled, padFxScope, activePadFx and communityFxPlugins roun
   assert.deepEqual(project.communityFxPlugins, communityFxPlugins);
 });
 
-test('Plugin chains: master WAM slots and saved plugin state round-trip; garbage is dropped', () => {
+test('Plugin chains: master, pad, and track slots with saved plugin state round-trip; garbage is dropped', () => {
   const slot = { id: 's1', kind: 'fx', source: 'wam', pluginId: 'com.sequencerParty.simpleDelay', bypass: false, mix: 0.4, state: { time: 0.3 } };
-  const json = JSON.stringify(serializeProject(makeSnapshot({ pluginChains: { master: [slot as never] } })));
+  const padSlot = { id: 'p1', kind: 'fx', source: 'builtin', pluginId: 'builtin-bitbratz', bypass: false, mix: 1, state: { params: { bits: 0.5 } } };
+  const trkSlot = { id: 't1', kind: 'fx', source: 'wam', pluginId: 'com.sequencerParty.simpleEQ', bypass: true, mix: 0.8, state: { low: 0.6 } };
+  const json = JSON.stringify(
+    serializeProject(
+      makeSnapshot({
+        pluginChains: {
+          master: [slot as never],
+          pad: [padSlot as never],
+          'track:trk-1': [trkSlot as never],
+        },
+      }),
+    ),
+  );
   const { project } = parseProjectJsonString(json) as { project: { pluginChains?: Record<string, unknown[]> } };
   assert.deepEqual(project.pluginChains?.master, [slot]);
+  assert.deepEqual(project.pluginChains?.pad, [padSlot]);
+  assert.deepEqual(project.pluginChains?.['track:trk-1'], [trkSlot]);
   const bad = JSON.parse(json);
   bad.pluginChains = { master: [{ kind: 'nope' }], __proto__: [] };
   const again = parseProjectJsonString(JSON.stringify(bad)) as { project: { pluginChains?: unknown } };
@@ -1031,3 +1045,46 @@ test('Epic 3: TimelineTrack eqLowDb/eqMidDb/eqHighDb round-trip, clamp to -12..1
   assert.equal(r0.eqHighDb, undefined);
   assert.ok(res.warnings.some((w) => w.includes('eqHighDb')));
 });
+
+test('PR 3: WAM instrument plugin IDs, Piano Roll WAM target, and instrumentPluginStates round-trip cleanly', () => {
+  const { nlSnap, session } = makeRoutedTimelineSnapshot();
+  const sequences = nlSnap.sequences.map((s) => ({ ...s, tracks: s.tracks.map((t) => ({ ...t })) }));
+  sequences[0].tracks[0].instrumentPluginId = 'com.mpcDiy.polySynth';
+  sequences[0].pianoRollTarget = 'wam';
+  sequences[0].pianoRollInstrumentId = 'com.mpcDiy.fmBass';
+  session.tracks[0].instrumentPluginId = 'com.mpcDiy.fmBass';
+
+  const doc = serializeProject(
+    {
+      ...nlSnap,
+      sequences,
+      timelineSession: session,
+      instrumentPluginStates: {
+        [`seq:${sequences[0].id}:${sequences[0].tracks[0].id}`]: { params: { cutoff: 2600 } },
+        [`pianoroll:${sequences[0].id}`]: { params: { ratio: 3.0 } },
+      },
+    },
+    { includeAudio: false },
+  );
+  const restored = roundTrip(doc);
+  assert.deepEqual(restored.warnings, []);
+  assert.equal(restored.project.sequences[0].tracks[0].instrumentPluginId, 'com.mpcDiy.polySynth');
+  assert.equal(restored.project.sequences[0].pianoRollTarget, 'wam');
+  assert.equal(restored.project.sequences[0].pianoRollInstrumentId, 'com.mpcDiy.fmBass');
+  assert.equal(restored.project.timelineSession!.tracks[0].instrumentPluginId, 'com.mpcDiy.fmBass');
+  assert.deepEqual(
+    restored.project.instrumentPluginStates?.[`pianoroll:${sequences[0].id}`],
+    { params: { ratio: 3.0 } },
+  );
+
+  // Missing pianoRollInstrumentId when target is 'wam' safely falls back to 'synth' with a warning
+  const raw = JSON.parse(projectToJsonString(doc));
+  raw.sequences[0].pianoRollTarget = 'wam';
+  delete raw.sequences[0].pianoRollInstrumentId;
+  const fallback = deserializeProject(raw);
+  assert.ok(fallback.ok);
+  if (!fallback.ok) return;
+  assert.equal(fallback.project.sequences[0].pianoRollTarget, 'synth');
+  assert.ok(fallback.warnings.some((w) => w.includes('pianoRollInstrumentId')));
+});
+

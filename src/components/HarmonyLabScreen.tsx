@@ -1,10 +1,11 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { ArrowLeft, ArrowRight, Download, Dices, Info, Layers, Lock, Piano, Play, Plus, Sparkles, Square, Trash2, Unlock, Upload, X } from 'lucide-react';
+import { ArrowLeft, ArrowRight, Download, Dices, FileAudio, Info, Layers, Lock, Piano, Play, Plus, Sparkles, Square, Trash2, Unlock, Upload, X } from 'lucide-react';
 import { mpcAudio } from '../engine/audioEngine';
 import {
   ARP_PATTERNS,
   BASS_CATEGORIES,
   BASS_STYLES,
+  BUNDLED_MIDI_PATTERNS,
   CHORD_RHYTHMS,
   CHORD_RHYTHM_CATEGORIES,
   COLOR_TOKENS,
@@ -24,6 +25,7 @@ import {
   applyGenrePreset,
   colorChords,
   diatonicChords,
+  extractAllMidiNotes,
   extractChordRhythmFromMidi,
   extractDrumPatternFromMidi,
   generateArp,
@@ -40,6 +42,7 @@ import {
   getGenrePreset,
   getPresetOverriddenParts,
   getStyle,
+  importBundledMidiBytes,
   isMagentaDrumStyle,
   keyPrefersFlats,
   parseMidiFile,
@@ -49,6 +52,7 @@ import {
   suggestNext,
   voiceProgression,
   type BassStyle,
+  type BundledMidiPattern,
   type Chord,
   type ChordExtension,
   type ChordRhythmId,
@@ -70,14 +74,24 @@ import {
   type InstrumentInfo,
 } from '../engine/harmony/instruments';
 import { LoopScheduler, previewChord, type SchedulerPart } from '../engine/harmony/scheduler';
+import { BUNDLED_INSTRUMENT_WAMS } from '../engine/wam/bundled/manifest';
+import {
+  formatInstrumentPluginValue,
+  parseInstrumentPluginValue,
+} from '../engine/plugins/wamMidi';
 import { DEFAULT_PROGRAMS, downloadMidi, writeMidiFile } from '../engine/harmony/midiFile';
 import type { HarmonySendMode, SendHarmonyToSceneRequest } from '../engine/harmony/sceneBridge';
 import type { FullSongTemplateOptions } from '../engine/harmony/fullSongTemplate';
+import { SunoWavGuideDrawer } from './SunoWavGuideDrawer';
 
 interface HarmonyLabScreenProps {
   onNotify: (text: string, tone?: 'info' | 'success' | 'error') => void;
   ensureAudioReady: () => boolean | void;
-  onSendToPianoRoll?: (events: NoteEvent[], label: string, instrument: InstrumentId) => void;
+  onSendToPianoRoll?: (
+    events: (NoteEvent & { harmonyInstrument?: InstrumentId })[],
+    label: string,
+    instrument: InstrumentId
+  ) => void;
   /** PR 07: Existing Flow scenes available for Replace / Duplicate targets. */
   flowScenes?: { id: string; name: string }[];
   /** PR 07: Commit selected Harmony Lab parts into a scene with native tick-precision notes. */
@@ -88,6 +102,8 @@ interface HarmonyLabScreenProps {
   onLoadFullSongDemo?: () => void;
   /** PR 07: True when the main project clock is playing (stops isolated preview). */
   projectTransportPlaying?: boolean;
+  /** PR 3: Open the native GUI / knobs modal for a Harmony Lab part's WAM instrument plugin. */
+  onOpenWamGui?: (part: PartId, pluginId: string) => void;
 }
 
 interface ProgItem {
@@ -99,6 +115,7 @@ interface ProgItem {
 interface PartState {
   on: boolean;
   instrument: InstrumentId;
+  wamPluginId?: string;
   volume: number;
 }
 
@@ -147,6 +164,7 @@ function pressedCls(on: boolean): string {
 const EXT_LABEL: Record<string, string> = Object.fromEntries(EXTENSIONS.map((e) => [e.id, e.label]));
 
 /** Select values for imported MIDI patterns; the `imported:` prefix never collides with built-in ids. */
+const CORE_DRUM_MIDIS = new Set<number>(Object.values(DRUM_MIDI));
 const IMPORTED_DRUMS_VALUE = 'imported:drums';
 const IMPORTED_CHORDS_VALUE = 'imported:chords';
 const MAX_IMPORT_BYTES = 8 * 1024 * 1024;
@@ -156,6 +174,10 @@ interface ImportedMidiState {
   fileName: string;
   drums: ImportedPattern | null;
   chords: ImportedPattern | null;
+  /** Verbatim note events preserved from the imported MIDI for one-click Piano Roll loading. */
+  fullNotes?: NoteEvent[];
+  /** True when the source MIDI combined drums/pads on a non-GM channel (e.g., MPC Beats ch 1). */
+  drumChannelFallback?: boolean;
 }
 
 /** Provenance for a user-supplied local file (not a shipped dataset, so no external URL or CC BY attribution). */
@@ -202,6 +224,7 @@ export const HarmonyLabScreen: React.FC<HarmonyLabScreenProps> = ({
   onGenerateFullSongTemplate,
   onLoadFullSongDemo,
   projectTransportPlaying = false,
+  onOpenWamGui,
 }) => {
   const initial = useMemo(initialProgression, []);
   const nextIdRef = useRef(initial.nextId);
@@ -241,6 +264,7 @@ export const HarmonyLabScreen: React.FC<HarmonyLabScreenProps> = ({
     drums: false,
   });
   const [showCredits, setShowCredits] = useState(false);
+  const [showSunoGuide, setShowSunoGuide] = useState(false);
   // Imported MIDI patterns live beside (never inside) drumStyle / chordRhythmId so Clear restores the prior built-in pick.
   const [importedMidi, setImportedMidi] = useState<ImportedMidiState | null>(null);
   const [useImportedDrums, setUseImportedDrums] = useState(false);
@@ -337,7 +361,22 @@ export const HarmonyLabScreen: React.FC<HarmonyLabScreenProps> = ({
     schedulerRef.current = new LoopScheduler(
       () => mpcAudio.ctx,
       () => mpcAudio.getSynthInput(),
-      () => mpcAudio.getDrumInput()
+      () => mpcAudio.getDrumInput(),
+      (part, pluginId, midi, velocity, when, durationSec) => {
+        mpcAudio.scheduleWamInstrumentNote(
+          `harmony:${part}`,
+          pluginId,
+          midi,
+          velocity,
+          when,
+          durationSec,
+          'synth',
+          0,
+        );
+      },
+      () => {
+        mpcAudio.allNotesOffWamInstruments();
+      },
     );
   }
   const scheduler = schedulerRef.current;
@@ -480,6 +519,7 @@ export const HarmonyLabScreen: React.FC<HarmonyLabScreenProps> = ({
       part: id,
       notes: notesByPart[id],
       instrument: parts[id].instrument,
+      ...(parts[id].wamPluginId ? { wamPluginId: parts[id].wamPluginId } : {}),
       volume: parts[id].volume,
       muted: !parts[id].on,
     }));
@@ -607,9 +647,25 @@ export const HarmonyLabScreen: React.FC<HarmonyLabScreenProps> = ({
           /* ignore */
         }
       }
+      if (parts.chords.wamPluginId) {
+        const when = ctx.currentTime + 0.02;
+        for (const m of midis) {
+          mpcAudio.scheduleWamInstrumentNote(
+            'harmony:chords',
+            parts.chords.wamPluginId,
+            m,
+            0.7,
+            when,
+            1.2,
+            'synth',
+            0,
+          );
+        }
+        return;
+      }
       previewChord(ctx, dest, parts.chords.instrument, midis, 1.2, 0.7);
     },
-    [ensureAudioReady, parts.chords.instrument]
+    [ensureAudioReady, parts.chords.instrument, parts.chords.wamPluginId]
   );
 
   const auditionChord = useCallback(
@@ -805,6 +861,7 @@ export const HarmonyLabScreen: React.FC<HarmonyLabScreenProps> = ({
         name: `${baseName} (drums)`,
         genre: 'Imported',
         loopBeats: importLoopBeats,
+        allowNonGmChannelFallback: true,
         source,
       });
       const chordResult = extractChordRhythmFromMidi(parsed, {
@@ -812,18 +869,26 @@ export const HarmonyLabScreen: React.FC<HarmonyLabScreenProps> = ({
         name: `${baseName} (chords)`,
         genre: 'Imported',
         loopBeats: importLoopBeats,
+        excludeDrumMapped: drumResult.usedFallbackChannel === true,
         source,
       });
+      const fullNotes = extractAllMidiNotes(parsed, { loopBeats: importLoopBeats });
       const drums = drumResult.pattern.events.length > 0 ? drumResult.pattern : null;
       const chords = chordResult.pattern.events.length > 0 ? chordResult.pattern : null;
-      if (!drums && !chords) {
+      if (!drums && !chords && fullNotes.length === 0) {
         setImportMessage({
           tone: 'error',
           text: `No drum (channel 10) or melodic note events found in "${file.name}".`,
         });
         return;
       }
-      setImportedMidi({ fileName: file.name, drums, chords });
+      setImportedMidi({
+        fileName: file.name,
+        drums,
+        chords,
+        fullNotes,
+        drumChannelFallback: drumResult.usedFallbackChannel === true,
+      });
       setUseImportedDrums(drums !== null);
       setUseImportedChords(chords !== null);
       const found = [
@@ -831,13 +896,67 @@ export const HarmonyLabScreen: React.FC<HarmonyLabScreenProps> = ({
         chords ? `${chords.events.length} chord hits` : null,
       ].filter(Boolean);
       const dropped = drums && drumResult.droppedCount > 0 ? ` (${drumResult.droppedCount} unmapped drum notes skipped)` : '';
-      setImportMessage({ tone: 'info', text: `Imported ${file.name}: ${found.join(' + ')}, ${patternBars(drums ?? chords!)} bars${dropped}` });
+      const chNote = drumResult.usedFallbackChannel ? ' · ch 1 kit fallback' : '';
+      setImportMessage({
+        tone: 'info',
+        text: `Imported ${file.name}: ${found.join(' + ')}, ${patternBars(drums ?? chords!)} bars${chNote}${dropped}`,
+      });
       onNotify(`Imported ${file.name}: ${found.join(' + ')}`, 'success');
     } catch (err) {
       if (reqId !== importRequestIdRef.current) return;
       const reason = err instanceof Error ? err.message : 'Unknown error';
       setImportMessage({ tone: 'error', text: `Could not import "${file.name}": ${reason}` });
     }
+  };
+
+  /** Fetches and loads a bundled reference MIDI asset (e.g. Track 01.mid) from /public/assets/aistudio/. */
+  const handleLoadBundledMidi = async (entry: BundledMidiPattern) => {
+    const reqId = ++importRequestIdRef.current;
+    try {
+      const res = await fetch(entry.url);
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const bytes = new Uint8Array(await res.arrayBuffer());
+      if (reqId !== importRequestIdRef.current) return;
+      const result = importBundledMidiBytes(bytes, entry);
+      setImportedMidi({
+        fileName: entry.fileName,
+        drums: result.drums,
+        chords: result.chords,
+        fullNotes: result.fullNotes,
+        drumChannelFallback: result.usedFallbackDrumChannel,
+      });
+      setUseImportedDrums(result.drums !== null);
+      setUseImportedChords(result.chords !== null);
+      const found = [
+        result.drums ? `${result.drums.events.length} drum hits` : null,
+        result.chords ? `${result.chords.events.length} chord hits` : null,
+      ].filter(Boolean);
+      setImportMessage({
+        tone: 'info',
+        text: `Loaded ${result.trackName} (${entry.fileName}, ${result.ppq} PPQ): ${found.join(' + ')}, ${entry.bars} bars · ${result.fullNotes.length} notes ready for Piano Roll`,
+      });
+      onNotify(`Loaded ${entry.name} (${result.fullNotes.length} notes)`, 'success');
+    } catch (err) {
+      if (reqId !== importRequestIdRef.current) return;
+      const reason = err instanceof Error ? err.message : 'Unknown error';
+      setImportMessage({ tone: 'error', text: `Could not load "${entry.fileName}": ${reason}` });
+    }
+  };
+
+  /** Sends all verbatim notes from the active imported MIDI into the sequence Piano Roll. */
+  const sendImportedToPianoRoll = () => {
+    if (!onSendToPianoRoll || !importedMidi?.fullNotes?.length) return;
+    if (importedMidi.drumChannelFallback) {
+      const tagged = importedMidi.fullNotes.map((n) => ({
+        ...n,
+        harmonyInstrument: CORE_DRUM_MIDIS.has(n.midi)
+          ? parts.drums.instrument
+          : parts.chords.instrument,
+      }));
+      onSendToPianoRoll(tagged, importedMidi.fileName, parts.chords.instrument);
+      return;
+    }
+    onSendToPianoRoll(importedMidi.fullNotes, importedMidi.fileName, parts.chords.instrument);
   };
 
   /** Drops imported patterns; the previous built-in drum style / chord rhythm picks are still held in state. */
@@ -1123,13 +1242,36 @@ export const HarmonyLabScreen: React.FC<HarmonyLabScreenProps> = ({
             className="hidden"
             onChange={handleImportMidiFile}
           />
+          {BUNDLED_MIDI_PATTERNS.map((entry) => (
+            <button
+              key={entry.id}
+              type="button"
+              data-testid={entry.id === 'track-01-trap-kit-default' ? 'harmony-load-track-01' : `harmony-load-${entry.id}`}
+              onClick={() => void handleLoadBundledMidi(entry)}
+              title={entry.description}
+              className={`${btnCls} ${importedMidi?.fileName === entry.fileName ? 'border-emerald-500/60 bg-emerald-500/15 text-emerald-200' : ''}`}
+            >
+              <FileAudio size={13} /> {entry.fileName}
+            </button>
+          ))}
           {importedMidi && (
             <span
               data-testid="harmony-imported-badge"
-              className="inline-flex items-center gap-1 max-w-[16rem] px-1.5 py-0.5 rounded border border-emerald-500/50 bg-emerald-500/10 text-[11px] text-emerald-200"
+              className="inline-flex items-center gap-1.5 max-w-[24rem] px-1.5 py-0.5 rounded border border-emerald-500/50 bg-emerald-500/10 text-[11px] text-emerald-200"
               title={`Imported MIDI: ${importedMidi.fileName}`}
             >
               <span className="truncate">{importedMidi.fileName}</span>
+              {importedMidi.fullNotes && importedMidi.fullNotes.length > 0 && onSendToPianoRoll && (
+                <button
+                  type="button"
+                  data-testid="harmony-imported-to-piano-roll"
+                  onClick={sendImportedToPianoRoll}
+                  title={`Send all ${importedMidi.fullNotes.length} verbatim notes from ${importedMidi.fileName} to the active sequence's Piano Roll`}
+                  className="shrink-0 text-amber-200 hover:text-white underline cursor-pointer"
+                >
+                  → Roll ({importedMidi.fullNotes.length})
+                </button>
+              )}
               <button
                 type="button"
                 data-testid="harmony-import-clear"
@@ -1472,9 +1614,24 @@ export const HarmonyLabScreen: React.FC<HarmonyLabScreenProps> = ({
             </div>
             <button
               type="button"
+              data-testid="suno-wav-guide-toggle"
+              aria-expanded={showSunoGuide}
+              onClick={() => {
+                setShowSunoGuide((v) => !v);
+                setShowCredits(false);
+              }}
+              className={`${btnCls} !py-0.5 !text-[11px] ${pressedCls(showSunoGuide)}`}
+            >
+              <FileAudio size={12} /> WAV Template Guide
+            </button>
+            <button
+              type="button"
               data-testid="pattern-credits-toggle"
               aria-expanded={showCredits}
-              onClick={() => setShowCredits((v) => !v)}
+              onClick={() => {
+                setShowCredits((v) => !v);
+                setShowSunoGuide(false);
+              }}
               className={`${btnCls} !py-0.5 !text-[11px] ${pressedCls(showCredits)}`}
             >
               <Info size={12} /> Credits ({HARMONY_PATTERN_MANIFEST.length} CC BY)
@@ -1522,6 +1679,14 @@ export const HarmonyLabScreen: React.FC<HarmonyLabScreenProps> = ({
               </button>
             )}
           </div>
+        )}
+        {showSunoGuide && (
+          <SunoWavGuideDrawer
+            currentBpm={bpm}
+            currentKey={keyName}
+            activePresetId={activeGenrePresetId}
+            onApplyPreset={handleSelectGenrePreset}
+          />
         )}
         {showCredits && (
           <div
@@ -1983,9 +2148,23 @@ export const HarmonyLabScreen: React.FC<HarmonyLabScreenProps> = ({
                     <span>Sound</span>
                     <select
                       className={`${selectCls} flex-1 w-full`}
-                      value={parts[id].instrument}
-                      onChange={(e) => setPart(id, { instrument: e.target.value as InstrumentId })}
+                      value={
+                        id !== 'drums' && parts[id].wamPluginId
+                          ? formatInstrumentPluginValue(parts[id].wamPluginId!)
+                          : parts[id].instrument
+                      }
+                      onChange={(e) => {
+                        const wamId = parseInstrumentPluginValue(e.target.value);
+                        if (wamId) {
+                          ensureAudioReady();
+                          void mpcAudio.ensureWamInstrument(`harmony:${id}`, wamId, 'synth');
+                          setPart(id, { wamPluginId: wamId });
+                        } else {
+                          setPart(id, { instrument: e.target.value as InstrumentId, wamPluginId: undefined });
+                        }
+                      }}
                       aria-label={`${PART_LABEL[id]} instrument`}
+                      data-testid={`harmony-part-instrument-${id}`}
                     >
                       {id === 'drums' ? (
                         DRUM_KIT_OPTIONS.map((ins) => (
@@ -1995,6 +2174,13 @@ export const HarmonyLabScreen: React.FC<HarmonyLabScreenProps> = ({
                         ))
                       ) : (
                         <>
+                          <optgroup label="WAM Instruments">
+                            {BUNDLED_INSTRUMENT_WAMS.map((w) => (
+                              <option key={w.id} value={formatInstrumentPluginValue(w.id)}>
+                                {w.name}
+                              </option>
+                            ))}
+                          </optgroup>
                           {showFallbackCurrent && currentIns && (
                             <option value={currentIns.id} title={currentIns.description}>
                               {currentIns.name} (Active)
@@ -2005,6 +2191,17 @@ export const HarmonyLabScreen: React.FC<HarmonyLabScreenProps> = ({
                       )}
                     </select>
                   </label>
+                  {id !== 'drums' && parts[id].wamPluginId && onOpenWamGui && (
+                    <button
+                      type="button"
+                      data-testid={`harmony-part-gui-${id}`}
+                      aria-label={`Open ${PART_LABEL[id]} WAM GUI`}
+                      onClick={() => onOpenWamGui(id, parts[id].wamPluginId!)}
+                      className={`${btnCls} !px-1.5 !py-1 shrink-0 font-mono text-[10px] text-amber-200 border-amber-500/40`}
+                    >
+                      GUI
+                    </button>
+                  )}
                   {id === 'drums' ? (
                     <button
                       type="button"

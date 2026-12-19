@@ -31,6 +31,7 @@ import {
   BANK_A_LABELS,
   BANK_B_PERFORM_LABELS,
   BUILTIN_CONTROLLER_PROFILES,
+  FX_CC_PRESETS,
   TRANSPORT_ACTION_LABELS,
   sanitizeMidiInChannelFilter,
   type BankBMode,
@@ -39,6 +40,7 @@ import {
   type PadMapPresetId,
   type TransportActionId,
 } from '../engine/midi/profiles';
+import { PERFORM_FX } from '../engine/performFx';
 import type { MidiMonitorEntry } from '../engine/midi/router';
 import type {
   MidiSyncConfig,
@@ -74,6 +76,10 @@ export interface MidiSettingsProps {
   learnAction: TransportActionId | null;
   onStartLearn: (action: TransportActionId | null) => void;
   onClearBinding: (action: TransportActionId) => void;
+  learnKnobIndex?: number | null;
+  onStartLearnKnob?: (knobIndex: number | null) => void;
+  onClearKnobBinding?: (knobIndex: number) => void;
+  onClearAllKnobBindings?: () => void;
   monitorLog: MidiMonitorEntry[];
   onClearMonitor: () => void;
   onPanic: () => void;
@@ -234,6 +240,10 @@ export const MidiSettings: React.FC<MidiSettingsProps> = ({
   learnAction,
   onStartLearn,
   onClearBinding,
+  learnKnobIndex = null,
+  onStartLearnKnob,
+  onClearKnobBinding,
+  onClearAllKnobBindings,
   monitorLog,
   onClearMonitor,
   onPanic,
@@ -245,11 +255,12 @@ export const MidiSettings: React.FC<MidiSettingsProps> = ({
       e.preventDefault();
       e.stopPropagation();
       if (learnAction) onStartLearn(null);
+      if (learnKnobIndex !== null) onStartLearnKnob?.(null);
       onClose();
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [open, learnAction, onStartLearn, onClose]);
+  }, [open, learnAction, onStartLearn, learnKnobIndex, onStartLearnKnob, onClose]);
 
   if (!open) return null;
 
@@ -701,7 +712,43 @@ export const MidiSettings: React.FC<MidiSettingsProps> = ({
                 </label>
 
                 <label className="col-span-2 flex flex-col gap-1">
-                  <span className="text-[11px] text-[#9aa5ba]">K1–K8 Knob Target (CC20–27)</span>
+                  <div className="flex flex-wrap items-center justify-between gap-1.5">
+                    <span className="text-[11px] text-[#9aa5ba]">
+                      Akai MPK / Controller CC Range
+                    </span>
+                    <div className="flex flex-wrap items-center gap-1">
+                      {FX_CC_PRESETS.map((preset) => {
+                        const active = (profile.fxCcStart ?? 20) === preset.start;
+                        return (
+                          <button
+                            key={preset.start}
+                            type="button"
+                            data-testid={`midi-fx-cc-preset-${preset.start}`}
+                            title={preset.hint}
+                            onClick={() =>
+                              onProfileChange((prev) => ({
+                                ...prev,
+                                fxCcStart: preset.start,
+                              }))
+                            }
+                            className={`px-1.5 py-0.5 rounded border font-mono text-[10px] cursor-pointer transition-colors ${
+                              active
+                                ? 'bg-amber-500/20 border-amber-400 text-amber-200'
+                                : 'bg-[#121723] border-[#2a3348] text-[#9aa5ba] hover:text-white'
+                            }`}
+                          >
+                            {preset.label}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+                </label>
+
+                <label className="col-span-2 flex flex-col gap-1">
+                  <span className="text-[11px] text-[#9aa5ba]">
+                    K1–K8 Knob Target (CC{profile.fxCcStart ?? 20}–{(profile.fxCcStart ?? 20) + 7})
+                  </span>
                   <select
                     aria-label="K1–K8 Knob Target"
                     data-testid="midi-fx-knob-target"
@@ -715,12 +762,109 @@ export const MidiSettings: React.FC<MidiSettingsProps> = ({
                     className="bg-[#121723] border border-[#2a3348] rounded px-2 py-1 text-xs text-white cursor-pointer"
                   >
                     <option value="perform">Perform FX</option>
-                    <option value="padfx">Pad FX Plugin</option>
+                    <option value="padfx">Focused Plugin / Pad FX (K1–K8)</option>
                   </select>
                 </label>
               </div>
             </div>
           </div>
+
+          {/* K1–K8 Perform FX / Knob Learn */}
+          {onStartLearnKnob && (
+            <div
+              data-testid="midi-fx-knob-learn-section"
+              className="p-3 rounded-md border border-[#22293a] bg-[#0c1019] flex flex-col gap-2"
+            >
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <h3 className="font-mono text-[11px] uppercase tracking-wider text-amber-300 font-semibold">
+                  K1–K8 Perform FX Knob Learn
+                </h3>
+                <div className="flex items-center gap-1.5">
+                  {learnKnobIndex !== null && (
+                    <button
+                      type="button"
+                      onClick={() => onStartLearnKnob(null)}
+                      className="px-2 py-0.5 rounded bg-amber-500/20 border border-amber-400/60 text-amber-200 font-mono text-[10px] cursor-pointer"
+                    >
+                      Turn K{learnKnobIndex + 1} ({PERFORM_FX[learnKnobIndex]?.name}) · Cancel
+                    </button>
+                  )}
+                  {onClearAllKnobBindings &&
+                    Object.keys(profile.fxKnobBindings ?? {}).length > 0 && (
+                      <button
+                        type="button"
+                        data-testid="midi-fx-knob-reset-learn"
+                        onClick={onClearAllKnobBindings}
+                        className="px-2 py-0.5 rounded bg-[#161d2c] border border-[#2a3348] text-[#9aa5ba] hover:text-white font-mono text-[10px] cursor-pointer"
+                      >
+                        Reset Learn
+                      </button>
+                    )}
+                </div>
+              </div>
+              <p className="text-[11px] text-[#8d98ae]">
+                Turn knobs with the default range above, or click Learn and twist each Akai MPK knob (works on any channel and overrides CC1 Mod Wheel when mapped).
+              </p>
+              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-1.5">
+                {PERFORM_FX.map((fx, idx) => {
+                  const learned = profile.fxKnobBindings?.[idx];
+                  const isLearning = learnKnobIndex === idx;
+                  const defaultCc = (profile.fxCcStart ?? 20) + idx;
+                  return (
+                    <div
+                      key={fx.id}
+                      className={`flex items-center justify-between gap-1.5 px-2 py-1.5 rounded border ${
+                        isLearning
+                          ? 'border-amber-400 bg-amber-950/30'
+                          : 'border-[#202738] bg-[#111623]'
+                      }`}
+                    >
+                      <div className="min-w-0">
+                        <div className="font-semibold text-[#e5ebf5] text-[11px] truncate">
+                          K{idx + 1} · {fx.name}
+                        </div>
+                        <div className="font-mono text-[10px] text-[#8692aa] truncate">
+                          {learned ? (
+                            <span className="text-emerald-300">
+                              Ch {learned.channel} · CC {learned.cc}
+                            </span>
+                          ) : (
+                            <span>
+                              Ch {profile.keyChannel} · CC {defaultCc}
+                            </span>
+                          )}
+                        </div>
+                      </div>
+                      <div className="flex items-center gap-1 shrink-0">
+                        <button
+                          type="button"
+                          data-testid={`midi-fx-learn-${idx}`}
+                          onClick={() => onStartLearnKnob(isLearning ? null : idx)}
+                          className={`px-1.5 py-0.5 rounded text-[10px] font-semibold cursor-pointer ${
+                            isLearning
+                              ? 'bg-amber-500 text-slate-950'
+                              : 'bg-[#1b2233] hover:bg-[#263047] text-[#d4dceb] border border-[#2d374f]'
+                          }`}
+                        >
+                          {isLearning ? '...' : 'Learn'}
+                        </button>
+                        {learned && onClearKnobBinding && (
+                          <button
+                            type="button"
+                            aria-label={`Clear K${idx + 1} ${fx.name} binding`}
+                            onClick={() => onClearKnobBinding(idx)}
+                            className="p-0.5 rounded bg-[#1a2030] hover:bg-rose-950/70 text-[#8d98ae] hover:text-rose-200 cursor-pointer"
+                          >
+                            <Trash2 className="w-3 h-3" />
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            </div>
+          )}
 
           {/* Bank A & Bank B Reference Summary */}
           <div className="grid grid-cols-1 md:grid-cols-2 gap-3 text-[11px]">

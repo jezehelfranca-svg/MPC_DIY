@@ -18,11 +18,12 @@ export type PluginSlot = {
   state: unknown;
 };
 
-export type ChainTarget = { type: 'master' } | { type: 'track'; trackId: string };
+export type ChainTarget = { type: 'master' } | { type: 'pad' } | { type: 'track'; trackId: string };
 export type PluginChains = Record<string, PluginSlot[]>;
 
 export const MAX_SLOTS_PER_CHAIN = 4;
 export const MAX_SLOT_STATE_BYTES = 256 * 1024;
+export const PAD_FX_MIGRATED_SLOT_ID = 'pad-fx-slot-1';
 
 export type SlotInput = {
   id?: string;
@@ -40,7 +41,9 @@ const FORBIDDEN_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
 const MAX_ID_LEN = 200;
 
 export function targetKey(t: ChainTarget): string {
-  return t.type === 'master' ? 'master' : `track:${t.trackId}`;
+  if (t.type === 'master') return 'master';
+  if (t.type === 'pad') return 'pad';
+  return `track:${t.trackId}`;
 }
 
 export function clampMix(v: unknown): number {
@@ -198,7 +201,7 @@ function sanitizeSlot(raw: unknown, seen: Set<string>): PluginSlot | null {
 
 function validKey(key: string): boolean {
   if (FORBIDDEN_KEYS.has(key)) return false;
-  if (key === 'master') return true;
+  if (key === 'master' || key === 'pad') return true;
   if (!key.startsWith('track:')) return false;
   const id = key.slice(6);
   return id.length > 0 && id.length <= MAX_ID_LEN && !FORBIDDEN_KEYS.has(id);
@@ -227,3 +230,66 @@ export function sanitizeChains(raw: unknown): PluginChains {
   }
   return out;
 }
+
+export interface LegacyPadFxStateLike {
+  pluginId: string;
+  bypass: boolean;
+  params: Record<string, number>;
+}
+
+/** Extracts numeric param map from a built-in slot's saved state (`{ params: { ... } }`). */
+export function readBuiltinParamsFromState(state: unknown): Record<string, number> {
+  if (!state || typeof state !== 'object' || Array.isArray(state)) return {};
+  const rawParams = (state as Record<string, unknown>).params;
+  if (!rawParams || typeof rawParams !== 'object' || Array.isArray(rawParams)) return {};
+  const out: Record<string, number> = {};
+  for (const [k, v] of Object.entries(rawParams as Record<string, unknown>)) {
+    if (typeof v === 'number' && Number.isFinite(v)) out[k] = v;
+  }
+  return out;
+}
+
+/** True when a pad chain matches the legacy single-plugin Pad FX path (no WAMs, 1 builtin slot at 100% mix). */
+export function isLegacySinglePadFxChain(chain: readonly PluginSlot[]): boolean {
+  if (chain.length !== 1) return false;
+  const s = chain[0];
+  return s.kind === 'fx' && s.source === 'builtin' && Math.abs(s.mix - 1) < 1e-4;
+}
+
+/** Builds a Pad FX chain slot 1 from legacy `activePadFx` state when no `pluginChains.pad` is saved yet. */
+export function migratePadFxToChain(
+  legacy: LegacyPadFxStateLike | null | undefined,
+  existingPadChain: readonly PluginSlot[] = [],
+  idMap?: ReadonlyMap<string, string>,
+): PluginSlot[] {
+  if (existingPadChain.length > 0) {
+    return existingPadChain.map((s) =>
+      s.source === 'builtin' && idMap?.has(s.pluginId) ? { ...s, pluginId: idMap.get(s.pluginId)! } : s,
+    );
+  }
+  if (!legacy || !legacy.pluginId) return [];
+  const mappedId = idMap?.get(legacy.pluginId) ?? legacy.pluginId;
+  return [
+    {
+      id: PAD_FX_MIGRATED_SLOT_ID,
+      kind: 'fx',
+      source: 'builtin',
+      pluginId: mappedId,
+      bypass: !!legacy.bypass,
+      mix: 1,
+      state: { params: { ...(legacy.params ?? {}) } },
+    },
+  ];
+}
+
+/** Mirrors slot 1 of a pad chain back to legacy `activePadFx` JSON when slot 1 is a built-in/community plugin. */
+export function extractLegacyPadFxState(padChain: readonly PluginSlot[]): LegacyPadFxStateLike | null {
+  const first = padChain[0];
+  if (!first || first.kind !== 'fx' || first.source !== 'builtin') return null;
+  return {
+    pluginId: first.pluginId,
+    bypass: first.bypass,
+    params: readBuiltinParamsFromState(first.state),
+  };
+}
+

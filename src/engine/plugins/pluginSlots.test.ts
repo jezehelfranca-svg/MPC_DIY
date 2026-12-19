@@ -2,9 +2,14 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   MAX_SLOTS_PER_CHAIN,
+  PAD_FX_MIGRATED_SLOT_ID,
   addSlot,
+  extractLegacyPadFxState,
   getChain,
+  isLegacySinglePadFxChain,
+  migratePadFxToChain,
   moveSlot,
+  readBuiltinParamsFromState,
   removeSlot,
   sanitizeChains,
   setSlotBypass,
@@ -254,3 +259,42 @@ test('sanitizeChains: hostile getters / proxies do not throw', () => {
   Object.defineProperty(slot, 'mix', { get() { throw new Error('x'); }, enumerable: true });
   assert.doesNotThrow(() => sanitizeChains({ master: [slot] }));
 });
+
+test('pad target key and sanitization', () => {
+  const PAD: ChainTarget = { type: 'pad' };
+  assert.equal(targetKey(PAD), 'pad');
+  const r = sanitizeChains({
+    pad: [{ kind: 'fx', source: 'builtin', pluginId: 'builtin-bitbratz', state: { params: { bits: 0.4 } } }],
+  });
+  assert.equal(r.pad.length, 1);
+  assert.equal(r.pad[0].pluginId, 'builtin-bitbratz');
+  assert.deepEqual(readBuiltinParamsFromState(r.pad[0].state), { bits: 0.4 });
+});
+
+test('migratePadFxToChain, isLegacySinglePadFxChain, and extractLegacyPadFxState round-trip', () => {
+  const legacy = { pluginId: 'builtin-genloss', bypass: true, params: { wow: 0.6, model: 3 } };
+  const migrated = migratePadFxToChain(legacy);
+  assert.equal(migrated.length, 1);
+  assert.equal(migrated[0].id, PAD_FX_MIGRATED_SLOT_ID);
+  assert.equal(migrated[0].pluginId, 'builtin-genloss');
+  assert.equal(migrated[0].bypass, true);
+  assert.equal(migrated[0].mix, 1);
+  assert.equal(isLegacySinglePadFxChain(migrated), true);
+  assert.deepEqual(extractLegacyPadFxState(migrated), legacy);
+
+  // Partial mix or second plugin exits legacy single-slot fast path
+  assert.equal(isLegacySinglePadFxChain([{ ...migrated[0], mix: 0.5 }]), false);
+  const withWam = [
+    migrated[0],
+    { id: 'w1', kind: 'fx' as const, source: 'wam' as const, pluginId: 'com.sequencerParty.simpleDelay', bypass: false, mix: 1, state: null },
+  ];
+  assert.equal(isLegacySinglePadFxChain(withWam), false);
+  // Existing pad chain takes priority and applies idMap for community plugins
+  const remapped = migratePadFxToChain(
+    null,
+    [{ ...migrated[0], pluginId: 'old-comm' }],
+    new Map([['old-comm', 'new-comm']]),
+  );
+  assert.equal(remapped[0].pluginId, 'new-comm');
+});
+

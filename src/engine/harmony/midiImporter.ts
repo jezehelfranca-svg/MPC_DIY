@@ -5,6 +5,7 @@
  */
 import type { PatternProvenance } from './magentaGrooves';
 import type { DrumLaneName, ImportedPattern, PatternEvent } from './patternManifest';
+import type { NoteEvent } from './types';
 
 export interface ParsedMidiNote {
   trackIndex: number;
@@ -163,7 +164,8 @@ export function parseMidiFile(bytes: Uint8Array, opts?: { maxNotes?: number }): 
         const dataEnd = Math.min(chunkEnd, dataStart + lenInfo.value);
 
         if (metaType === 0x03) {
-          trackName = new TextDecoder().decode(bytes.subarray(dataStart, dataEnd)).trim() || trackName;
+          const decoded = new TextDecoder().decode(bytes.subarray(dataStart, dataEnd)).replace(/\0+/g, '').trim();
+          trackName = decoded || trackName;
         } else if (metaType === 0x51 && lenInfo.value === 3) {
           const usPerQuarter = (bytes[dataStart] << 16) | (bytes[dataStart + 1] << 8) | bytes[dataStart + 2];
           if (usPerQuarter > 0) bpm = Math.round((60_000_000 / usPerQuarter) * 100) / 100;
@@ -295,6 +297,13 @@ export interface ExtractDrumOptions {
   genre: string;
   startBeat?: number;
   loopBeats?: number;
+  /** Explicit 0-based MIDI channel to extract from (defaults to GM channel 9 / human channel 10). */
+  channel?: number;
+  /**
+   * When true and no notes exist on GM channel 9 (e.g., Akai MPC Beats kit exports on channel 1),
+   * extract notes whose pitches map through GM_TO_DRUM_LANE from any channel.
+   */
+  allowNonGmChannelFallback?: boolean;
   source: PatternProvenance;
 }
 
@@ -302,6 +311,8 @@ export interface DrumExtractionResult {
   pattern: ImportedPattern;
   droppedPitches: number[];
   droppedCount: number;
+  /** True when notes were extracted from a non-GM channel via allowNonGmChannelFallback. */
+  usedFallbackChannel?: boolean;
 }
 
 /**
@@ -315,13 +326,18 @@ export function extractDrumPatternFromMidi(
 ): DrumExtractionResult {
   const startBeat = opts.startBeat ?? 0;
   const loopBeats = opts.loopBeats ?? 8;
+  const hasChannel9 = parsed.tracks.some((t) => t.notes.some((n) => n.channel === 9));
+  const useFallback =
+    opts.channel === undefined && opts.allowNonGmChannelFallback === true && !hasChannel9;
+  const targetChannel = opts.channel ?? (useFallback ? undefined : 9);
+
   const rawEvents: PatternEvent[] = [];
   const dropped = new Set<number>();
   let droppedCount = 0;
 
   for (const track of parsed.tracks) {
     for (const note of track.notes) {
-      if (note.channel !== 9) continue;
+      if (targetChannel !== undefined && note.channel !== targetChannel) continue;
       const relBeat = note.timeBeats - startBeat;
       if (relBeat < -1e-6 || relBeat >= loopBeats - 1e-6) continue;
       const lane = GM_TO_DRUM_LANE[note.midi];
@@ -370,6 +386,7 @@ export function extractDrumPatternFromMidi(
     },
     droppedPitches: [...dropped].sort((a, b) => a - b),
     droppedCount,
+    ...(useFallback ? { usedFallbackChannel: true } : {}),
   };
 }
 
@@ -382,6 +399,8 @@ export interface ExtractChordRhythmOptions {
   loopBeats?: number;
   /** Near-simultaneous onset grouping tolerance in quarter-note beats (default 0.06). */
   onsetToleranceBeats?: number;
+  /** When true, skip pitches mapped to GM drum lanes (useful for combined single-channel MPC kit exports). */
+  excludeDrumMapped?: boolean;
   source: PatternProvenance;
 }
 
@@ -406,6 +425,7 @@ export function extractChordRhythmFromMidi(
   for (const track of parsed.tracks) {
     for (const note of track.notes) {
       if (opts.channel !== undefined ? note.channel !== opts.channel : note.channel === 9) continue;
+      if (opts.excludeDrumMapped && GM_TO_DRUM_LANE[note.midi] !== undefined) continue;
       const relBeat = note.timeBeats - startBeat;
       if (relBeat < -1e-6 || relBeat >= loopBeats - 1e-6) continue;
       melodic.push(note);
@@ -461,3 +481,36 @@ export function extractChordRhythmFromMidi(
     maxStrumSpreadBeats: Math.round(maxStrumSpreadBeats * 1000) / 1000,
   };
 }
+
+/**
+ * Extracts every note from a parsed MIDI file verbatim as Harmony Lab NoteEvents,
+ * preserving pitches, fractional beat microtiming, velocities, and durations clamped to loopBeats.
+ */
+export function extractAllMidiNotes(
+  parsed: ParsedMidiFile,
+  opts?: { startBeat?: number; loopBeats?: number },
+): NoteEvent[] {
+  const startBeat = opts?.startBeat ?? 0;
+  const loopBeats = opts?.loopBeats;
+  const out: NoteEvent[] = [];
+
+  for (const track of parsed.tracks) {
+    for (const note of track.notes) {
+      const relBeat = note.timeBeats - startBeat;
+      if (relBeat < -1e-6) continue;
+      if (loopBeats !== undefined && relBeat >= loopBeats - 1e-6) continue;
+      const time = Math.max(0, relBeat);
+      const maxDur = loopBeats !== undefined ? Math.max(0.03125, loopBeats - time) : note.durationBeats;
+      out.push({
+        midi: Math.max(0, Math.min(127, Math.round(note.midi))),
+        time,
+        duration: Math.max(0.03125, Math.min(note.durationBeats, maxDur)),
+        velocity: Math.max(0.05, Math.min(1, note.velocity)),
+      });
+    }
+  }
+
+  out.sort((a, b) => a.time - b.time || a.midi - b.midi);
+  return out;
+}
+

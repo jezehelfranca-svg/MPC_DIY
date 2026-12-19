@@ -103,6 +103,8 @@ export interface SequenceTrack {
   label: string;
   type: 'pad' | 'synth' | 'chordProg';
   harmonyKit?: import('./harmony/types').DrumInstrumentId;
+  /** Optional WAM 2.0 instrument plugin ID for 'synth' / 'chordProg' tracks (unset = built-in MPC synth). */
+  instrumentPluginId?: string;
   padId?: string; // e.g., 'A01'
   synthNote?: string; // e.g., 'C3' or chord label
   synthNotes?: string[]; // optional chord notes
@@ -133,8 +135,9 @@ export interface SequencePattern {
   stepsCount: number; // 16 (1 bar), 32 (2 bars), or 64 (4 bars)
   tracks: SequenceTrack[];
   pianoRollNotes?: PianoRollNote[];
-  pianoRollTarget?: 'synth' | 'keygroup'; // unset = synth
+  pianoRollTarget?: 'synth' | 'keygroup' | 'wam'; // unset = synth
   pianoRollPadId?: string; // pad played chromatically when the target is 'keygroup'
+  pianoRollInstrumentId?: string; // WAM 2.0 instrument plugin ID when target is 'wam'
   /** PR 07: Optional native Harmony Lab clips preserving exact beat timing & instruments. */
   harmonyClips?: import('./harmony/sceneBridge').HarmonyNoteClip[];
 }

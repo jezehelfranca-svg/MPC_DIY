@@ -15,10 +15,25 @@ import { SynthAiScreen } from './components/SynthAiScreen';
 import { TorusMatrixScreen } from './components/TorusMatrixScreen';
 import { MixerScreen } from './components/MixerScreen';
 import { PluginSlotsPanel } from './components/PluginSlotsPanel';
-import { sanitizeChains, getChain, targetKey, type PluginSlot } from './engine/plugins/pluginSlots';
+import { WamInstrumentGuiModal } from './components/WamInstrumentGuiModal';
+import {
+  PAD_FX_MIGRATED_SLOT_ID,
+  extractLegacyPadFxState,
+  getChain,
+  isLegacySinglePadFxChain,
+  migratePadFxToChain,
+  readBuiltinParamsFromState,
+  sanitizeChains,
+  targetKey,
+  type ChainTarget,
+  type PluginChains,
+  type PluginSlot,
+} from './engine/plugins/pluginSlots';
+import { mapKnobToParamList } from './engine/plugins/knobMapping';
 import { HarmonyLabScreen } from './components/HarmonyLabScreen';
 import { PianoRollScreen } from './components/PianoRollScreen';
 import { LoopCirclesScreen } from './components/LoopCirclesScreen';
+import { CrteGranularScreen } from './components/CrteGranularScreen';
 import { useCircleLooper } from './hooks/useCircleLooper';
 import {
   buildPianoRollStepMap,
@@ -530,7 +545,7 @@ function isTextEntryTarget(el: Element | null): boolean {
   return false;
 }
 
-type ActiveScreen = 'sampler' | 'chop' | 'sequencer' | 'pianoroll' | 'synth' | 'torus' | 'mixer' | 'harmony' | 'loops';
+type ActiveScreen = 'sampler' | 'chop' | 'sequencer' | 'pianoroll' | 'synth' | 'torus' | 'mixer' | 'harmony' | 'loops' | 'crte';
 
 /** Alt+1..9, in tab order. */
 const SCREEN_HOTKEY_ORDER: readonly ActiveScreen[] = [
@@ -992,7 +1007,7 @@ export default function App() {
   const selectedPianoNoteIdsRef = useRef(selectedPianoNoteIds);
   selectedPianoNoteIdsRef.current = selectedPianoNoteIds;
   // Instrument each auditioned piano-roll key started on, so its release matches
-  const pianoAuditionRef = useRef<Map<number, 'synth' | 'keygroup'>>(new Map());
+  const pianoAuditionRef = useRef<Map<number, { target: 'synth' | 'keygroup' | 'wam'; instKey?: string }>>(new Map());
   // Undo/redo: `present` always mirrors the state after the latest commit
   const historyRef = useRef<HistoryState<HistoryEntry> | null>(null);
   const pendingCommitRef = useRef<CommitRequest | null>(null);
@@ -1171,9 +1186,35 @@ export default function App() {
   padFxParamsRef.current = padFxParams;
   /** Monotonic token: only the latest `loadPadFxPlugin` call may apply its post-load state. */
   const padFxLoadTokenRef = useRef(0);
-  // Master plugin inserts (WAM slots). The ref carries live plugin state captured for project save.
-  const [masterInserts, setMasterInserts] = useState<PluginSlot[]>([]);
-  const masterInsertsRef = useRef<PluginSlot[]>(masterInserts);
+  // Multi-target plugin inserts (master, pad, track:<id>). The ref carries live plugin state captured for project save.
+  const [pluginChains, setPluginChains] = useState<PluginChains>({});
+  const pluginChainsRef = useRef<PluginChains>(pluginChains);
+  const [insertsPanelOpen, setInsertsPanelOpen] = useState(false);
+  const [activeInsertTarget, setActiveInsertTarget] = useState<ChainTarget>({ type: 'master' });
+  const [focusedPluginSlot, setFocusedPluginSlot] = useState<{ targetKey: string; slotId: string } | null>(null);
+  const focusedPluginSlotRef = useRef(focusedPluginSlot);
+  focusedPluginSlotRef.current = focusedPluginSlot;
+  // PR 3: WAM 2.0 instrument plugin GUI modal & K1–K8 knob focus + saved state cache.
+  const [wamInstrumentModal, setWamInstrumentModal] = useState<{
+    key: string;
+    pluginId: string;
+    title: string;
+  } | null>(null);
+  const [focusedWamInstrumentKey, setFocusedWamInstrumentKey] = useState<string | null>(null);
+  const focusedWamInstrumentKeyRef = useRef(focusedWamInstrumentKey);
+  focusedWamInstrumentKeyRef.current = focusedWamInstrumentKey;
+  const instrumentPluginStatesRef = useRef<Record<string, unknown>>({});
+  const masterInserts = getChain(pluginChains, { type: 'master' });
+  const padInserts = getChain(pluginChains, { type: 'pad' });
+  const setChainForTarget = useCallback((target: ChainTarget, nextChain: PluginSlot[]) => {
+    const key = targetKey(target);
+    setPluginChains((prev) => {
+      const next: PluginChains = { ...prev };
+      if (nextChain.length === 0) delete next[key];
+      else next[key] = nextChain;
+      return next;
+    });
+  }, []);
   const activePadFxStateRef = useRef<{ pluginId: string; bypass: boolean; params: Record<string, number> } | null>(null);
   activePadFxStateRef.current = activePadFxPluginId
     ? { pluginId: activePadFxPluginId, bypass: padFxBypass, params: padFxParams }
@@ -1193,6 +1234,7 @@ export default function App() {
   }, []);
 
   useEffect(() => {
+    mpcAudio.setBuiltinFxResolver((pluginId) => padFxPluginsRef.current.find((p) => p.id === pluginId) ?? null);
     mpcAudio.setPadFxErrorHandler((reason) => {
       setPadFxError(reason);
       syncPadFxFromEngine();
@@ -1209,12 +1251,27 @@ export default function App() {
     padFxBypassRef.current = bypass; // synchronous: a load finishing before the next render still sees it
     setPadFxBypass(bypass);
     mpcAudio.setPadFxBypass(bypass);
+    setPluginChains((prev) => {
+      const padChain = getChain(prev, { type: 'pad' });
+      if (padChain.length === 0 || padChain[0].source !== 'builtin') return prev;
+      const next = [...padChain];
+      next[0] = { ...next[0], bypass };
+      return { ...prev, pad: next };
+    });
   }, []);
 
   const handlePadFxParamChange = useCallback((paramId: string, value: number) => {
     padFxParamsRef.current = { ...padFxParamsRef.current, [paramId]: value };
     setPadFxParams((prev) => ({ ...prev, [paramId]: value }));
     mpcAudio.setPadFxParam(paramId, value);
+    setPluginChains((prev) => {
+      const padChain = getChain(prev, { type: 'pad' });
+      if (padChain.length === 0 || padChain[0].source !== 'builtin') return prev;
+      const next = [...padChain];
+      const existing = readBuiltinParamsFromState(next[0].state);
+      next[0] = { ...next[0], state: { params: { ...existing, [paramId]: value } } };
+      return { ...prev, pad: next };
+    });
   }, []);
 
   /** Drops soft-takeover locks of every Pad FX knob (`padfx:*`), e.g. after the plugin or project changed. */
@@ -1272,6 +1329,27 @@ export default function App() {
     (pluginId: string | null) => {
       const plugin = pluginId ? (padFxPluginsRef.current.find((p) => p.id === pluginId) ?? null) : null;
       void loadPadFxPlugin(plugin);
+      setPluginChains((prev) => {
+        const padChain = getChain(prev, { type: 'pad' });
+        if (!plugin) {
+          const rest = padChain.filter((s, idx) => !(idx === 0 && s.source === 'builtin'));
+          const next: PluginChains = { ...prev };
+          if (rest.length === 0) delete next.pad;
+          else next.pad = rest;
+          return next;
+        }
+        const slot1: PluginSlot = {
+          id: padChain[0]?.id ?? PAD_FX_MIGRATED_SLOT_ID,
+          kind: 'fx',
+          source: 'builtin',
+          pluginId: plugin.id,
+          bypass: plugin.bypass,
+          mix: 1,
+          state: { params: getPluginDefaultParams(plugin) },
+        };
+        const rest = padChain.length > 0 && padChain[0].source === 'builtin' ? padChain.slice(1) : padChain.slice(0, 3);
+        return { ...prev, pad: [slot1, ...rest] };
+      });
     },
     [loadPadFxPlugin]
   );
@@ -1306,37 +1384,120 @@ export default function App() {
     [loadPadFxPlugin]
   );
 
-  /** Restores scope, community plugins and the active plugin from a project (also resets them for New Project). */
+  /** Keep all engine plugin insert runtimes (master, pad, tracks) synced with `pluginChains`. */
   useEffect(() => {
-    const prev = masterInsertsRef.current;
-    masterInsertsRef.current = masterInserts.map((sl) => {
-      const old = prev.find((p) => p.id === sl.id);
-      return old && old.state != null && sl.state == null ? { ...sl, state: old.state } : sl;
-    });
-    void mpcAudio.setMasterInserts(masterInserts);
-  }, [masterInserts]);
+    const prev = pluginChainsRef.current;
+    const merged: PluginChains = {};
+    for (const k of Object.keys(pluginChains)) {
+      const prevList = prev[k] ?? [];
+      merged[k] = pluginChains[k].map((sl) => {
+        const old = prevList.find((p) => p.id === sl.id);
+        return old && old.state != null && sl.state == null ? { ...sl, state: old.state } : sl;
+      });
+    }
+    pluginChainsRef.current = merged;
 
-  // Capture live plugin state (knobs, presets inside the plugin) so Save keeps what you dialled in.
+    // Master chain
+    void mpcAudio.setMasterInserts(merged.master ?? []);
+
+    // Pad chain: preserve legacy per-destBus path when slot 1 is a single builtin FX at 100% mix
+    const padList = merged.pad ?? [];
+    if (padList.length === 0) {
+      void mpcAudio.setPadInsertChain([], false);
+    } else if (isLegacySinglePadFxChain(padList)) {
+      void mpcAudio.setPadInsertChain([], false);
+      const legacy = extractLegacyPadFxState(padList);
+      if (legacy) {
+        const wanted = padFxPluginsRef.current.find((p) => p.id === legacy.pluginId) ?? null;
+        if (wanted) {
+          const samePlugin = activePadFxStateRef.current?.pluginId === wanted.id;
+          if (!samePlugin) {
+            void loadPadFxPlugin(wanted, legacy.params, legacy.bypass);
+          } else {
+            if (legacy.bypass !== padFxBypassRef.current) {
+              padFxBypassRef.current = legacy.bypass;
+              setPadFxBypass(legacy.bypass);
+              mpcAudio.setPadFxBypass(legacy.bypass);
+            }
+          }
+        }
+      }
+    } else {
+      // Multi-slot / WAM / partial-mix pad chain runs through unified padInserts bus
+      if (activePadFxStateRef.current) {
+        void loadPadFxPlugin(null);
+      }
+      void mpcAudio.setPadInsertChain(padList, true);
+    }
+
+    // Track chains: sync active keys and clear removed ones
+    const activeTrackKeys = new Set(Object.keys(merged).filter((k) => k.startsWith('track:')));
+    for (const k of activeTrackKeys) {
+      const trackId = k.slice(6);
+      void mpcAudio.setTrackInserts(trackId, merged[k]);
+    }
+    for (const existingTrackId of mpcAudio.getTrackInsertTargetIds()) {
+      if (!activeTrackKeys.has(`track:${existingTrackId}`)) {
+        void mpcAudio.setTrackInserts(existingTrackId, []);
+      }
+    }
+  }, [pluginChains, loadPadFxPlugin]);
+
+  // Clear focus if focused slot was removed.
+  useEffect(() => {
+    if (!focusedPluginSlot) return;
+    const list = pluginChains[focusedPluginSlot.targetKey] ?? [];
+    if (!list.some((s) => s.id === focusedPluginSlot.slotId)) {
+      setFocusedPluginSlot(null);
+    }
+  }, [pluginChains, focusedPluginSlot]);
+
+  // Capture live plugin state (knobs, presets inside the plugin) across Master + Pad + Track chains.
   // Bumping `pluginStateRev` marks the project dirty so autosave picks up the change.
   const [pluginStateRev, setPluginStateRev] = useState(0);
   const capturePluginStates = useCallback(async (): Promise<void> => {
-    const chain = mpcAudio.getMasterInsertChain();
-    if (!chain) return;
-    const states = await chain.captureStates();
+    const targets: Array<{ key: string; chain: ReturnType<typeof mpcAudio.getMasterInsertChain> }> = [
+      { key: 'master', chain: mpcAudio.getMasterInsertChain() },
+      { key: 'pad', chain: mpcAudio.getPadInsertChain() },
+      ...mpcAudio.getTrackInsertTargetIds().map((trackId) => ({
+        key: `track:${trackId}`,
+        chain: mpcAudio.getTrackInsertChain(trackId),
+      })),
+    ];
     let changed = false;
-    masterInsertsRef.current = masterInsertsRef.current.map((sl) => {
-      if (!(sl.id in states)) return sl;
-      if (JSON.stringify(sl.state) === JSON.stringify(states[sl.id])) return sl;
-      changed = true;
-      return { ...sl, state: states[sl.id] };
-    });
-    if (changed) setPluginStateRev((r) => r + 1);
+    const nextChains: PluginChains = { ...pluginChainsRef.current };
+    for (const { key, chain } of targets) {
+      if (!chain || !nextChains[key] || nextChains[key].length === 0) continue;
+      const states = await chain.captureStates();
+      nextChains[key] = nextChains[key].map((sl) => {
+        if (!(sl.id in states)) return sl;
+        if (JSON.stringify(sl.state) === JSON.stringify(states[sl.id])) return sl;
+        changed = true;
+        return { ...sl, state: states[sl.id] };
+      });
+    }
+    if (changed) {
+      pluginChainsRef.current = nextChains;
+      setPluginStateRev((r) => r + 1);
+    }
+    const instStates = await mpcAudio.captureWamInstrumentStates();
+    if (Object.keys(instStates).length > 0) {
+      const mergedInst = { ...instrumentPluginStatesRef.current, ...instStates };
+      if (JSON.stringify(mergedInst) !== JSON.stringify(instrumentPluginStatesRef.current)) {
+        instrumentPluginStatesRef.current = mergedInst;
+        setPluginStateRev((r) => r + 1);
+      }
+    }
   }, []);
+  const totalInsertSlotCount = useMemo(
+    () => Object.values(pluginChains).reduce((sum, list) => sum + list.length, 0),
+    [pluginChains],
+  );
   useEffect(() => {
-    if (masterInserts.length === 0) return;
+    if (totalInsertSlotCount === 0) return;
     const id = window.setInterval(() => void capturePluginStates(), 1500);
     return () => window.clearInterval(id);
-  }, [masterInserts.length, capturePluginStates]);
+  }, [totalInsertSlotCount, capturePluginStates]);
 
   const restorePadFxFromProject = useCallback(
     (project: MpcProjectV1) => {
@@ -1359,23 +1520,113 @@ export default function App() {
       }
       communityFxSourcesRef.current = sources;
       setCommunityFxPlugins(restored);
-      const saved = project.activePadFx;
-      const wantedId = saved ? (idMap.get(saved.pluginId) ?? saved.pluginId) : null;
-      const plugin = wantedId ? ([...BUILTIN_FX_PLUGINS, ...restored].find((p) => p.id === wantedId) ?? null) : null;
-      void loadPadFxPlugin(plugin, plugin ? saved?.params : undefined, plugin ? (saved?.bypass ?? false) : false);
+      padFxPluginsRef.current = [...BUILTIN_FX_PLUGINS, ...restored];
+
+      const sanitized = sanitizeChains(project.pluginChains);
+      const migratedPad = migratePadFxToChain(project.activePadFx, sanitized.pad ?? [], idMap);
+      const nextChains: PluginChains = { ...sanitized };
+      if (migratedPad.length > 0) nextChains.pad = migratedPad;
+      else delete nextChains.pad;
+      pluginChainsRef.current = nextChains;
+      setPluginChains(nextChains);
+      instrumentPluginStatesRef.current = { ...(project.instrumentPluginStates ?? {}) };
+
+      // Apply saved state to reused plugin instances across master, pad, and tracks.
+      void mpcAudio.setMasterInserts(nextChains.master ?? [], { applyState: true });
+      const activeTrackKeys = new Set(Object.keys(nextChains).filter((k) => k.startsWith('track:')));
+      for (const k of activeTrackKeys) {
+        void mpcAudio.setTrackInserts(k.slice(6), nextChains[k], { applyState: true });
+      }
+      for (const existingTrackId of mpcAudio.getTrackInsertTargetIds()) {
+        if (!activeTrackKeys.has(`track:${existingTrackId}`)) {
+          void mpcAudio.setTrackInserts(existingTrackId, []);
+        }
+      }
+
+      if (migratedPad.length === 0 || isLegacySinglePadFxChain(migratedPad)) {
+        void mpcAudio.setPadInsertChain([], false, { applyState: true });
+        const saved = extractLegacyPadFxState(migratedPad) ?? project.activePadFx;
+        const wantedId = saved ? (idMap.get(saved.pluginId) ?? saved.pluginId) : null;
+        const plugin = wantedId ? ([...BUILTIN_FX_PLUGINS, ...restored].find((p) => p.id === wantedId) ?? null) : null;
+        void loadPadFxPlugin(plugin, plugin ? saved?.params : undefined, plugin ? (saved?.bypass ?? false) : false);
+      } else {
+        void loadPadFxPlugin(null);
+        void mpcAudio.setPadInsertChain(migratedPad, true, { applyState: true });
+      }
     },
     [loadPadFxPlugin, clearPadFxPickupState]
   );
 
-  /** K1..K8 (CC20..27) while the controller targets the Pad FX plugin: soft-takeover per parameter. */
+  /** K1..K8 (CC20..27) while the controller targets Focused Plugin / Pad FX: soft-takeover per parameter. */
   const handlePadFxKnob = (knobIndex: number, norm: number) => {
+    // 0. If a WAM instrument panel has K1–K8 focus, route directly to its parameters.
+    const focusedInstKey = focusedWamInstrumentKeyRef.current;
+    if (focusedInstKey) {
+      const inst = mpcAudio.getWamInstrument(focusedInstKey);
+      const descriptors = inst?.getParamDescriptors() ?? [];
+      const mapped = mapKnobToParamList(descriptors, knobIndex, norm);
+      if (inst && mapped) {
+        inst.setParamValue(mapped.paramId, mapped.value);
+        return;
+      }
+    }
+
+    // 1. If a plugin slot is explicitly focused in the Plugin Inserts panel, route K1–K8 there first.
+    const focused = focusedPluginSlotRef.current;
+    if (focused) {
+      const chainRuntime =
+        focused.targetKey === 'master'
+          ? mpcAudio.getMasterInsertChain()
+          : focused.targetKey === 'pad'
+            ? mpcAudio.getPadInsertChain()
+            : focused.targetKey.startsWith('track:')
+              ? mpcAudio.getTrackInsertChain(focused.targetKey.slice(6))
+              : null;
+      const slot = (pluginChainsRef.current[focused.targetKey] ?? []).find((s) => s.id === focused.slotId);
+      const descriptors = chainRuntime?.getParamDescriptors(focused.slotId) ?? [];
+      const mapped = mapKnobToParamList(descriptors, knobIndex, norm);
+      if (chainRuntime && slot && mapped) {
+        const currentParams = slot.source === 'builtin' ? readBuiltinParamsFromState(slot.state) : {};
+        const range = Math.max(0.0001, mapped.descriptor.max - mapped.descriptor.min);
+        const current = currentParams[mapped.paramId] ?? mapped.descriptor.defaultValue;
+        const res = processKnobPickup({
+          state: knobPickupRef.current,
+          paramId: `padfx:${focused.targetKey}:${focused.slotId}:k${knobIndex}:${mapped.paramId}`,
+          physicalNorm: norm,
+          storedNorm: (current - mapped.descriptor.min) / range,
+          mode: slot.source === 'wam' ? 'immediate' : padFxPickupModeRef.current,
+        });
+        knobPickupRef.current = res.nextState;
+        if (res.applied) {
+          chainRuntime.setParamValue(focused.slotId, mapped.paramId, mapped.value);
+          if (slot.source === 'builtin') {
+            const targetObj: ChainTarget =
+              focused.targetKey === 'master'
+                ? { type: 'master' }
+                : focused.targetKey === 'pad'
+                  ? { type: 'pad' }
+                  : { type: 'track', trackId: focused.targetKey.slice(6) };
+            const prevChain = getChain(pluginChainsRef.current, targetObj);
+            const nextChain = prevChain.map((s) =>
+              s.id === slot.id
+                ? { ...s, state: { params: { ...readBuiltinParamsFromState(s.state), [mapped.paramId]: mapped.value } } }
+                : s,
+            );
+            setChainForTarget(targetObj, nextChain);
+          }
+        }
+        return;
+      }
+    }
+
+    // 2. Fallback: active legacy Pad FX plugin.
     const state = activePadFxStateRef.current;
     const plugin = state ? padFxPluginsRef.current.find((p) => p.id === state.pluginId) : undefined;
     if (!state || !plugin) {
       const now = Date.now();
       if (now - padFxNoticeAtRef.current > 2500) {
         padFxNoticeAtRef.current = now;
-        notify('No Pad FX plugin loaded. Pick one in the Sampler → Edit tab.', 'info');
+        notify('No plugin focused. Click K1–K8 on a Mixer insert or pick a Pad FX plugin.', 'info');
       }
       return;
     }
@@ -1420,6 +1671,15 @@ export default function App() {
     }
     return ok;
   }, [findPadById]);
+
+  const openWamInstrumentGui = useCallback(
+    (key: string, pluginId: string, title: string, dest: 'synth' | 'drum' | { trackId: string } = 'synth') => {
+      ensureAudioReady();
+      void mpcAudio.ensureWamInstrument(key, pluginId, dest, instrumentPluginStatesRef.current[key]);
+      setWamInstrumentModal({ key, pluginId, title });
+    },
+    [ensureAudioReady]
+  );
 
   // -------------------------
   // GLOBAL UNDO / REDO
@@ -1853,22 +2113,39 @@ export default function App() {
   }, []);
 
   const handleUpdatePianoRollTarget = useCallback(
-    (target: 'synth' | 'keygroup', padId?: string) => {
+    (target: 'synth' | 'keygroup' | 'wam', padId?: string, instrumentId?: string) => {
       const seq = sequencesRef.current[activeSeqIndexRef.current];
       if (!seq) return;
       const nextPadId =
         padId ?? seq.pianoRollPadId ?? (target === 'keygroup' ? selectedPadIdRef.current : undefined);
-      if ((seq.pianoRollTarget ?? 'synth') === target && seq.pianoRollPadId === nextPadId) return;
+      const nextWamId = target === 'wam' ? (instrumentId ?? seq.pianoRollInstrumentId ?? 'com.mpcDiy.polySynth') : seq.pianoRollInstrumentId;
+      if (
+        (seq.pianoRollTarget ?? 'synth') === target &&
+        seq.pianoRollPadId === nextPadId &&
+        seq.pianoRollInstrumentId === nextWamId
+      ) {
+        return;
+      }
+      if (target === 'wam' && nextWamId) {
+        ensureAudioReady();
+        const key = `pianoroll:${seq.id}`;
+        void mpcAudio.ensureWamInstrument(key, nextWamId, 'synth', instrumentPluginStatesRef.current[key]);
+      }
       setSequences((prev) =>
         prev.map((s) =>
           s.id === seq.id
-            ? { ...s, pianoRollTarget: target, ...(nextPadId ? { pianoRollPadId: nextPadId } : {}) }
+            ? {
+                ...s,
+                pianoRollTarget: target,
+                ...(nextPadId ? { pianoRollPadId: nextPadId } : {}),
+                ...(nextWamId ? { pianoRollInstrumentId: nextWamId } : {}),
+              }
             : s
         )
       );
       commitHistory();
     },
-    [commitHistory]
+    [commitHistory, ensureAudioReady]
   );
 
   const handlePianoAuditionDown = useCallback(
@@ -1877,11 +2154,16 @@ export default function App() {
       const seq = sequencesRef.current[activeSeqIndexRef.current];
       const target = seq?.pianoRollTarget ?? 'synth';
       const noteName = midiNumberToNoteName(midi);
-      pianoAuditionRef.current.set(midi, target);
       if (target === 'keygroup') {
+        pianoAuditionRef.current.set(midi, { target });
         const targetPad = findPadById(seq?.pianoRollPadId ?? selectedPadIdRef.current);
         mpcAudio.triggerKeygroupNote(targetPad, noteName, velocity, PIANO_ROLL_AUDITION_VOICE, lookupPadById);
+      } else if (target === 'wam' && seq?.pianoRollInstrumentId) {
+        const instKey = `pianoroll:${seq.id}`;
+        pianoAuditionRef.current.set(midi, { target: 'wam', instKey });
+        mpcAudio.triggerWamInstrumentNoteOn(instKey, seq.pianoRollInstrumentId, midi, velocity, 'synth', 0);
       } else {
+        pianoAuditionRef.current.set(midi, { target: 'synth' });
         mpcAudio.triggerSynthNoteOn(noteName, velocity, PIANO_ROLL_AUDITION_VOICE);
       }
     },
@@ -1889,29 +2171,67 @@ export default function App() {
   );
 
   const handlePianoAuditionUp = useCallback((midi: number) => {
-    const target = pianoAuditionRef.current.get(midi);
+    const entry = pianoAuditionRef.current.get(midi);
     pianoAuditionRef.current.delete(midi);
     const noteName = midiNumberToNoteName(midi);
-    if (target === 'keygroup') mpcAudio.releaseKeygroupNote(noteName, PIANO_ROLL_AUDITION_VOICE);
+    if (entry?.target === 'keygroup') mpcAudio.releaseKeygroupNote(noteName, PIANO_ROLL_AUDITION_VOICE);
+    else if (entry?.target === 'wam' && entry.instKey) mpcAudio.triggerWamInstrumentNoteOff(entry.instKey, midi, 0);
     else mpcAudio.releaseSynthNote(noteName, false, PIANO_ROLL_AUDITION_VOICE);
   }, []);
 
   const handleSendHarmonyToPianoRoll = useCallback(
-    (events: NoteEvent[], label: string, instrument: InstrumentId) => {
+    (
+      events: (NoteEvent & { harmonyInstrument?: InstrumentId })[],
+      label: string,
+      instrument: InstrumentId
+    ) => {
       const seq = sequencesRef.current[activeSeqIndexRef.current];
       if (!seq) return;
-      const { notes, truncatedCount } = importHarmonyEventsToPianoRoll(events, seq.stepsCount);
+      const maxEventStep = events.reduce(
+        (max, ev) => (Number.isFinite(ev.time) ? Math.max(max, Math.round(ev.time * 4)) : max),
+        0
+      );
+      const neededBars: 2 | 4 | null =
+        maxEventStep >= 32 && seq.stepsCount < 64
+          ? 4
+          : maxEventStep >= 16 && seq.stepsCount < 32
+            ? 2
+            : null;
+      const targetSteps = neededBars ? neededBars * 16 : seq.stepsCount;
+      const { notes, truncatedCount } = importHarmonyEventsToPianoRoll(events, targetSteps);
       if (notes.length === 0) {
         notify('Nothing to send: Harmony Lab has no notes for the Piano Roll.', 'info');
         return;
       }
-      setPianoRollNotes(seq.id, notes.map((note) => ({ ...note, harmonyInstrument: instrument })));
+      // Preserve per-note instrument overrides by matching (midi, rounded step) when supplied.
+      const instByKey = new Map<string, InstrumentId>();
+      for (const ev of events) {
+        if (!ev.harmonyInstrument || !Number.isFinite(ev.midi) || !Number.isFinite(ev.time)) continue;
+        const step = Math.max(0, Math.round(ev.time * 4));
+        instByKey.set(`${ev.midi}:${step}`, ev.harmonyInstrument);
+      }
+      const taggedNotes = notes.map((note) => ({
+        ...note,
+        harmonyInstrument: instByKey.get(`${note.midi}:${note.step}`) ?? instrument,
+      }));
+      if (neededBars) {
+        setSequences((prev) =>
+          prev.map((s) => {
+            if (s.id !== seq.id) return s;
+            const resized = setSequenceBarLength(s, neededBars);
+            return { ...resized, pianoRollNotes: taggedNotes };
+          })
+        );
+      } else {
+        setPianoRollNotes(seq.id, taggedNotes);
+      }
       handleUpdatePianoRollTarget('synth');
       setSelectedPianoNoteIds(new Set());
       commitHistory();
       setActiveScreen('pianoroll');
+      const expandMsg = neededBars ? ` (expanded to ${neededBars} bars)` : '';
       notify(
-        `Sent ${label} to the Piano Roll of "${seq.name}" (${notes.length} notes).` +
+        `Sent ${label} to the Piano Roll of "${seq.name}" (${notes.length} notes)${expandMsg}.` +
           (truncatedCount > 0
             ? ` Warning: ${truncatedCount} notes past the end of the sequence were left out.`
             : ''),
@@ -2917,7 +3237,32 @@ export default function App() {
       sourceNoteMapRef.current.set(inputId, targets);
       const gainScale = targets.length > 1 ? 0.78 : 1.0;
 
-      targets.forEach((n) => mpcAudio.triggerSynthNoteOn(n, velocity * gainScale));
+      const activeSeq = sequencesRef.current[activeSeqIndexRef.current];
+      const liveWamTarget =
+        activeSeq?.pianoRollTarget === 'wam' && activeSeq.pianoRollInstrumentId
+          ? { key: `pianoroll:${activeSeq.id}`, pluginId: activeSeq.pianoRollInstrumentId }
+          : (() => {
+              const melodic = activeSeq?.tracks.find(
+                (t) => (t.type === 'synth' || t.type === 'chordProg') && t.instrumentPluginId
+              );
+              return melodic && melodic.instrumentPluginId && activeSeq
+                ? { key: `seq:${activeSeq.id}:${melodic.id}`, pluginId: melodic.instrumentPluginId }
+                : null;
+            })();
+      if (liveWamTarget) {
+        targets.forEach((n) =>
+          mpcAudio.triggerWamInstrumentNoteOn(
+            liveWamTarget.key,
+            liveWamTarget.pluginId,
+            noteNameToMidi(n),
+            velocity * gainScale,
+            'synth',
+            0
+          )
+        );
+      } else {
+        targets.forEach((n) => mpcAudio.triggerSynthNoteOn(n, velocity * gainScale));
+      }
       if (isOverdubRecordingRef.current && overdubBufferRef.current && timelineSessionRef.current) {
         const tick = getCurrentOverdubTick();
         targets.forEach((n) => {
@@ -2970,6 +3315,10 @@ export default function App() {
       if (!stillHeld.has(n)) {
         mpcAudio.releaseSynthNote(n);
         mpcAudio.releaseKeygroupNote(n);
+        const midi = noteNameToMidi(n);
+        for (const k of mpcAudio.getWamInstrumentKeys()) {
+          mpcAudio.triggerWamInstrumentNoteOff(k, midi, 0);
+        }
       }
     });
 
@@ -4217,6 +4566,7 @@ export default function App() {
               mpcAudio.scheduleTimelineNote({
                 trackId: ev.trackId,
                 instrument: ev.instrument,
+                instrumentPluginId: ev.instrumentPluginId,
                 isDrum: ev.isDrum,
                 midi: ev.midi,
                 when,
@@ -4490,7 +4840,20 @@ export default function App() {
               );
               const gainScale = resolvedNotes.length > stepChord.notes.length ? 0.56 : 0.72;
               resolvedNotes.forEach((note) => {
-                mpcAudio.scheduleSynthNote(note, vel * gainScale, time, gateSec, voiceKey);
+                if (track.instrumentPluginId) {
+                  mpcAudio.scheduleWamInstrumentNote(
+                    `seq:${seq.id}:${track.id}`,
+                    track.instrumentPluginId,
+                    noteNameToMidi(note),
+                    Math.min(1, vel * gainScale),
+                    time,
+                    gateSec,
+                    'synth',
+                    0
+                  );
+                } else {
+                  mpcAudio.scheduleSynthNote(note, vel * gainScale, time, gateSec, voiceKey);
+                }
               });
               flashes.push(`chords-${stepChord.padIndex}`);
             }
@@ -4498,7 +4861,20 @@ export default function App() {
             const gateSec = Math.max(0.09, stepSec * 1.6);
             const synthVoiceId = `${seq.id}:${track.id}`;
             track.synthNotes.forEach((note) => {
-              mpcAudio.scheduleSynthNote(note, vel * 0.72, time, gateSec, synthVoiceId);
+              if (track.instrumentPluginId) {
+                mpcAudio.scheduleWamInstrumentNote(
+                  `seq:${seq.id}:${track.id}`,
+                  track.instrumentPluginId,
+                  noteNameToMidi(note),
+                  Math.min(1, vel * 0.72),
+                  time,
+                  gateSec,
+                  'synth',
+                  0
+                );
+              } else {
+                mpcAudio.scheduleSynthNote(note, vel * 0.72, time, gateSec, synthVoiceId);
+              }
             });
           }
         }
@@ -4509,6 +4885,7 @@ export default function App() {
             seq.pianoRollTarget === 'keygroup'
               ? findPadById(seq.pianoRollPadId ?? selectedPadIdRef.current)
               : null;
+          const wamInstId = seq.pianoRollTarget === 'wam' ? seq.pianoRollInstrumentId : undefined;
           const voiceId = `${seq.id}:pianoroll`;
           const nextTime = stepPlayTime(gridTime + stepSec, stepIdx + 1, runBpm(), runSwing());
           for (const note of dueNotes) {
@@ -4525,6 +4902,17 @@ export default function App() {
                 gateSec,
                 voiceId,
                 lookupPadById
+              );
+            } else if (wamInstId) {
+              mpcAudio.scheduleWamInstrumentNote(
+                `pianoroll:${seq.id}`,
+                wamInstId,
+                note.midi,
+                Math.min(1, note.velocity * layerVol),
+                onset,
+                gateSec,
+                'synth',
+                0
               );
             } else if (note.harmonyInstrument) {
               mpcAudio.scheduleHarmonyNote(note.harmonyInstrument, note.midi, onset, gateSec, note.velocity * layerVol);
@@ -5245,8 +5633,15 @@ export default function App() {
       automationLanes: automationLanesRef.current.length > 0 ? automationLanesRef.current : undefined,
       submixMix: { ...submixMixRef.current },
       padFxScope: padFxScopeRef.current,
-      ...(masterInsertsRef.current.length > 0 ? { pluginChains: { [targetKey({ type: 'master' })]: masterInsertsRef.current } } : {}),
-      ...(activePadFxStateRef.current ? { activePadFx: { ...activePadFxStateRef.current } } : {}),
+      ...(Object.keys(pluginChainsRef.current).length > 0 ? { pluginChains: { ...pluginChainsRef.current } } : {}),
+      ...(Object.keys(instrumentPluginStatesRef.current).length > 0
+        ? { instrumentPluginStates: { ...instrumentPluginStatesRef.current } }
+        : {}),
+      ...(activePadFxStateRef.current
+        ? { activePadFx: { ...activePadFxStateRef.current } }
+        : extractLegacyPadFxState(pluginChainsRef.current.pad ?? [])
+          ? { activePadFx: extractLegacyPadFxState(pluginChainsRef.current.pad ?? [])! }
+          : {}),
       ...(padFxPluginsRef.current.some((p) => !p.builtIn)
         ? {
             communityFxPlugins: padFxPluginsRef.current
@@ -5435,11 +5830,6 @@ export default function App() {
       playbackSourceRef.current = project.flowArrangement?.enabled ? 'flow' : 'pattern';
       setPlaybackSource(project.flowArrangement?.enabled ? 'flow' : 'pattern');
       restorePadFxFromProject(project);
-      const restoredInserts = getChain(sanitizeChains(project.pluginChains), { type: 'master' });
-      masterInsertsRef.current = restoredInserts;
-      setMasterInserts(restoredInserts);
-      // Reused plugin instances must take the saved state too (the effect below only syncs the chain).
-      void mpcAudio.setMasterInserts(restoredInserts, { applyState: true });
       setBufferRevision((r) => r + 1);
     },
     [haltAllPlayback, resetLiveLoops, restorePadFxFromProject]
@@ -5652,7 +6042,7 @@ export default function App() {
     padFxBypass,
     padFxParams,
     communityFxPlugins,
-    masterInserts,
+    pluginChains,
     pluginStateRev,
   ]);
 
@@ -6804,6 +7194,43 @@ export default function App() {
       notify(`Sent ${slot.name} to pad ${padId} as a loop pad.`, 'success');
     },
     [circleLooper.circles, findPadById, handleUpdatePad, notify, setLiveLoopPadState]
+  );
+
+  const handleBounceCrteToPad = useCallback(
+    (buffer: AudioBuffer, bars: 2 | 4, label: string) => {
+      const padId = selectedPadIdRef.current;
+      const target = findPadById(padId);
+      if (!target) {
+        notify('Select a pad first to receive the bounced CRTE texture.', 'info');
+        return;
+      }
+      if (mpcAudio.isPadLooping(padId)) {
+        mpcAudio.stopLoopingPad(padId);
+        setLiveLoopPadState(padId, null);
+      }
+      mpcAudio.setPadBuffer(padId, buffer);
+      handleUpdatePad(padId, {
+        name: label,
+        shortLabel: `CRTE ${bars}B`,
+        recipeId: 'custom',
+        triggerMode: 'loop',
+        hasCustomSample: true,
+        startNorm: 0,
+        endNorm: 1,
+        loopBpm: bpm,
+        loopBars: bars,
+        layers: undefined,
+        layerPlayMode: undefined,
+        zoneLayout: undefined,
+        sourcePadId: undefined,
+        chopSampleId: undefined,
+        release: undefined,
+      });
+      setBufferRevision((r) => r + 1);
+      setProjectAudioRev((r) => r + 1);
+      notify(`Bounced ${bars}-bar CRTE texture to pad ${padId}.`, 'success');
+    },
+    [bpm, findPadById, handleUpdatePad, notify, setLiveLoopPadState]
   );
 
   // Tempo-synced 4/4 sidechain pump: push settings to the engine, then keep quarter-note ducks queued
@@ -8190,6 +8617,7 @@ export default function App() {
     { id: 'mixer', label: 'Mixer' },
     { id: 'harmony', label: 'Harmony Lab' },
     { id: 'loops', label: 'Loop Circles' },
+    { id: 'crte', label: 'CRTE Granular' },
   ];
 
   return (
@@ -8428,6 +8856,10 @@ export default function App() {
         learnAction={midi.learnAction}
         onStartLearn={midi.startLearn}
         onClearBinding={midi.clearBinding}
+        learnKnobIndex={midi.learnKnobIndex}
+        onStartLearnKnob={midi.startLearnKnob}
+        onClearKnobBinding={midi.clearKnobBinding}
+        onClearAllKnobBindings={midi.clearAllKnobBindings}
         monitorLog={midi.monitorLog}
         onClearMonitor={midi.clearMonitor}
         onPanic={handlePanic}
@@ -8954,15 +9386,33 @@ export default function App() {
                   } else if (track.type === 'chordProg') {
                     const firstChord =
                       track.stepChords?.find((c) => c !== null) || lastChordRef.current;
-                    firstChord.notes.forEach((n) => {
-                      triggerNoteOn(n, 0.75);
-                      window.setTimeout(() => triggerNoteOff(n), 550);
-                    });
+                    if (track.instrumentPluginId) {
+                      const key = `seq:${sequences[activeSeqIndex].id}:${track.id}`;
+                      firstChord.notes.forEach((n) => {
+                        const midi = noteNameToMidi(n);
+                        mpcAudio.triggerWamInstrumentNoteOn(key, track.instrumentPluginId!, midi, 0.75, 'synth', 0);
+                        window.setTimeout(() => mpcAudio.triggerWamInstrumentNoteOff(key, midi, 0), 550);
+                      });
+                    } else {
+                      firstChord.notes.forEach((n) => {
+                        triggerNoteOn(n, 0.75);
+                        window.setTimeout(() => triggerNoteOff(n), 550);
+                      });
+                    }
                   } else if (track.synthNotes?.length) {
-                    track.synthNotes.forEach((n) => {
-                      triggerNoteOn(n, 0.75);
-                      window.setTimeout(() => triggerNoteOff(n), 450);
-                    });
+                    if (track.instrumentPluginId) {
+                      const key = `seq:${sequences[activeSeqIndex].id}:${track.id}`;
+                      track.synthNotes.forEach((n) => {
+                        const midi = noteNameToMidi(n);
+                        mpcAudio.triggerWamInstrumentNoteOn(key, track.instrumentPluginId!, midi, 0.75, 'synth', 0);
+                        window.setTimeout(() => mpcAudio.triggerWamInstrumentNoteOff(key, midi, 0), 450);
+                      });
+                    } else {
+                      track.synthNotes.forEach((n) => {
+                        triggerNoteOn(n, 0.75);
+                        window.setTimeout(() => triggerNoteOff(n), 450);
+                      });
+                    }
                   }
                 }}
                 flowArrangement={flowArrangement}
@@ -9030,6 +9480,50 @@ export default function App() {
                 onRedetectTakeTransients={handleRedetectTakeTransients}
                 onBounceTrackToChop={handleBounceTrackToChop}
                 onExtractTrackMidi={(trackId, takeId) => void handleExtractTrackMidi(trackId, takeId)}
+                onUpdateTrackInstrument={(trackId, pluginId) => {
+                  const seq = sequencesRef.current[activeSeqIndexRef.current];
+                  if (!seq) return;
+                  const key = `seq:${seq.id}:${trackId}`;
+                  if (pluginId) {
+                    ensureAudioReady();
+                    void mpcAudio.ensureWamInstrument(
+                      key,
+                      pluginId,
+                      'synth',
+                      instrumentPluginStatesRef.current[key]
+                    );
+                  } else {
+                    mpcAudio.removeWamInstrument(key);
+                  }
+                  setSequences((prev) =>
+                    prev.map((s) =>
+                      s.id === seq.id
+                        ? {
+                            ...s,
+                            tracks: s.tracks.map((tr) =>
+                              tr.id === trackId
+                                ? {
+                                    ...tr,
+                                    instrumentPluginId: pluginId ?? undefined,
+                                  }
+                                : tr
+                            ),
+                          }
+                        : s
+                    )
+                  );
+                  commitHistory();
+                }}
+                onOpenTrackInstrumentGui={(trackId, pluginId) => {
+                  const seq = sequencesRef.current[activeSeqIndexRef.current];
+                  if (!seq) return;
+                  const track = seq.tracks.find((t) => t.id === trackId);
+                  openWamInstrumentGui(
+                    `seq:${seq.id}:${trackId}`,
+                    pluginId,
+                    `${seq.name} · ${track?.label ?? trackId}`
+                  );
+                }}
               />
             )}
 
@@ -9049,6 +9543,11 @@ export default function App() {
                   if (!coalesce) commitHistory();
                 }}
                 onUpdateTarget={handleUpdatePianoRollTarget}
+                onOpenWamGui={(pluginId) => {
+                  const seq = sequences[activeSeqIndex];
+                  if (!seq) return;
+                  openWamInstrumentGui(`pianoroll:${seq.id}`, pluginId, `Piano Roll · ${seq.name}`);
+                }}
                 onAuditionNoteDown={handlePianoAuditionDown}
                 onAuditionNoteUp={handlePianoAuditionUp}
                 onNotify={notify}
@@ -9124,6 +9623,9 @@ export default function App() {
                 onGenerateFullSongTemplate={handleGenerateFullSongTemplate}
                 onLoadFullSongDemo={() => handleLoadFullSongDemo(true)}
                 projectTransportPlaying={isPlaying}
+                onOpenWamGui={(part, pluginId) =>
+                  openWamInstrumentGui(`harmony:${part}`, pluginId, `Harmony Lab · ${part}`)
+                }
               />
             )}
 
@@ -9157,6 +9659,17 @@ export default function App() {
                 onClearAllCircles={circleLooper.clearAllCircles}
                 onSendCircleToPad={handleSendCircleToPad}
                 targetPadLabel={selectedPadId}
+              />
+            )}
+
+            {activeScreen === 'crte' && (
+              <CrteGranularScreen
+                bpm={bpm}
+                targetPadLabel={selectedPadId}
+                samplerPads={Object.values(padBanks).flat().map((p) => ({ id: p.id, name: p.name }))}
+                ensureAudioReady={ensureAudioReady}
+                onNotify={notify}
+                onBounceToPad={handleBounceCrteToPad}
               />
             )}
 
@@ -9240,14 +9753,136 @@ export default function App() {
                 onRefreshAudioOutputs={() => void refreshAudioOutputs()}
                 outputStatusMessage={outputStatusMessage}
                 maxOutputChannels={maxOutputChannels}
+                trackInsertCounts={Object.fromEntries(
+                  (timelineSession?.tracks ?? []).map((t) => [t.id, getChain(pluginChains, { type: 'track', trackId: t.id }).length]),
+                )}
+                selectedInsertTrackId={activeInsertTarget.type === 'track' ? activeInsertTarget.trackId : null}
+                onOpenTrackInserts={(trackId) => {
+                  setActiveInsertTarget({ type: 'track', trackId });
+                  setInsertsPanelOpen(true);
+                }}
               />
             )}
             {activeScreen === 'mixer' && (
-              <details className="shrink-0 border-t border-[#2a3142] bg-[#0a0d14] px-3 py-2">
-                <summary className="cursor-pointer text-xs font-bold uppercase tracking-wider text-amber-300">
-                  Master plugin inserts (WAM) {masterInserts.length > 0 ? `· ${masterInserts.length}` : ''}
+              <details
+                open={insertsPanelOpen}
+                onToggle={(e) => setInsertsPanelOpen((e.currentTarget as HTMLDetailsElement).open)}
+                className="shrink-0 border-t border-[#2a3142] bg-[#0a0d14] px-3 py-2"
+                data-testid="plugin-inserts-details"
+              >
+                <summary className="cursor-pointer select-none text-xs font-bold uppercase tracking-wider text-amber-300">
+                  Plugin inserts (WAM &amp; FX) {totalInsertSlotCount > 0 ? `· ${totalInsertSlotCount}` : ''}
                 </summary>
-                <PluginSlotsPanel chain={masterInserts} onChange={setMasterInserts} runtime={mpcAudio.getMasterInsertChain()} />
+                <div className="mt-2 flex flex-col gap-2">
+                  <div
+                    role="tablist"
+                    aria-label="Insert chain target"
+                    className="flex flex-wrap items-center gap-1"
+                    data-testid="plugin-insert-targets"
+                  >
+                    <button
+                      type="button"
+                      role="tab"
+                      aria-selected={activeInsertTarget.type === 'master'}
+                      data-testid="insert-tab-master"
+                      onClick={() => setActiveInsertTarget({ type: 'master' })}
+                      className={`min-h-[34px] rounded border px-2.5 text-[11px] font-semibold cursor-pointer ${
+                        activeInsertTarget.type === 'master'
+                          ? 'border-amber-400 bg-amber-500/20 text-amber-100'
+                          : 'border-[#2a3142] bg-[#141824] text-[#96a2b8] hover:text-white'
+                      }`}
+                    >
+                      Master{masterInserts.length > 0 ? ` (${masterInserts.length})` : ''}
+                    </button>
+                    <button
+                      type="button"
+                      role="tab"
+                      aria-selected={activeInsertTarget.type === 'pad'}
+                      data-testid="insert-tab-pad"
+                      onClick={() => setActiveInsertTarget({ type: 'pad' })}
+                      className={`min-h-[34px] rounded border px-2.5 text-[11px] font-semibold cursor-pointer ${
+                        activeInsertTarget.type === 'pad'
+                          ? 'border-violet-400 bg-violet-500/20 text-violet-100'
+                          : 'border-[#2a3142] bg-[#141824] text-[#96a2b8] hover:text-white'
+                      }`}
+                    >
+                      Pad FX{padInserts.length > 0 ? ` (${padInserts.length})` : ''}
+                    </button>
+                    {(timelineSession?.tracks ?? []).map((t) => {
+                      const count = getChain(pluginChains, { type: 'track', trackId: t.id }).length;
+                      const selected = activeInsertTarget.type === 'track' && activeInsertTarget.trackId === t.id;
+                      return (
+                        <button
+                          key={t.id}
+                          type="button"
+                          role="tab"
+                          aria-selected={selected}
+                          data-testid={`insert-tab-track-${t.id}`}
+                          onClick={() => setActiveInsertTarget({ type: 'track', trackId: t.id })}
+                          className={`min-h-[34px] max-w-[160px] truncate rounded border px-2.5 text-[11px] font-semibold cursor-pointer ${
+                            selected
+                              ? 'border-sky-400 bg-sky-500/20 text-sky-100'
+                              : 'border-[#2a3142] bg-[#141824] text-[#96a2b8] hover:text-white'
+                          }`}
+                        >
+                          {t.name}
+                          {count > 0 ? ` (${count})` : ''}
+                        </button>
+                      );
+                    })}
+                  </div>
+
+                  {(() => {
+                    const activeKey = targetKey(activeInsertTarget);
+                    const activeTrack =
+                      activeInsertTarget.type === 'track'
+                        ? (timelineSession?.tracks ?? []).find((t) => t.id === activeInsertTarget.trackId)
+                        : undefined;
+                    const activeChain = getChain(pluginChains, activeInsertTarget);
+                    const activeRuntime =
+                      activeInsertTarget.type === 'master'
+                        ? mpcAudio.getMasterInsertChain()
+                        : activeInsertTarget.type === 'pad'
+                          ? isLegacySinglePadFxChain(activeChain)
+                            ? null
+                            : mpcAudio.getPadInsertChain()
+                          : mpcAudio.getTrackInsertChain(activeInsertTarget.trackId);
+                    const activeTitle =
+                      activeInsertTarget.type === 'master'
+                        ? 'Master Inserts'
+                        : activeInsertTarget.type === 'pad'
+                          ? 'Pad FX Inserts'
+                          : `${activeTrack?.name ?? 'Track'} Inserts`;
+                    return (
+                      <PluginSlotsPanel
+                        target={activeInsertTarget}
+                        title={activeTitle}
+                        chain={activeChain}
+                        onChange={(next) => {
+                          ensureAudioReady();
+                          setChainForTarget(activeInsertTarget, next);
+                        }}
+                        runtime={activeRuntime}
+                        builtinPlugins={padFxPlugins}
+                        focusedSlotId={focusedPluginSlot?.targetKey === activeKey ? focusedPluginSlot.slotId : null}
+                        onFocusSlot={(slotId) =>
+                          setFocusedPluginSlot(slotId ? { targetKey: activeKey, slotId } : null)
+                        }
+                        padFxScope={activeInsertTarget.type === 'pad' ? padFxScope : undefined}
+                        onPadFxScopeChange={activeInsertTarget.type === 'pad' ? handlePadFxScopeChange : undefined}
+                        onParamChange={
+                          activeInsertTarget.type === 'pad'
+                            ? (slotId, paramId, value) => {
+                                if (isLegacySinglePadFxChain(activeChain) && activeChain[0]?.id === slotId) {
+                                  handlePadFxParamChange(paramId, value);
+                                }
+                              }
+                            : undefined
+                        }
+                      />
+                    );
+                  })()}
+                </div>
               </details>
             )}
 
@@ -9383,6 +10018,23 @@ export default function App() {
         />
         </div>
       </main>
+
+      <WamInstrumentGuiModal
+        open={wamInstrumentModal !== null}
+        title={wamInstrumentModal?.title ?? ''}
+        pluginId={wamInstrumentModal?.pluginId ?? ''}
+        instrument={wamInstrumentModal ? mpcAudio.getWamInstrument(wamInstrumentModal.key) : null}
+        isKnobFocused={
+          wamInstrumentModal !== null && focusedWamInstrumentKey === wamInstrumentModal.key
+        }
+        onToggleKnobFocus={() => {
+          if (!wamInstrumentModal) return;
+          setFocusedWamInstrumentKey((cur) =>
+            cur === wamInstrumentModal.key ? null : wamInstrumentModal.key
+          );
+        }}
+        onClose={() => setWamInstrumentModal(null)}
+      />
 
       {/* Fixed Thumb-Friendly Bottom Deck Navigation for iPhone / Mobile (< lg) */}
       <MobileBottomDock

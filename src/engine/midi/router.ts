@@ -19,8 +19,10 @@ import { PERFORM_FX, type PerformFxId } from '../performFx';
 import {
   isLoopbackMidiPortName,
   resolvePadIndexForNote,
+  updateFxKnobBinding,
   updateTransportBinding,
   type ControllerProfile,
+  type MidiFxKnobBinding,
   type MidiTransportBinding,
   type TransportActionId,
 } from './profiles';
@@ -57,6 +59,8 @@ export interface MidiRouterCallbacks {
   onTransportAction: (action: TransportActionId) => void;
   onChopTap?: () => boolean;
   onLearnedBinding?: (action: TransportActionId, binding: MidiTransportBinding) => void;
+  /** Fired when a CC knob is learned for Perform FX / K1..K8 (knobIndex 0..7). */
+  onLearnedFxKnob?: (knobIndex: number, binding: MidiFxKnobBinding) => void;
   /** 0xC0 Program Change (program 0..127, 1-based channel). */
   onProgramChange?: (program: number, channel: number) => void;
   onMonitor?: (entry: MidiMonitorEntry) => void;
@@ -77,6 +81,7 @@ export class MidiRouter {
   private pitchBend = 0;
   private pressedControlCcs = new Set<string>();
   private learnTarget: TransportActionId | null = null;
+  private learnKnobIndex: number | null = null;
   private monitorSeq = 1;
   private callbacks: MidiRouterCallbacks;
 
@@ -130,10 +135,24 @@ export class MidiRouter {
 
   public startLearn(action: TransportActionId | null): void {
     this.learnTarget = action;
+    if (action !== null) this.learnKnobIndex = null;
   }
 
   public getLearnTarget(): TransportActionId | null {
     return this.learnTarget;
+  }
+
+  public startLearnKnob(knobIndex: number | null): void {
+    if (knobIndex !== null && (!Number.isInteger(knobIndex) || knobIndex < 0 || knobIndex > 7)) {
+      this.learnKnobIndex = null;
+      return;
+    }
+    this.learnKnobIndex = knobIndex;
+    if (knobIndex !== null) this.learnTarget = null;
+  }
+
+  public getLearnKnobIndex(): number | null {
+    return this.learnKnobIndex;
   }
 
   public getHeldVoiceCount(): number {
@@ -264,33 +283,78 @@ export class MidiRouter {
       return;
     }
 
-    // 4. Performance Port: Control Change (Mod, Sustain, Perform FX)
-    if (isCC && channel === this.profile.keyChannel) {
+    // 4. Performance Port: Control Change (Learn K1..K8, Learned FX, Mod, Sustain, Perform FX)
+    if (isCC) {
       const norm = data2 / 127;
-      if (data1 === 1) {
-        this.callbacks.onModWheel(norm);
-        this.emitMonitor(portName, 'performance', channel, `CC1 Mod ${data2}`, `Mod ${Math.round(norm * 100)}%`);
-        return;
-      }
-      if (data1 === 64) {
-        const down = data2 >= 64;
-        this.handleSustainChange(portId, down);
-        this.emitMonitor(portName, 'performance', channel, `CC64 Sustain ${data2}`, down ? 'Sustain ON' : 'Sustain OFF');
-        return;
-      }
       const fxStart = this.profile.fxCcStart ?? 20;
-      if (this.profile.fxKnobTarget === 'padfx' && data1 >= fxStart && data1 < fxStart + 8) {
-        const knob = data1 - fxStart;
-        this.callbacks.onPadFxKnob?.(knob, norm);
-        this.emitMonitor(portName, 'performance', channel, `CC${data1} val ${data2}`, `Pad FX K${knob + 1}`);
+
+      // 4a. K1..K8 knob MIDI Learn consumes the next CC on the accepted Performance Port
+      if (this.learnKnobIndex !== null) {
+        const knobIndex = this.learnKnobIndex;
+        const binding: MidiFxKnobBinding = {
+          channel,
+          cc: data1,
+          ...(portName ? { portName } : {}),
+        };
+        this.learnKnobIndex = null;
+        this.profile = updateFxKnobBinding(this.profile, knobIndex, binding);
+        this.callbacks.onLearnedFxKnob?.(knobIndex, binding);
+        this.emitMonitor(
+          portName,
+          'performance',
+          channel,
+          `CC${data1} val ${data2}`,
+          `Learned → K${knobIndex + 1} (${PERFORM_FX[knobIndex]?.name ?? `K${knobIndex + 1}`})`
+        );
         return;
       }
-      if (data1 >= fxStart && data1 < fxStart + PERFORM_FX.length) {
-        const fx = PERFORM_FX[data1 - fxStart];
-        this.callbacks.onPerformFx(fx.id, norm);
-        this.emitMonitor(portName, 'performance', channel, `CC${data1} val ${data2}`, `FX ${fx.name}`);
+
+      // 4b. Explicit learned K1..K8 bindings work on any channel (e.g. MPK knobs on Ch 10/16)
+      const bindings = this.profile.fxKnobBindings;
+      if (bindings) {
+        for (let knob = 0; knob < 8; knob++) {
+          const b = bindings[knob];
+          if (b && b.channel === channel && b.cc === data1) {
+            this.dispatchFxKnob(portName, channel, data1, data2, knob, norm);
+            return;
+          }
+        }
+      }
+
+      if (channel === this.profile.keyChannel) {
+        // When fxCcStart === 1 (e.g. Akai MPK factory Program 1: CC 1–8), let K1 take CC1 instead of Mod Wheel.
+        if (data1 === 1 && fxStart !== 1) {
+          this.callbacks.onModWheel(norm);
+          this.emitMonitor(portName, 'performance', channel, `CC1 Mod ${data2}`, `Mod ${Math.round(norm * 100)}%`);
+          return;
+        }
+        if (data1 === 64) {
+          const down = data2 >= 64;
+          this.handleSustainChange(portId, down);
+          this.emitMonitor(portName, 'performance', channel, `CC64 Sustain ${data2}`, down ? 'Sustain ON' : 'Sustain OFF');
+          return;
+        }
+        if (data1 >= fxStart && data1 < fxStart + PERFORM_FX.length) {
+          this.dispatchFxKnob(portName, channel, data1, data2, data1 - fxStart, norm);
+          return;
+        }
+        this.emitMonitor(
+          portName,
+          'performance',
+          channel,
+          `CC${data1} val ${data2}`,
+          `Unmapped CC (expected ${fxStart}–${fxStart + 7})`
+        );
         return;
       }
+
+      this.emitMonitor(
+        portName,
+        'performance',
+        channel,
+        `CC${data1} val ${data2}`,
+        `Ignored CC (Ch ${channel} ≠ Key Ch ${this.profile.keyChannel})`
+      );
       return;
     }
 
@@ -366,6 +430,25 @@ export class MidiRouter {
       this.releaseKey(voiceKey);
       this.emitMonitor(portName, 'performance', channel, summary, 'Release');
     }
+  }
+
+  private dispatchFxKnob(
+    portName: string,
+    channel: number,
+    cc: number,
+    value: number,
+    knob: number,
+    norm: number
+  ): void {
+    if (this.profile.fxKnobTarget === 'padfx') {
+      this.callbacks.onPadFxKnob?.(knob, norm);
+      this.emitMonitor(portName, 'performance', channel, `CC${cc} val ${value}`, `Pad FX K${knob + 1}`);
+      return;
+    }
+    const fx = PERFORM_FX[knob];
+    if (!fx) return;
+    this.callbacks.onPerformFx(fx.id, norm);
+    this.emitMonitor(portName, 'performance', channel, `CC${cc} val ${value}`, `FX ${fx.name}`);
   }
 
   private releaseKey(voiceKey: string, forceImmediate = false): void {

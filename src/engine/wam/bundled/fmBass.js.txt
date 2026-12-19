@@ -1,0 +1,331 @@
+/**
+ * Built-in WAM 2.0 FM Bass instrument (MIT License).
+ * Zero external fetches, zero AudioWorklet dependency — runs identically offline and in single-file builds.
+ * Schedules Note On/Off, Pitch Bend, and All-Notes-Off directly on the Web Audio clock.
+ */
+const PARAM_INFO = {
+  ratio: { label: 'FM Ratio', type: 'float', minValue: 0.5, maxValue: 6.0, defaultValue: 2.0 },
+  modIndex: { label: 'FM Index', type: 'float', minValue: 0, maxValue: 900, defaultValue: 220 },
+  cutoff: { label: 'Cutoff', type: 'float', minValue: 80, maxValue: 8000, defaultValue: 1400, units: 'Hz' },
+  decay: { label: 'Decay', type: 'float', minValue: 0.04, maxValue: 1.5, defaultValue: 0.28, units: 's' },
+  sustain: { label: 'Sustain', type: 'float', minValue: 0.0, maxValue: 1.0, defaultValue: 0.35 },
+  release: { label: 'Release', type: 'float', minValue: 0.02, maxValue: 1.2, defaultValue: 0.14, units: 's' },
+  sub: { label: 'Sub Level', type: 'float', minValue: 0.0, maxValue: 1.0, defaultValue: 0.45 },
+  gain: { label: 'Gain', type: 'float', minValue: 0.0, maxValue: 1.0, defaultValue: 0.78 },
+};
+
+function midiToFreq(midi, bendSemitones = 0) {
+  return 440 * Math.pow(2, (midi + bendSemitones - 69) / 12);
+}
+
+class FmBassWam {
+  static isWebAudioModuleConstructor = true;
+
+  static async createInstance(groupId, audioContext, initialState) {
+    const inst = new FmBassWam(groupId, audioContext);
+    await inst.initialize(initialState);
+    return inst;
+  }
+
+  constructor(groupId, audioContext) {
+    this.groupId = groupId;
+    this.audioContext = audioContext;
+    this.moduleId = 'com.mpcDiy.fmBass';
+    this.instanceId = `${this.moduleId}-${Math.random().toString(36).slice(2, 10)}`;
+    this.isWebAudioModule = true;
+    this.descriptor = {
+      identifier: this.moduleId,
+      name: 'WAM FM Bass',
+      vendor: 'MPC Key Studio',
+      description: 'Built-in offline 2-operator FM bass synthesizer with sub oscillator (WAM 2.0)',
+      version: '1.0.0',
+      sdkVersion: '1.0.0',
+      keywords: ['instrument', 'bass', 'fm'],
+      isInstrument: true,
+      hasAudioInput: false,
+      hasAudioOutput: true,
+      hasMidiInput: true,
+      hasMidiOutput: false,
+    };
+    this.params = {
+      ratio: 2.0,
+      modIndex: 220,
+      cutoff: 1400,
+      decay: 0.28,
+      sustain: 0.35,
+      release: 0.14,
+      sub: 0.45,
+      gain: 0.78,
+    };
+    this.pitchBendSemitones = 0;
+    this.voices = new Map();
+    this.guiListeners = new Set();
+    this.destroyed = false;
+  }
+
+  async initialize(initialState) {
+    const ctx = this.audioContext;
+    const output = ctx.createGain();
+    const filter = ctx.createBiquadFilter();
+    filter.type = 'lowpass';
+    filter.frequency.value = this.params.cutoff;
+    filter.Q.value = 1.6;
+    const master = ctx.createGain();
+    master.gain.value = this.params.gain * 0.48;
+    filter.connect(master);
+    master.connect(output);
+
+    this._filter = filter;
+    this._master = master;
+
+    if (initialState && typeof initialState === 'object') {
+      await this._applyState(initialState);
+    }
+
+    const self = this;
+    output.moduleId = this.moduleId;
+    output.instanceId = this.instanceId;
+    output.getState = async () => ({ params: { ...self.params } });
+    output.setState = async (s) => { await self._applyState(s); };
+    output.getParameterInfo = async (...ids) => {
+      if (!ids || ids.length === 0) return { ...PARAM_INFO };
+      const out = {};
+      for (const id of ids) {
+        if (PARAM_INFO[id]) out[id] = PARAM_INFO[id];
+      }
+      return out;
+    };
+    output.getParameterValues = async (normalized = false, ...ids) => {
+      const keys = ids && ids.length > 0 ? ids : Object.keys(PARAM_INFO);
+      const out = {};
+      for (const id of keys) {
+        const info = PARAM_INFO[id];
+        if (!info) continue;
+        const val = self.params[id];
+        const norm = (val - info.minValue) / Math.max(1e-6, info.maxValue - info.minValue);
+        out[id] = { id, value: normalized ? norm : val, normalized };
+      }
+      return out;
+    };
+    output.setParameterValues = async (values) => {
+      if (!values || typeof values !== 'object') return;
+      for (const [key, entry] of Object.entries(values)) {
+        const id = entry && entry.id ? entry.id : key;
+        const info = PARAM_INFO[id];
+        if (!info || !entry || typeof entry.value !== 'number' || !Number.isFinite(entry.value)) continue;
+        const next = entry.normalized
+          ? info.minValue + entry.value * (info.maxValue - info.minValue)
+          : entry.value;
+        self._setParam(id, Math.max(info.minValue, Math.min(info.maxValue, next)));
+      }
+    };
+    output.scheduleEvents = (...events) => {
+      if (self.destroyed) return;
+      for (const ev of events) {
+        if (!ev || ev.type !== 'wam-midi' || !ev.data || !ev.data.bytes) continue;
+        const t = typeof ev.time === 'number' && Number.isFinite(ev.time) ? Math.max(ctx.currentTime, ev.time) : ctx.currentTime;
+        self._handleMidi(ev.data.bytes, t);
+      }
+    };
+    output.clearEvents = () => {
+      self._allNotesOff(ctx.currentTime);
+    };
+    output.destroy = () => {
+      if (self.destroyed) return;
+      self.destroyed = true;
+      self._allNotesOff(ctx.currentTime);
+      try { filter.disconnect(); } catch {}
+      try { master.disconnect(); } catch {}
+      try { output.disconnect(); } catch {}
+      self.guiListeners.clear();
+    };
+
+    this.audioNode = output;
+    return output;
+  }
+
+  _setParam(id, value) {
+    this.params[id] = value;
+    const now = this.audioContext.currentTime;
+    if (id === 'cutoff' && this._filter) {
+      this._filter.frequency.setTargetAtTime(value, now, 0.015);
+    } else if (id === 'gain' && this._master) {
+      this._master.gain.setTargetAtTime(value * 0.48, now, 0.015);
+    }
+    for (const cb of this.guiListeners) cb(id, value);
+  }
+
+  async _applyState(state) {
+    const src = state && typeof state.params === 'object' ? state.params : state;
+    if (!src || typeof src !== 'object') return;
+    for (const [id, info] of Object.entries(PARAM_INFO)) {
+      const v = src[id];
+      if (typeof v === 'number' && Number.isFinite(v)) {
+        this._setParam(id, Math.max(info.minValue, Math.min(info.maxValue, v)));
+      }
+    }
+  }
+
+  _handleMidi(bytes, when) {
+    const status = bytes[0] & 0xf0;
+    const d1 = bytes[1] ?? 0;
+    const d2 = bytes[2] ?? 0;
+    if (status === 0x90 && d2 > 0) {
+      this._noteOn(d1, d2 / 127, when);
+    } else if (status === 0x80 || (status === 0x90 && d2 === 0)) {
+      this._noteOff(d1, when);
+    } else if (status === 0xb0 && (d1 === 120 || d1 === 123)) {
+      this._allNotesOff(when);
+    } else if (status === 0xe0) {
+      const raw = ((d2 << 7) | d1) - 8192;
+      this.pitchBendSemitones = (raw / 8192) * 2;
+      for (const v of this.voices.values()) {
+        const f = midiToFreq(v.midi, this.pitchBendSemitones);
+        try {
+          v.carrier.frequency.setTargetAtTime(f, when, 0.008);
+          v.modulator.frequency.setTargetAtTime(f * this.params.ratio, when, 0.008);
+          v.sub.frequency.setTargetAtTime(f * 0.5, when, 0.008);
+        } catch {}
+      }
+    }
+  }
+
+  _noteOn(midi, vel, when) {
+    const ctx = this.audioContext;
+    if (!this._filter) return;
+    // Bass voice: keep up to 4 overlapping notes for tight release tails.
+    if (this.voices.has(midi)) this._noteOff(midi, when);
+    if (this.voices.size >= 4) {
+      const firstKey = this.voices.keys().next().value;
+      if (firstKey !== undefined) this._noteOff(firstKey, when);
+    }
+
+    const freq = midiToFreq(midi, this.pitchBendSemitones);
+    const carrier = ctx.createOscillator();
+    carrier.type = 'sine';
+    carrier.frequency.setValueAtTime(freq, when);
+
+    const modulator = ctx.createOscillator();
+    modulator.type = 'sine';
+    modulator.frequency.setValueAtTime(freq * this.params.ratio, when);
+
+    const modGain = ctx.createGain();
+    const peakMod = Math.max(0.01, this.params.modIndex * (0.4 + vel * 0.6));
+    const dec = Math.max(0.03, this.params.decay);
+    modGain.gain.setValueAtTime(peakMod, when);
+    modGain.gain.exponentialRampToValueAtTime(Math.max(1, peakMod * 0.12), when + dec);
+
+    const sub = ctx.createOscillator();
+    sub.type = 'triangle';
+    sub.frequency.setValueAtTime(freq * 0.5, when);
+    const subGain = ctx.createGain();
+    subGain.gain.setValueAtTime(this.params.sub * 0.55, when);
+
+    const env = ctx.createGain();
+    const peak = Math.max(0.01, vel * 0.65);
+    const sus = Math.max(0.0005, peak * this.params.sustain);
+    env.gain.setValueAtTime(0.0001, when);
+    env.gain.linearRampToValueAtTime(peak, when + 0.006);
+    env.gain.exponentialRampToValueAtTime(sus, when + 0.006 + dec);
+
+    modulator.connect(modGain);
+    modGain.connect(carrier.frequency);
+    carrier.connect(env);
+    sub.connect(subGain);
+    subGain.connect(env);
+    env.connect(this._filter);
+
+    carrier.start(when);
+    modulator.start(when);
+    sub.start(when);
+
+    const voice = { midi, carrier, modulator, modGain, sub, subGain, env, released: false };
+    this.voices.set(midi, voice);
+    carrier.onended = () => {
+      if (this.voices.get(midi) === voice) this.voices.delete(midi);
+      try {
+        carrier.disconnect();
+        modulator.disconnect();
+        modGain.disconnect();
+        sub.disconnect();
+        subGain.disconnect();
+        env.disconnect();
+      } catch {}
+    };
+  }
+
+  _noteOff(midi, when) {
+    const voice = this.voices.get(midi);
+    if (!voice || voice.released) return;
+    voice.released = true;
+    this.voices.delete(midi);
+    const rel = Math.max(0.02, this.params.release);
+    try {
+      voice.env.gain.cancelScheduledValues(when);
+      voice.env.gain.setValueAtTime(Math.max(0.0005, voice.env.gain.value || 0.05), when);
+      voice.env.gain.exponentialRampToValueAtTime(0.0001, when + rel);
+      voice.carrier.stop(when + rel + 0.02);
+      voice.modulator.stop(when + rel + 0.02);
+      voice.sub.stop(when + rel + 0.02);
+    } catch {}
+  }
+
+  _allNotesOff(when) {
+    for (const midi of Array.from(this.voices.keys())) {
+      this._noteOff(midi, when);
+    }
+    this.voices.clear();
+  }
+
+  async createGui() {
+    const root = document.createElement('div');
+    root.style.cssText = 'background:#111622;color:#e6ecf8;border:1px solid #2b354b;border-radius:8px;padding:12px;font-family:system-ui,sans-serif;max-width:460px;width:100%;box-sizing:border-box;';
+    const title = document.createElement('div');
+    title.textContent = 'WAM FM Bass';
+    title.style.cssText = 'font-size:12px;font-weight:700;letter-spacing:0.06em;text-transform:uppercase;color:#38bdf8;margin-bottom:10px;';
+    root.appendChild(title);
+
+    const grid = document.createElement('div');
+    grid.style.cssText = 'display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px 12px;';
+    const updaters = {};
+
+    for (const [id, info] of Object.entries(PARAM_INFO)) {
+      const wrap = document.createElement('label');
+      wrap.style.cssText = 'display:flex;flex-direction:column;gap:3px;font-size:11px;color:#b8c3d8;';
+      const head = document.createElement('span');
+      head.style.cssText = 'display:flex;justify-content:space-between;font-family:monospace;font-size:10px;';
+      const nameEl = document.createElement('span');
+      nameEl.textContent = info.label;
+      const valEl = document.createElement('span');
+      valEl.style.color = '#38bdf8';
+      head.append(nameEl, valEl);
+      wrap.appendChild(head);
+
+      const fmt = (v) => (info.maxValue >= 100 ? `${Math.round(v)}${info.units || ''}` : `${v.toFixed(2)}${info.units || ''}`);
+      const input = document.createElement('input');
+      input.type = 'range';
+      input.min = String(info.minValue);
+      input.max = String(info.maxValue);
+      input.step = info.maxValue >= 100 ? '1' : '0.01';
+      input.value = String(this.params[id]);
+      input.style.cssText = 'width:100%;accent-color:#38bdf8;';
+      valEl.textContent = fmt(this.params[id]);
+      input.addEventListener('input', () => this._setParam(id, Number(input.value)));
+      updaters[id] = (v) => { input.value = String(v); valEl.textContent = fmt(v); };
+      wrap.appendChild(input);
+      grid.appendChild(wrap);
+    }
+
+    const listener = (id, v) => updaters[id]?.(v);
+    this.guiListeners.add(listener);
+    root._wamGuiCleanup = () => this.guiListeners.delete(listener);
+    root.appendChild(grid);
+    return root;
+  }
+
+  destroyGui(el) {
+    if (el && typeof el._wamGuiCleanup === 'function') el._wamGuiCleanup();
+  }
+}
+
+export default FmBassWam;

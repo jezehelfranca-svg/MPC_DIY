@@ -87,6 +87,10 @@ interface MixerScreenProps {
   onApplyMixCoach?: () => void;
   onToggleMixCoachAb?: () => void;
   onUndoMixCoach?: () => void;
+  /** PR 2 (WAM plan): number of active insert slots per track id, and callback to focus them. */
+  trackInsertCounts?: Record<string, number>;
+  selectedInsertTrackId?: string | null;
+  onOpenTrackInserts?: (trackId: string) => void;
 }
 
 const EQ_BANDS = [
@@ -157,6 +161,9 @@ export const MixerScreen: React.FC<MixerScreenProps> = ({
   onApplyMixCoach,
   onToggleMixCoachAb,
   onUndoMixCoach,
+  trackInsertCounts,
+  selectedInsertTrackId = null,
+  onOpenTrackInserts,
 }) => {
   const [view, setView] = useState<MixerView>('mix');
   const [coachOpen, setCoachOpen] = useState(false);
@@ -654,6 +661,24 @@ export const MixerScreen: React.FC<MixerScreenProps> = ({
                     >
                       S
                     </button>
+                    {onOpenTrackInserts && (
+                      <button
+                        type="button"
+                        data-testid={`track-fx-btn-${trk.id}`}
+                        aria-label={`${trk.name} Plugin Inserts`}
+                        aria-pressed={selectedInsertTrackId === trk.id}
+                        onClick={() => onOpenTrackInserts(trk.id)}
+                        className={`px-1.5 py-0.5 rounded text-[10px] font-bold cursor-pointer ${
+                          selectedInsertTrackId === trk.id
+                            ? 'bg-sky-600 text-white'
+                            : (trackInsertCounts?.[trk.id] ?? 0) > 0
+                              ? 'bg-amber-500/25 border border-amber-400/60 text-amber-200'
+                              : 'bg-[#1a2030] text-[#8f9bb2] hover:text-white'
+                        }`}
+                      >
+                        FX{(trackInsertCounts?.[trk.id] ?? 0) > 0 ? ` ${trackInsertCounts![trk.id]}` : ''}
+                      </button>
+                    )}
                   </div>
                 </div>
 
