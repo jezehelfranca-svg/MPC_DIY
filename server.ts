@@ -1,4 +1,5 @@
 import 'dotenv/config';
+import { installNexus } from './scripts/nexusBridge.ts';
 import express from 'express';
 import http from 'node:http';
 import path from 'node:path';
@@ -126,6 +127,7 @@ async function startServer() {
     app.use(largeRoute, express.json({ limit: LARGE_BODY_LIMIT }));
   }
   app.use(express.json({ limit: '1mb' }));
+  installNexus(app);
 
   app.get('/api/health', (_req, res) => {
     res.json({ ok: true, geminiConfigured: Boolean(process.env.GEMINI_API_KEY) });

@@ -27,9 +27,11 @@ import {
 import type { PadAccentColor } from '../engine/sequencerLogic';
 import type { TimelineSession, TimelineTrack } from '../engine/timeline';
 import { ArrangementTimeline } from './ArrangementTimeline';
+import { NexusPanel } from './NexusPanel';
 import type { AudioInputDeviceOption, AudioPermissionState } from './AudioTrackCompPanel';
 
 export interface TakeTimelineProps {
+  projectBpm: number;
   takes: FlowTake[];
   selectedTakeId: string | null;
   onSelectTake: (takeId: string) => void;
@@ -91,6 +93,7 @@ const SPAN_BG: Record<PadAccentColor, string> = {
 };
 
 export const TakeTimeline: React.FC<TakeTimelineProps> = ({
+  projectBpm,
   takes,
   selectedTakeId,
   onSelectTake,
@@ -201,6 +204,15 @@ export const TakeTimeline: React.FC<TakeTimelineProps> = ({
           <span>FL Studio Export</span>
         </button>
       )}
+      <NexusPanel
+        bpm={projectBpm}
+        session={timelineSession}
+        locked={isPlaying || isOverdubRecording || !!isAudioRecording}
+        onCommit={(next) => {
+          onUpdateTimelineSession(next);
+          setMode('multitrack');
+        }}
+      />
     </div>
   );
 
