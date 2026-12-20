@@ -695,6 +695,7 @@ export const SequencerScreen: React.FC<SequencerScreenProps> = ({
         />
       ) : subView === 'timeline' ? (
         <TakeTimeline
+          projectBpm={bpm}
           takes={takes}
           selectedTakeId={selectedTakeId}
           onSelectTake={onSelectTake}

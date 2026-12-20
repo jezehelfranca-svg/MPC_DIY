@@ -262,6 +262,10 @@ test('drum voices differ by hit: tonal kick and perc, noise hats', () => {
   assert.deepEqual(render(DRUM_MIDI.snare).oscillators, ['triangle']);
   assert.equal(render(DRUM_MIDI.snare).sources, 2);
   assert.deepEqual(render(DRUM_MIDI.rim).oscillators, ['square']);
+  assert.deepEqual(render(40).oscillators, ['triangle']);
+  for (const tom of [41, 43, 45, 47, 48, 50]) assert.deepEqual(render(tom).oscillators, ['sine']);
+  assert.deepEqual(render(49).oscillators, []);
+  assert.deepEqual(render(51).oscillators, ['sine']);
   assert.deepEqual(render(DRUM_MIDI.closedHat).oscillators, []);
   assert.ok(render(DRUM_MIDI.openHat).end > render(DRUM_MIDI.closedHat).end);
 });

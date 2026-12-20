@@ -403,6 +403,7 @@ function playDrum(
       }
       break;
     }
+    case 40: // GM electric snare
     case DRUM_MIDI.snare: {
       const { tone: freq, toneDecay, highpass, noiseDecay } = kit.snare;
       const body = tone('triangle', freq);
@@ -426,6 +427,20 @@ function playDrum(
       noise().connect(filter('bandpass', freq, 1.4)).connect(burst).connect(amp);
       break;
     }
+    case 41: case 43: case 45: case 47: case 48: case 50: {
+      const hz = 92 * 2 ** ((midi - 41) / 12);
+      const tom = tone('sine', hz);
+      tom.frequency.setValueAtTime(hz * 1.45, when);
+      tom.frequency.exponentialRampToValueAtTime(hz, when + 0.045);
+      tom.connect(env(0.8, 0.33)).connect(amp);
+      noise().connect(filter('bandpass', 1800)).connect(env(0.18, 0.04)).connect(amp);
+      break;
+    }
+    case 49: // Crash
+    case 51: // Ride
+      noise().connect(filter('highpass', 4200)).connect(env(0.32, midi === 49 ? 1.3 : 0.72)).connect(amp);
+      if (midi === 51) tone('sine', 2600).connect(env(0.1, 0.23)).connect(amp);
+      break;
     case DRUM_MIDI.closedHat:
       hat(kit.hat.closed, 0.45);
       break;
