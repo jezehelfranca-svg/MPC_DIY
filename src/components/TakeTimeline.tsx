@@ -28,6 +28,8 @@ import type { PadAccentColor } from '../engine/sequencerLogic';
 import type { TimelineSession, TimelineTrack } from '../engine/timeline';
 import { ArrangementTimeline } from './ArrangementTimeline';
 import { NexusPanel } from './NexusPanel';
+import { ArrangerPanel } from './ArrangerPanel';
+import { isArrangerEnabled } from '../engine/arranger';
 import type { AudioInputDeviceOption, AudioPermissionState } from './AudioTrackCompPanel';
 
 export interface TakeTimelineProps {
@@ -213,6 +215,17 @@ export const TakeTimeline: React.FC<TakeTimelineProps> = ({
           setMode('multitrack');
         }}
       />
+      {isArrangerEnabled() && (
+        <ArrangerPanel
+          bpm={projectBpm}
+          session={timelineSession}
+          locked={isPlaying || isOverdubRecording || !!isAudioRecording}
+          onCommit={(next) => {
+            onUpdateTimelineSession(next);
+            setMode('multitrack');
+          }}
+        />
+      )}
     </div>
   );
 
