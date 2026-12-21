@@ -19,10 +19,16 @@ export function sessionFingerprint(session: TimelineSession | null): string {
 }
 
 /** Why a draft no longer fits the project, or null when it is still current. */
-export function draftStaleReason(draft: ArrangerDraft, session: TimelineSession | null): string | null {
+export function draftStaleReason(
+  draft: ArrangerDraft,
+  session: TimelineSession | null,
+  projectBpm?: number
+): string | null {
   const ctx = draft.context;
   if ((session?.id ?? null) !== ctx.sessionId) return 'The timeline was replaced (New or Load).';
   if (session && session.bpm !== ctx.bpm) return 'The tempo changed.';
+  // With no timeline yet, the project tempo is the only tempo to compare against.
+  if (projectBpm !== undefined && projectBpm !== ctx.bpm) return 'The tempo changed.';
   if (sessionFingerprint(session) !== ctx.baseRevision) return 'The timeline was edited after the draft was made.';
   return null;
 }

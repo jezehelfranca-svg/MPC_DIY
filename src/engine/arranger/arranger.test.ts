@@ -273,3 +273,9 @@ test('draftPreviewEvents converts ticks to seconds and filters by role', () => {
   assert.deepEqual(only.map((e) => e.role), ['cello']);
   assert.equal(only[0].durationSec, 2);
 });
+
+test('a draft made before any timeline exists goes stale when the project tempo changes', () => {
+  const d = buildQuartetFixtureDraft(makeRunContext(null, barsToSelection(9, 16), { bpm: 100 }));
+  assert.equal(draftStaleReason(d, null, 100), null);
+  assert.equal(draftStaleReason(d, null, 120), 'The tempo changed.');
+});

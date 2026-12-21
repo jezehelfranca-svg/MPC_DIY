@@ -146,7 +146,15 @@ export function useArranger({ session, bpm }: Options) {
 
   // Staleness: re-check only when the session object or draft changes (the
   // fingerprint hashes the whole session, so never do it on every render).
-  const staleReason = useMemo(() => (draft ? draftStaleReason(draft, session) : null), [draft, session]);
+  const staleReason = useMemo(() => {
+    if (!draft) return null;
+    const reason = draftStaleReason(draft, session, bpm);
+    if (reason) return reason;
+    // Locks are captured at run start; a lock changed afterwards must not be bypassed.
+    const now = [...lockedRoles].sort().join(',');
+    const then = [...draft.context.lockedRoles].sort().join(',');
+    return now === then ? null : 'Part locks changed.';
+  }, [draft, session, bpm, lockedRoles]);
   useEffect(() => {
     if (draft && staleReason) {
       clearDraft();
