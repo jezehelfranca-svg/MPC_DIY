@@ -1,5 +1,6 @@
 import { instrumentName } from '../engine/harmony/instruments';
 import { BUNDLED_INSTRUMENT_WAMS } from '../engine/wam/bundled/manifest';
+import type { PadSourceOption as ArrangerPadSource } from '../hooks/useArranger';
 import React, { useEffect, useMemo, useState } from 'react';
 import {
   ArrowDown,
@@ -169,6 +170,7 @@ interface SequencerScreenProps {
   onBounceTrackToChop?: (trackId: string) => void;
   /** Epic 4: extract MIDI (Gemini AI / local DSP) from an audio track's take lane. */
   onExtractTrackMidi?: (trackId: string, takeId?: string) => void;
+  arrangerPadSources?: ArrangerPadSource[];
   /** PR 3: Assign or clear a WAM 2.0 instrument plugin on a synth / chordProg track. */
   onUpdateTrackInstrument?: (trackId: string, pluginId: string | null) => void;
   /** PR 3: Open the native GUI / knobs modal for a track's active WAM instrument plugin. */
@@ -296,6 +298,7 @@ export const SequencerScreen: React.FC<SequencerScreenProps> = ({
   onRedetectTakeTransients,
   onBounceTrackToChop,
   onExtractTrackMidi,
+  arrangerPadSources,
   onUpdateTrackInstrument,
   onOpenTrackInstrumentGui,
 }) => {
@@ -742,6 +745,7 @@ export const SequencerScreen: React.FC<SequencerScreenProps> = ({
           onRedetectTakeTransients={onRedetectTakeTransients}
           onBounceTrackToChop={onBounceTrackToChop}
           onExtractTrackMidi={onExtractTrackMidi}
+          arrangerPadSources={arrangerPadSources}
         />
       ) : subView === 'flow' ? (
         <SongFlowView

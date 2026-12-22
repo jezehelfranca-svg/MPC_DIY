@@ -4,3 +4,6 @@ export * from './apply';
 export * from './fixture';
 export * from './preview';
 export * from './flag';
+export * from './source';
+export * from './quartet';
+export * from './transcribe';

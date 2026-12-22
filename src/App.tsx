@@ -1,4 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import type { PadSourceOption as ArrangerPadSource } from './hooks/useArranger';
 import { Volume2 } from 'lucide-react';
 import { TransportBar } from './components/TransportBar';
 import { MobileBottomDock } from './components/MobileBottomDock';
@@ -1163,6 +1164,14 @@ export default function App() {
   }, [padBanks, selectedPadId]);
   const mutedPadCount = useMemo(() => countMutedPads(padBanks), [padBanks]);
   const allPadsFlat = useMemo(() => PAD_BANK_IDS.flatMap((b) => padBanks[b]), [padBanks]);
+  // AI Arranger pad sources. Buffers live outside React state, so derive a key each render
+  // and keep the list identity stable until that key changes.
+  const arrangerPadKey = JSON.stringify(
+    padBanks[activeBank]
+      .filter((p) => mpcAudio.getPadBuffer(p.id))
+      .map((p) => ({ id: p.id, name: p.name, startNorm: p.startNorm, endNorm: p.endNorm, reverse: p.reverse }))
+  );
+  const arrangerPadSources = useMemo<ArrangerPadSource[]>(() => JSON.parse(arrangerPadKey), [arrangerPadKey]);
 
   // ---- Pad FX (selective per-pad plugin insert) ----
   const [padFxScope, setPadFxScope] = useState<PadFxScope>('selected');
@@ -9480,6 +9489,7 @@ export default function App() {
                 onRedetectTakeTransients={handleRedetectTakeTransients}
                 onBounceTrackToChop={handleBounceTrackToChop}
                 onExtractTrackMidi={(trackId, takeId) => void handleExtractTrackMidi(trackId, takeId)}
+                arrangerPadSources={arrangerPadSources}
                 onUpdateTrackInstrument={(trackId, pluginId) => {
                   const seq = sequencesRef.current[activeSeqIndexRef.current];
                   if (!seq) return;

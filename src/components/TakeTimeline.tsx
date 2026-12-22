@@ -6,6 +6,7 @@
  * export clearly labeled Take WAV vs Plan WAV, and convert lossless whole-block
  * takes to linear Song blocks (or explain why partial-block takes stay in V2).
  */
+import type { PadSourceOption as ArrangerPadSource } from '../hooks/useArranger';
 import React, { useEffect, useState } from 'react';
 import {
   AlertCircle,
@@ -84,6 +85,8 @@ export interface TakeTimelineProps {
   onBounceTrackToChop?: (trackId: string) => void;
   /** Epic 4: extract MIDI from an audio track's take lane. */
   onExtractTrackMidi?: (trackId: string, takeId?: string) => void;
+  /** Pads with a loaded sample, offered to the AI Arranger as melody sources. */
+  arrangerPadSources?: ArrangerPadSource[];
 }
 
 const SPAN_BG: Record<PadAccentColor, string> = {
@@ -142,6 +145,7 @@ export const TakeTimeline: React.FC<TakeTimelineProps> = ({
   onRedetectTakeTransients,
   onBounceTrackToChop,
   onExtractTrackMidi,
+  arrangerPadSources,
 }) => {
   const activeTake = takes.find((t) => t.id === selectedTakeId) ?? takes[takes.length - 1] ?? null;
   const [nameDraft, setNameDraft] = useState(activeTake?.name ?? '');
@@ -217,6 +221,7 @@ export const TakeTimeline: React.FC<TakeTimelineProps> = ({
       />
       {isArrangerEnabled() && (
         <ArrangerPanel
+          padSources={arrangerPadSources}
           bpm={projectBpm}
           session={timelineSession}
           locked={isPlaying || isOverdubRecording || !!isAudioRecording}
