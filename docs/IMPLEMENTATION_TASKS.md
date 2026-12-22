@@ -102,3 +102,26 @@ Roadmap for adding multi-channel audio I/O, modular community FX plugins, multim
 ### Task 6.3 — Loop State Visuals & MIDI Controller Feedback (`src/components/MpcPadMatrix.tsx`, `src/hooks/useMidiInputs.ts`)
 - [x] Display live pad loop states on-screen (pulsing red/amber = armed or recording, solid cyan/green = playing loop, dim = stopped/loaded, flashing = queued) with a bar-progress indicator.
 - [x] Support optional MIDI output LED feedback so compatible pad controllers mirror recording, playing, and stopped loop states.
+
+## Epic 7: Sequentive-Inspired Polyrhythmic Generative Sequencer (Poly Seq)
+
+Engine in `src/engine/polyseq/` (types, player, driver, persist), UI in `src/components/PolySeqScreen.tsx`.
+
+### Task 7.1 — Per-Lane Drifting Length & Clock Rate
+- [x] Independent lane length (1–64 steps) and clock division per lane, so lanes phase in and out.
+- [x] Per-lane Mute, Solo, Collapse, drag-to-reorder, MIDI channel, and target (project synth, `sd:*` patch, drum pad).
+
+### Task 7.2 — Per-Step Musical Attributes & CC Lanes
+- [x] Note Grid editor with gate, velocity, probability, ratchets, glide, tie; loop N-of-M conditions; CC lanes (CC 7 and CC 74 drive volume/cutoff live, others stored for 7.6 export).
+
+### Task 7.3 — Scale Quantizing & Custom Scales
+- [ ] Not started.
+
+### Task 7.4 — Bounded Generative Evolution
+- [ ] Not started.
+
+### Task 7.5 — Live Snapshot Pattern Families & Background Editing
+- [ ] Not started.
+
+### Task 7.6 — MIDI Routing, Export & Learn (Later Phase)
+- [ ] Not started.
