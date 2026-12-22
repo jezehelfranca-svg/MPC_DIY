@@ -67,11 +67,17 @@ export function collectEvents(
   maxStepsPerLane = 256
 ): PolyEvent[] {
   const events: PolyEvent[] = [];
+  const known = Object.values(state.clocks).map((c) => c.time);
+  const frontier = known.length > 0 ? Math.max(state.startTime, Math.min(...known)) : undefined;
   const audible = new Set(audibleLanes(pattern.lanes).map((l) => l.id));
   pattern.lanes.forEach((lane, laneIndex) => {
     const stepSec = laneStepSec(pattern.bpm, lane.division);
     let clock = state.clocks[lane.id];
-    if (!clock) clock = state.clocks[lane.id] = { step: 0, time: state.startTime, loopCount: 0 };
+    if (!clock) {
+      // A lane added while playing joins at the scheduling frontier instead of replaying elapsed steps.
+      const time = frontier ?? state.startTime;
+      clock = state.clocks[lane.id] = { step: 0, time, loopCount: 0 };
+    }
     let guard = 0;
     while (clock.time < windowEnd && guard++ < maxStepsPerLane) {
       if (clock.step >= lane.length) clock.step = 0;

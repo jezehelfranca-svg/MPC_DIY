@@ -1211,6 +1211,7 @@ export default function App() {
   const polyPatternRef = useRef(polyPattern);
   polyPatternRef.current = polyPattern;
   const polyDriverRef = useRef<PolySeqDriver | null>(null);
+  const polyLastMidiRef = useRef<Map<string, number>>(new Map());
   const [polyPlaying, setPolyPlaying] = useState(false);
   const [polyPlayheads, setPolyPlayheads] = useState<Record<string, number>>({});
   const [pluginChains, setPluginChains] = useState<PluginChains>({});
@@ -1555,7 +1556,7 @@ export default function App() {
       else delete nextChains.pad;
       pluginChainsRef.current = nextChains;
       setPluginChains(nextChains);
-      if (project.polySeq) setPolyPattern(project.polySeq);
+      setPolyPattern(project.polySeq ?? createPattern({ name: 'Poly pattern', lanes: [] }));
       instrumentPluginStatesRef.current = { ...(project.instrumentPluginStates ?? {}) };
 
       // Apply saved state to reused plugin instances across master, pad, and tracks.
@@ -1719,6 +1720,7 @@ export default function App() {
     if (!ensureAudioReady() || !mpcAudio.ctx) return;
     const ctx = mpcAudio.ctx;
     void ctx.resume();
+    polyLastMidiRef.current.clear();
     const driver = new PolySeqDriver(() => polyPatternRef.current, {
       now: () => ctx.currentTime,
       onEvent: (e, cc) => {
@@ -1735,7 +1737,18 @@ export default function App() {
           const base = patchOverride ?? patchRef.current;
           patchOverride = { ...base, filter: { ...base.filter, frequency: 200 * Math.pow(2, (cc[74] / 127) * 6) } };
         }
-        mpcAudio.scheduleSynthNote(midiNumberToNoteName(e.midi), vel, e.time, e.durationSec, `poly:${e.laneId}`, undefined, patchOverride);
+        const prevMidi = polyLastMidiRef.current.get(e.laneId);
+        polyLastMidiRef.current.set(e.laneId, e.midi);
+        mpcAudio.scheduleSynthNote(
+          midiNumberToNoteName(e.midi),
+          vel,
+          e.time,
+          e.durationSec,
+          `poly:${e.laneId}`,
+          undefined,
+          patchOverride,
+          e.glide && prevMidi !== undefined && prevMidi !== e.midi ? midiNumberToNoteName(prevMidi) : undefined
+        );
       },
       onPlayhead: (laneId, step, time) => {
         window.setTimeout(() => setPolyPlayheads((p) => (p[laneId] === step ? p : { ...p, [laneId]: step })), Math.max(0, (time - ctx.currentTime) * 1000));
@@ -5583,6 +5596,9 @@ export default function App() {
       setAudioRecordingTrackId(null);
       mpcAudio.cancelTimelineAudioRecording();
     }
+    polyDriverRef.current?.stop();
+    setPolyPlaying(false);
+    setPolyPlayheads({});
     stopSequencer();
     stopChopFlip();
     lydianStateRef.current.latched = false;
@@ -6088,6 +6104,7 @@ export default function App() {
     }, AUTOSAVE_DEBOUNCE_MS);
   }, [
     buildProjectState,
+    polyPattern,
     restoreState,
     projectName,
     padBanks,

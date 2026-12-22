@@ -2996,7 +2996,9 @@ export class MpcAudioEngine {
     durationSec: number,
     voiceId?: string,
     destinationOverride?: AudioNode,
-    patchOverride?: SynthPatch
+    patchOverride?: SynthPatch,
+    /** Slide into this note from the given note (glide / portamento). */
+    glideFromNote?: string
   ): void {
     if (this.htmlAudioFallback || !this.ctx || this.ctx.state !== 'running') {
       this.triggerSynthNoteOn(noteName, velocity, voiceId);
@@ -3022,6 +3024,16 @@ export class MpcAudioEngine {
 
     const voice = this.buildSynthVoice(noteName, velocity, startAt, destinationOverride, patchOverride);
     if (!voice) return;
+    if (glideFromNote) {
+      const ratio = noteNameToFreq(glideFromNote) / noteNameToFreq(noteName);
+      const target = voice.baseFreq * semitonesToPlaybackRate(this.pitchBendSemitones);
+      const glideEnd = startAt + Math.min(0.12, Math.max(0.02, durationSec * 0.5));
+      for (const osc of voice.oscillators) {
+        osc.frequency.cancelScheduledValues(startAt);
+        osc.frequency.setValueAtTime(target * ratio, startAt);
+        osc.frequency.exponentialRampToValueAtTime(target, glideEnd);
+      }
+    }
     const scheduled: ScheduledSynthVoice = { ...voice, voiceId, startAt, endAt: Infinity };
     this.scheduledSynthVoices.add(scheduled);
     this.scheduledSynthByKey.set(key, scheduled);

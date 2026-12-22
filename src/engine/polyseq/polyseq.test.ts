@@ -108,3 +108,13 @@ test('persist round-trips and rejects junk', () => {
   assert.equal(sanitizePolyPattern('x'), undefined);
   assert.equal(sanitizePolyPattern({ lanes: [{ length: 500, steps: [{ midi: 9999 }] }] })!.lanes[0].length, 64);
 });
+
+test('lane added mid-play joins at the frontier without a backlog', () => {
+  const a = lane(4);
+  const p = createPattern({ bpm: 60, lanes: [a] });
+  const st = createPlayerState(0);
+  collectEvents(st, p, 10);
+  p.lanes = [a, createLane({ length: 1, steps: [on()] })];
+  const ev = collectEvents(st, p, 10.5).filter((e) => e.type === 'note' && e.laneId === p.lanes[1].id);
+  assert.ok(ev.length <= 3 && ev[0].time >= 9.9);
+});
