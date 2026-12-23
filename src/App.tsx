@@ -35,6 +35,7 @@ import { HarmonyLabScreen } from './components/HarmonyLabScreen';
 import { PolySeqScreen } from './components/PolySeqScreen';
 import { PolySeqDriver } from './engine/polyseq/driver';
 import { createLane, createPattern, createStep, type PolyPattern } from './engine/polyseq/types';
+import { captureSnapshot, createBank, editFamily, playFamily, updateEditPattern, type PolyBank } from './engine/polyseq/bank';
 import { PianoRollScreen } from './components/PianoRollScreen';
 import { LoopCirclesScreen } from './components/LoopCirclesScreen';
 import { CrteGranularScreen } from './components/CrteGranularScreen';
@@ -1199,17 +1200,24 @@ export default function App() {
   /** Monotonic token: only the latest `loadPadFxPlugin` call may apply its post-load state. */
   const padFxLoadTokenRef = useRef(0);
   // Multi-target plugin inserts (master, pad, track:<id>). The ref carries live plugin state captured for project save.
-  const [polyPattern, setPolyPattern] = useState<PolyPattern>(() =>
-    createPattern({
-      name: 'Poly pattern',
-      lanes: [
-        createLane({ name: 'Lane 1', length: 5, steps: [60, 63, 67, 70, 72].map((midi) => createStep({ on: true, midi })) }),
-        createLane({ name: 'Lane 2', length: 7, division: '1/8', steps: [48, 0, 51, 0, 55, 0, 53].map((midi) => createStep({ on: midi > 0, midi: midi || 48 })) }),
-      ],
-    })
+  const [polyBank, setPolyBank] = useState<PolyBank>(() =>
+    createBank(
+      createPattern({
+        name: 'Poly pattern',
+        lanes: [
+          createLane({ name: 'Lane 1', length: 5, steps: [60, 63, 67, 70, 72].map((midi) => createStep({ on: true, midi })) }),
+          createLane({ name: 'Lane 2', length: 7, division: '1/8', steps: [48, 0, 51, 0, 55, 0, 53].map((midi) => createStep({ on: midi > 0, midi: midi || 48 })) }),
+        ],
+      })
+    )
   );
-  const polyPatternRef = useRef(polyPattern);
-  polyPatternRef.current = polyPattern;
+  const polyBankRef = useRef(polyBank);
+  polyBankRef.current = polyBank;
+  const polyPattern: PolyPattern = editFamily(polyBank).pattern;
+  const setPolyPattern = useCallback(
+    (p: PolyPattern) => setPolyBank((b) => updateEditPattern(b, p)),
+    []
+  );
   const polyDriverRef = useRef<PolySeqDriver | null>(null);
   const polyLastMidiRef = useRef<Map<string, number>>(new Map());
   const [polyPlaying, setPolyPlaying] = useState(false);
@@ -1556,7 +1564,7 @@ export default function App() {
       else delete nextChains.pad;
       pluginChainsRef.current = nextChains;
       setPluginChains(nextChains);
-      setPolyPattern(project.polySeq ?? createPattern({ name: 'Poly pattern', lanes: [] }));
+      setPolyBank(project.polyBank ?? createBank(createPattern({ name: 'Poly pattern', lanes: [] })));
       instrumentPluginStatesRef.current = { ...(project.instrumentPluginStates ?? {}) };
 
       // Apply saved state to reused plugin instances across master, pad, and tracks.
@@ -1721,7 +1729,7 @@ export default function App() {
     const ctx = mpcAudio.ctx;
     void ctx.resume();
     polyLastMidiRef.current.clear();
-    const driver = new PolySeqDriver(() => polyPatternRef.current, {
+    const driver = new PolySeqDriver(() => playFamily(polyBankRef.current).pattern, {
       now: () => ctx.currentTime,
       onEvent: (e, cc) => {
         if (e.type !== 'note') return;
@@ -1760,6 +1768,17 @@ export default function App() {
   }, [ensureAudioReady, lookupPadById]);
 
   useEffect(() => () => polyDriverRef.current?.stop(), []);
+
+  // Switching the play target restarts the lanes from step 1 so the new family enters cleanly.
+  useEffect(() => {
+    polyDriverRef.current?.resetPhase();
+  }, [polyBank.playId]);
+
+  const capturePolySnapshot = useCallback(() => {
+    const b = polyBankRef.current;
+    const live = b.editId === b.playId && polyDriverRef.current?.running ? polyDriverRef.current.snapshotLanes() : null;
+    setPolyBank(captureSnapshot(b, b.editId, live ?? editFamily(b).pattern.lanes));
+  }, []);
 
   const openWamInstrumentGui = useCallback(
     (key: string, pluginId: string, title: string, dest: 'synth' | 'drum' | { trackId: string } = 'synth') => {
@@ -5725,7 +5744,7 @@ export default function App() {
       automationLanes: automationLanesRef.current.length > 0 ? automationLanesRef.current : undefined,
       submixMix: { ...submixMixRef.current },
       padFxScope: padFxScopeRef.current,
-      ...(polyPatternRef.current.lanes.length > 0 ? { polySeq: polyPatternRef.current } : {}),
+      polyBank: polyBankRef.current,
       ...(Object.keys(pluginChainsRef.current).length > 0 ? { pluginChains: { ...pluginChainsRef.current } } : {}),
       ...(Object.keys(instrumentPluginStatesRef.current).length > 0
         ? { instrumentPluginStates: { ...instrumentPluginStatesRef.current } }
@@ -6104,7 +6123,7 @@ export default function App() {
     }, AUTOSAVE_DEBOUNCE_MS);
   }, [
     buildProjectState,
-    polyPattern,
+    polyBank,
     restoreState,
     projectName,
     padBanks,
@@ -9762,6 +9781,9 @@ export default function App() {
               <PolySeqScreen
                 pattern={polyPattern}
                 onChange={setPolyPattern}
+                bank={polyBank}
+                onBankChange={setPolyBank}
+                onCapture={capturePolySnapshot}
                 isPlaying={polyPlaying}
                 onTogglePlay={togglePolyPlay}
                 playheads={polyPlayheads}

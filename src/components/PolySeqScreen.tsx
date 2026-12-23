@@ -22,6 +22,8 @@ import { anyEvolve } from '../engine/polyseq/evolve';
 import { isInKey } from '../engine/polyseq/scales';
 import { EvolvePanel, GenerativeToggle, ScalePanel } from './PolySeqEvolvePanel';
 import { keyOf, snapToPatternKey } from './polySeqUi';
+import { PolySeqFamilyBar } from './PolySeqFamilyBar';
+import type { PolyBank } from '../engine/polyseq/bank';
 
 export interface PolySeqTargetOption {
   kind: LaneTarget['kind'];
@@ -37,6 +39,10 @@ export interface PolySeqScreenProps {
   /** laneId -> step index currently playing */
   playheads: Record<string, number>;
   targetOptions: PolySeqTargetOption[];
+  /** Pattern families (7.5). The bar renders only when bank and onBankChange are given. */
+  bank?: PolyBank;
+  onBankChange?: (b: PolyBank) => void;
+  onCapture?: () => void;
 }
 
 const selectCls =
@@ -58,7 +64,7 @@ function toggleCls(active: boolean, color: string) {
   return `${btnCls} ${active ? color : ''}`;
 }
 
-export function PolySeqScreen({ pattern, onChange, isPlaying, onTogglePlay, playheads, targetOptions }: PolySeqScreenProps) {
+export function PolySeqScreen({ pattern, onChange, isPlaying, onTogglePlay, playheads, targetOptions, bank, onBankChange, onCapture }: PolySeqScreenProps) {
   const [selLaneId, setSelLaneId] = useState<string | null>(null);
   const [selStep, setSelStep] = useState(0);
   const [rangeShift, setRangeShift] = useState(0);
@@ -191,6 +197,8 @@ export function PolySeqScreen({ pattern, onChange, isPlaying, onTogglePlay, play
           <Plus size={13} /> Add lane
         </button>
       </div>
+
+      {bank && onBankChange && <PolySeqFamilyBar bank={bank} onBankChange={onBankChange} onCapture={onCapture} />}
 
       <ScalePanel pattern={pattern} onChange={onChange} />
 

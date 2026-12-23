@@ -28,8 +28,8 @@ import {
   type SongBlock,
 } from './sequencerLogic';
 import { isDrumInstrument, isMelodicInstrument } from './harmony/instruments';
-import { sanitizePolyPattern } from './polyseq/persist';
-import type { PolyPattern } from './polyseq/types';
+import { sanitizePolyBank } from './polyseq/persist';
+import type { PolyBank } from './polyseq/bank';
 import { restoreHarmonyRouting } from './harmony/sceneBridge';
 import { sanitizePatch, type SynthPatch } from './patchDesigner';
 import {
@@ -136,8 +136,8 @@ export interface MpcProjectV1 {
   padFxScope?: PadFxScope;
   /** Plugin insert chains (WAM slots), keyed 'master', 'pad', or 'track:<id>'. */
   pluginChains?: PluginChains;
-  /** Epic 7: Poly Seq polyrhythmic lane pattern. */
-  polySeq?: PolyPattern;
+  /** Epic 7: Poly Seq pattern families (A–Z) with snapshots. */
+  polyBank?: PolyBank;
   /** Saved state blobs for WAM 2.0 instrument plugins, keyed by slot target (e.g. 'seq:...:...', 'timeline:...', 'pianoroll:...'). */
   instrumentPluginStates?: Record<string, unknown>;
   /** Pad FX: the active plugin's id, bypass and parameter values (null = none loaded). */
@@ -198,7 +198,7 @@ export interface ProjectSnapshot {
   communityFxPlugins?: StoredCommunityFxPlugin[];
   /** Plugin insert chains (master, pad, tracks): WAM / built-in slots with saved plugin state. */
   pluginChains?: PluginChains;
-  polySeq?: PolyPattern;
+  polyBank?: PolyBank;
   /** Saved state blobs for WAM 2.0 instrument plugins. */
   instrumentPluginStates?: Record<string, unknown>;
 }
@@ -527,9 +527,11 @@ export function serializeProject(input: ProjectSnapshot, options: SerializeOptio
     const mix = sanitizeSubmixMix(input.submixMix);
     if (mix) doc.submixMix = mix;
   }
-  if (input.polySeq) {
-    const polySeq = sanitizePolyPattern(input.polySeq);
-    if (polySeq && polySeq.lanes.length > 0) doc.polySeq = polySeq;
+  if (input.polyBank) {
+    const polyBank = sanitizePolyBank(input.polyBank);
+    if (polyBank && (polyBank.families.length > 1 || polyBank.families.some((f) => f.pattern.lanes.length > 0 || f.snapshots.length > 0))) {
+      doc.polyBank = polyBank;
+    }
   }
   if (input.pluginChains) {
     const pluginChains = sanitizeChains(input.pluginChains);
@@ -1440,7 +1442,7 @@ export function deserializeProject(raw: unknown, options: DeserializeOptions = {
   const activePadFx = sanitizeMpcFxPluginState(raw.activePadFx);
   const communityFxPlugins = sanitizeStoredCommunityFxPlugins(raw.communityFxPlugins, warnings);
   const pluginChains = sanitizeChains(raw.pluginChains);
-  const polySeq = sanitizePolyPattern(raw.polySeq);
+  const polyBank = sanitizePolyBank(raw.polyBank, raw.polySeq);
   const instrumentPluginStates = sanitizeInstrumentPluginStates(raw.instrumentPluginStates);
   const resolvedVersion: 1 | 2 =
     version === 2 || flowArrangement || takes || timelineSession || (automationLanes && automationLanes.length > 0)
@@ -1473,7 +1475,7 @@ export function deserializeProject(raw: unknown, options: DeserializeOptions = {
       ...(activePadFx ? { activePadFx } : {}),
       ...(communityFxPlugins.length > 0 ? { communityFxPlugins } : {}),
       ...(Object.keys(pluginChains).length > 0 ? { pluginChains } : {}),
-      ...(polySeq && polySeq.lanes.length > 0 ? { polySeq } : {}),
+      ...(polyBank ? { polyBank } : {}),
       ...(Object.keys(instrumentPluginStates).length > 0 ? { instrumentPluginStates } : {}),
     },
   };
