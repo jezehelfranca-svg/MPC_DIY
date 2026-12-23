@@ -115,10 +115,10 @@ Engine in `src/engine/polyseq/` (types, player, driver, persist), UI in `src/com
 - [x] Note Grid editor with gate, velocity, probability, ratchets, glide, tie; loop N-of-M conditions; CC lanes (CC 7 and CC 74 drive volume/cutoff live, others stored for 7.6 export).
 
 ### Task 7.3 — Scale Quantizing & Custom Scales
-- [ ] Not started.
+- [x] 15 built-in scales plus user-defined custom scales stored with the pattern; every played pitch, evolved ones included, is quantized to the key (`polyseq/scales.ts`). Custom scales move under pattern families in 7.5.
 
 ### Task 7.4 — Bounded Generative Evolution
-- [ ] Not started.
+- [x] Per-lane min/max bounds and switches for pitch, octave, probability, velocity, gate, ratchets, glide and CC, applied each lane cycle with a seeded generator (`polyseq/evolve.ts`); evolved steps are a playback overlay, the written pattern is untouched. Global Generative Running/Frozen toggle.
 
 ### Task 7.5 — Live Snapshot Pattern Families & Background Editing
 - [ ] Not started.

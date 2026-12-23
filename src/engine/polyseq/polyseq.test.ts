@@ -118,3 +118,53 @@ test('lane added mid-play joins at the frontier without a backlog', () => {
   const ev = collectEvents(st, p, 10.5).filter((e) => e.type === 'note' && e.laneId === p.lanes[1].id);
   assert.ok(ev.length <= 3 && ev[0].time >= 9.9);
 });
+
+import { BUILTIN_SCALES, isInKey, quantizeMidi, sanitizeIntervals, stepInKey } from './scales';
+import { createEvolve, evolveLane } from './evolve';
+
+test('quantizer snaps to key, custom scales work, ties go down', () => {
+  const cMaj = { root: 0, scaleId: 'major' };
+  assert.equal(quantizeMidi(61, cMaj), 60); // C# between C and D: tie goes down
+  assert.equal(quantizeMidi(66, cMaj), 65);
+  const custom = [{ id: 'x', name: 'X', intervals: sanitizeIntervals([0, 4, 7, 15, -1]) }];
+  assert.deepEqual(custom[0].intervals, [0, 3, 4, 7, 11]);
+  assert.ok(isInKey(64, { root: 0, scaleId: 'x' }, custom));
+  assert.equal(stepInKey(60, 2, cMaj), 64);
+  assert.equal(stepInKey(60, -1, cMaj), 59);
+  assert.ok(BUILTIN_SCALES.every((s) => s.intervals[0] === 0));
+});
+
+test('evolution stays inside bounds and key, is deterministic, and freezes', () => {
+  const key = { root: 0, scaleId: 'pentatonic-minor' };
+  const l = createLane({
+    length: 8,
+    steps: Array.from({ length: 8 }, (_, i) => on({ midi: 60 + i })),
+    evolve: createEvolve({
+      enabled: { pitch: true, octave: true, velocity: true, probability: true, gate: true, ratchets: true, glide: true, cc: false },
+      bounds: { pitch: { min: 55, max: 72 }, velocity: { min: 0.5, max: 0.7 }, ratchets: { min: 1, max: 2 } } as never,
+      amount: 1,
+    }),
+  });
+  const p = createPattern({ bpm: 240, seed: 3, key, lanes: [l] });
+  const run = () => {
+    const st = createPlayerState(0);
+    return collectEvents(st, p, 0.0625 * 8 * 40 + 0.001).filter((e) => e.type === 'note') as Extract<ReturnType<typeof collectEvents>[number], { type: 'note' }>[];
+  };
+  const a = run();
+  assert.deepEqual(a.map((e) => e.midi), run().map((e) => e.midi));
+  for (const e of a) {
+    assert.ok(isInKey(e.midi, key));
+    assert.ok(e.midi >= 55 && e.midi <= 72, `midi ${e.midi}`);
+    assert.ok(e.velocity >= 0.5 - 1e-9 && e.velocity <= 0.7 + 1e-9 || e.time < 0.0625 * 8);
+  }
+  assert.ok(new Set(a.map((e) => e.midi)).size > 3);
+  // frozen: generative=false keeps the written (quantized) pattern forever
+  const frozen = { ...p, generative: false };
+  const st = createPlayerState(0);
+  const f = collectEvents(st, frozen, 0.0625 * 8 * 10).filter((e) => e.type === 'note') as { midi: number; step: number }[];
+  const first = f.filter((e) => e.step === 2).map((e) => e.midi);
+  assert.ok(first.length > 3 && new Set(first).size === 1);
+  // direct call
+  const out = evolveLane(l, { steps: l.steps, cc: [] }, l.evolve!, key, [], 1, 0, 1);
+  assert.equal(out.steps.length, 8);
+});

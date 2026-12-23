@@ -1,9 +1,29 @@
+import { createEvolve, EVOLVE_PARAMS, sanitizeBounds, type LaneEvolve } from './evolve';
+import { BUILTIN_SCALES, sanitizeIntervals, type ScaleDef } from './scales';
 import { createLane, createPattern, createStep, polyId, LANE_DIVISIONS, type PolyLane, type PolyPattern, type PolyStep } from './types';
 
 function isObj(v: unknown): v is Record<string, unknown> {
   return typeof v === 'object' && v !== null && !Array.isArray(v);
 }
 const num = (v: unknown, d: number) => (typeof v === 'number' && Number.isFinite(v) ? v : d);
+
+function sanitizeEvolve(raw: unknown): LaneEvolve | undefined {
+  if (!isObj(raw)) return undefined;
+  const base = createEvolve();
+  const enabled = { ...base.enabled };
+  const rawEn = isObj(raw.enabled) ? raw.enabled : {};
+  for (const p of EVOLVE_PARAMS) enabled[p] = rawEn[p] === true;
+  const range: Record<string, [number, number]> = {
+    pitch: [0, 127], octave: [-4, 4], probability: [0, 1], velocity: [0.01, 1], gate: [0.05, 8], ratchets: [1, 8], cc: [0, 127],
+  };
+  const bounds = { ...base.bounds };
+  const rawB = isObj(raw.bounds) ? raw.bounds : {};
+  for (const k of Object.keys(range) as (keyof typeof bounds)[]) {
+    const b = rawB[k];
+    if (isObj(b)) bounds[k] = sanitizeBounds({ min: num(b.min, bounds[k].min), max: num(b.max, bounds[k].max) }, range[k][0], range[k][1]);
+  }
+  return createEvolve({ enabled, bounds, amount: num(raw.amount, 0.3) });
+}
 
 /** Rebuild a PolyPattern from untrusted saved JSON; returns undefined when nothing usable is there. */
 export function sanitizePolyPattern(raw: unknown): PolyPattern | undefined {
@@ -51,14 +71,28 @@ export function sanitizePolyPattern(raw: unknown): PolyPattern | undefined {
         collapsed: l.collapsed === true,
         steps,
         ccLanes,
+        ...(sanitizeEvolve(l.evolve) ? { evolve: sanitizeEvolve(l.evolve) } : {}),
       })
     );
   }
+  const customScales: ScaleDef[] = Array.isArray(raw.customScales)
+    ? raw.customScales.slice(0, 32).filter(isObj).map((c, i) => ({
+        id: typeof c.id === 'string' ? c.id.slice(0, 64) : `custom-${i}`,
+        name: typeof c.name === 'string' ? c.name.slice(0, 40) : 'Custom',
+        intervals: sanitizeIntervals(c.intervals),
+      }))
+    : [];
+  const rawKey = isObj(raw.key) ? raw.key : undefined;
+  const scaleId = rawKey && typeof rawKey.scaleId === 'string' ? rawKey.scaleId : 'chromatic';
+  const knownScale = BUILTIN_SCALES.some((b) => b.id === scaleId) || customScales.some((c) => c.id === scaleId);
   return createPattern({
     id: typeof raw.id === 'string' ? raw.id.slice(0, 64) : undefined,
     name: typeof raw.name === 'string' ? raw.name.slice(0, 60) : undefined,
     bpm: num(raw.bpm, 100),
     seed: num(raw.seed, 1),
     lanes,
+    ...(rawKey ? { key: { root: ((Math.round(num(rawKey.root, 0)) % 12) + 12) % 12, scaleId: knownScale ? scaleId : 'chromatic' } } : {}),
+    ...(customScales.length > 0 ? { customScales } : {}),
+    ...(raw.generative === false ? { generative: false } : {}),
   });
 }

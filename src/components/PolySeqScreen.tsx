@@ -18,6 +18,10 @@ import {
   type PolyPattern,
   type PolyStep,
 } from '../engine/polyseq/types';
+import { anyEvolve } from '../engine/polyseq/evolve';
+import { isInKey } from '../engine/polyseq/scales';
+import { EvolvePanel, GenerativeToggle, ScalePanel } from './PolySeqEvolvePanel';
+import { keyOf, snapToPatternKey } from './polySeqUi';
 
 export interface PolySeqTargetOption {
   kind: LaneTarget['kind'];
@@ -182,10 +186,13 @@ export function PolySeqScreen({ pattern, onChange, isPlaying, onTogglePlay, play
         >
           <Dices size={13} /> Re-roll
         </button>
+        <GenerativeToggle pattern={pattern} onChange={onChange} />
         <button type="button" aria-label="Add lane" data-testid="polyseq-add-lane" onClick={addLane} className={btnCls}>
           <Plus size={13} /> Add lane
         </button>
       </div>
+
+      <ScalePanel pattern={pattern} onChange={onChange} />
 
       {/* Lane list */}
       <div className="flex flex-col gap-2" role="list" aria-label="Lanes">
@@ -323,6 +330,14 @@ export function PolySeqScreen({ pattern, onChange, isPlaying, onTogglePlay, play
                     </label>
                   </>
                 )}
+                {anyEvolve(lane.evolve) && (
+                  <span
+                    aria-label={`Evolving ${lane.name}`}
+                    className="px-1.5 py-0.5 rounded border border-emerald-500/60 bg-emerald-500/10 text-[10px] text-emerald-200"
+                  >
+                    Evolve
+                  </span>
+                )}
                 <button
                   type="button"
                   aria-label={`Mute ${lane.name}`}
@@ -399,16 +414,18 @@ export function PolySeqScreen({ pattern, onChange, isPlaying, onTogglePlay, play
                   {selLane.steps.map((s, i) => {
                     const active = s.on && s.midi === m;
                     const playing = playheads[selLane.id] === i;
+                    const outOfKey = !isInKey(m, keyOf(pattern), pattern.customScales ?? []);
                     return (
                       <button
                         key={i}
                         type="button"
                         aria-label={`Step ${i + 1} ${noteName(m)}${active ? ' on' : ''}`}
+                        data-out-of-key={outOfKey || undefined}
                         aria-pressed={active}
                         onClick={() => {
                           setSelStep(i);
                           if (active) updateStep(selLane, i, { on: false });
-                          else updateStep(selLane, i, { on: true, midi: m });
+                          else updateStep(selLane, i, { on: true, midi: snapToPatternKey(pattern, m) });
                         }}
                         style={{ width: CELL, ...(active ? { opacity: 0.3 + 0.7 * s.velocity } : {}) }}
                         className={`shrink-0 border-b border-r border-[#222836] ${
@@ -418,7 +435,9 @@ export function PolySeqScreen({ pattern, onChange, isPlaying, onTogglePlay, play
                               ? 'bg-white/15'
                               : i === stepIdx
                                 ? 'bg-sky-500/10'
-                                : isBlack(m)
+                                : outOfKey
+                                  ? 'bg-[#07080b]'
+                                  : isBlack(m)
                                   ? 'bg-[#0b0d12]'
                                   : i % 4 === 0
                                     ? 'bg-[#141824]'
@@ -482,7 +501,7 @@ export function PolySeqScreen({ pattern, onChange, isPlaying, onTogglePlay, play
                 max={127}
                 value={step.midi}
                 aria-label="Step MIDI note"
-                onChange={(e) => updateStep(selLane, stepIdx, { midi: Number(e.target.value) })}
+                onChange={(e) => updateStep(selLane, stepIdx, { midi: snapToPatternKey(pattern, Number(e.target.value)) })}
                 className={`${selectCls} w-14`}
               />
               <span className="font-mono">{noteName(step.midi)}</span>
@@ -607,6 +626,8 @@ export function PolySeqScreen({ pattern, onChange, isPlaying, onTogglePlay, play
           </div>
         </section>
       )}
+
+      {selLane && <EvolvePanel pattern={pattern} lane={selLane} onChange={onChange} />}
 
       {/* CC lanes */}
       {selLane && (

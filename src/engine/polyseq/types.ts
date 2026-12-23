@@ -2,6 +2,9 @@
  * Poly Seq (Epic 7): rule-based polyrhythmic step lanes. No AI, everything is deterministic
  * given the pattern and its seed. Pure data and helpers so the engine is unit-testable.
  */
+import type { LaneEvolve } from './evolve';
+import type { ScaleDef, ScaleKey } from './scales';
+
 export const MIN_LANE_STEPS = 1;
 export const MAX_LANE_STEPS = 64;
 
@@ -73,6 +76,8 @@ export interface PolyLane {
   collapsed: boolean;
   steps: PolyStep[];
   ccLanes: CcLane[];
+  /** Bounded auto-evolution settings (7.4). */
+  evolve?: LaneEvolve;
 }
 
 export interface PolyPattern {
@@ -82,6 +87,12 @@ export interface PolyPattern {
   /** Seed for probability rolls, so a take is repeatable. */
   seed: number;
   lanes: PolyLane[];
+  /** Key and scale every pitch (including evolved ones) is quantized to. Default: chromatic. */
+  key?: ScaleKey;
+  /** User-defined scales, stored with the pattern. */
+  customScales?: ScaleDef[];
+  /** Master switch: false freezes lane evolution without stopping playback. Default true. */
+  generative?: boolean;
 }
 
 export function clampInt(v: number, lo: number, hi: number): number {
@@ -145,6 +156,7 @@ export function createLane(partial: Partial<PolyLane> = {}): PolyLane {
     collapsed: !!partial.collapsed,
     steps: [],
     ccLanes: [],
+    ...(partial.evolve ? { evolve: partial.evolve } : {}),
   };
   lane.steps = fitSteps(partial.steps ?? [], length);
   lane.ccLanes = (partial.ccLanes ?? []).map((c) => ({ ...c, values: fitCc(c.values, length) }));
@@ -183,6 +195,9 @@ export function createPattern(partial: Partial<PolyPattern> = {}): PolyPattern {
     bpm: clamp(partial.bpm ?? 100, 30, 300),
     seed: (partial.seed ?? 1) >>> 0,
     lanes: partial.lanes ?? [],
+    ...(partial.key ? { key: partial.key } : {}),
+    ...(partial.customScales ? { customScales: partial.customScales } : {}),
+    ...(partial.generative === false ? { generative: false } : {}),
   };
 }
 
