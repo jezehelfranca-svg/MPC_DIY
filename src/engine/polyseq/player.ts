@@ -1,4 +1,7 @@
-import { audibleLanes, laneStepSec, type PolyLane, type PolyPattern } from './types';
+import { anyEvolve, evolveLane } from './evolve';
+import { rollChance } from './rng';
+import { DEFAULT_KEY, quantizeMidi } from './scales';
+import { audibleLanes, laneStepSec, type PolyLane, type PolyPattern, type PolyStep } from './types';
 
 export type PolyEvent =
   | {
@@ -23,31 +26,33 @@ export interface LaneClock {
   /** How many times the lane has wrapped; drives loop N-of-M conditions. */
   loopCount: number;
 }
+export { rollChance };
+
+/** Evolved copy of a lane's steps and CC values, rebuilt whenever the written lane is edited. */
+export interface EvolvedLane {
+  baseSteps: PolyStep[];
+  baseCc: PolyLane['ccLanes'];
+  steps: PolyStep[];
+  cc: (number | null)[][];
+}
+
 export interface PlayerState {
   clocks: Record<string, LaneClock>;
+  evolved: Record<string, EvolvedLane>;
   startTime: number;
 }
 
 export function createPlayerState(startTime: number): PlayerState {
-  return { clocks: {}, startTime };
-}
-
-/** Deterministic 0..1 roll for (seed, lane, absolute step), so probability repeats per take. */
-export function rollChance(seed: number, laneIndex: number, absStep: number): number {
-  let t = (seed ^ Math.imul(laneIndex + 1, 0x9e3779b1) ^ Math.imul(absStep + 1, 0x85ebca6b)) >>> 0;
-  t = (t + 0x6d2b79f5) >>> 0;
-  t = Math.imul(t ^ (t >>> 15), t | 1);
-  t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
-  return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  return { clocks: {}, evolved: {}, startTime };
 }
 
 /** Length in lane steps a note sounds: its gate, plus every directly following tie step. */
-function noteSteps(lane: PolyLane, i: number): number {
-  const s = lane.steps[i];
+function noteSteps(lane: PolyLane, steps: PolyStep[], i: number): number {
+  const s = steps[i];
   let total = s.gate;
   let k = 1;
   while (k < lane.length) {
-    const nxt = lane.steps[(i + k) % lane.length];
+    const nxt = steps[(i + k) % lane.length];
     if (!nxt.tie) break;
     total = k + nxt.gate;
     k += 1;
@@ -78,23 +83,42 @@ export function collectEvents(
       const time = frontier ?? state.startTime;
       clock = state.clocks[lane.id] = { step: 0, time, loopCount: 0 };
     }
+    const key = pattern.key ?? DEFAULT_KEY;
+    const custom = pattern.customScales ?? [];
+    const evolving = anyEvolve(lane.evolve);
+    let ov: EvolvedLane | undefined;
+    if (evolving) {
+      ov = state.evolved[lane.id];
+      if (!ov || ov.baseSteps !== lane.steps || ov.baseCc !== lane.ccLanes) {
+        ov = state.evolved[lane.id] = {
+          baseSteps: lane.steps,
+          baseCc: lane.ccLanes,
+          steps: lane.steps,
+          cc: lane.ccLanes.map((c) => c.values),
+        };
+      }
+    } else if (state.evolved[lane.id]) {
+      delete state.evolved[lane.id];
+    }
     let guard = 0;
     while (clock.time < windowEnd && guard++ < maxStepsPerLane) {
       if (clock.step >= lane.length) clock.step = 0;
       const idx = clock.step;
-      const s = lane.steps[idx];
+      const steps = ov ? ov.steps : lane.steps;
+      const s = steps[idx];
       const abs = clock.loopCount * lane.length + idx;
       if (audible.has(lane.id) && s) {
-        for (const cc of lane.ccLanes) {
-          const v = cc.values[idx];
+        for (let ci = 0; ci < lane.ccLanes.length; ci++) {
+          const cc = lane.ccLanes[ci];
+          const v = (ov ? ov.cc[ci] : cc.values)?.[idx];
           if (v != null) {
             events.push({ type: 'cc', laneId: lane.id, time: clock.time, cc: cc.cc, value: v, channel: lane.midiChannel, step: idx });
           }
         }
-        const prevTied = s.tie && lane.steps[(idx - 1 + lane.length) % lane.length]?.on;
+        const prevTied = s.tie && steps[(idx - 1 + lane.length) % lane.length]?.on;
         const loopOk = !s.loop || clock.loopCount % s.loop.m === s.loop.n - 1;
         if (s.on && !prevTied && loopOk && rollChance(pattern.seed, laneIndex, abs) < s.probability) {
-          const total = noteSteps(lane, idx) * stepSec;
+          const total = noteSteps(lane, steps, idx) * stepSec;
           const hits = s.ratchets;
           const hitSec = stepSec / hits;
           for (let r = 0; r < hits; r++) {
@@ -102,7 +126,7 @@ export function collectEvents(
               type: 'note',
               laneId: lane.id,
               time: clock.time + r * hitSec,
-              midi: s.midi,
+              midi: quantizeMidi(s.midi, key, custom),
               velocity: s.velocity,
               durationSec: hits > 1 ? Math.min(hitSec * s.gate, hitSec) : total,
               glide: s.glide && r === 0,
@@ -118,6 +142,11 @@ export function collectEvents(
       if (clock.step >= lane.length) {
         clock.step = 0;
         clock.loopCount += 1;
+        if (ov && lane.evolve && pattern.generative !== false) {
+          const next = evolveLane(lane, ov, lane.evolve, key, custom, pattern.seed, laneIndex, clock.loopCount);
+          ov.steps = next.steps;
+          ov.cc = next.cc;
+        }
       }
     }
   });
