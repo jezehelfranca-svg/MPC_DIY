@@ -32,6 +32,9 @@ import {
 } from './engine/plugins/pluginSlots';
 import { mapKnobToParamList } from './engine/plugins/knobMapping';
 import { HarmonyLabScreen } from './components/HarmonyLabScreen';
+import { PolySeqScreen } from './components/PolySeqScreen';
+import { PolySeqDriver } from './engine/polyseq/driver';
+import { createLane, createPattern, createStep, type PolyPattern } from './engine/polyseq/types';
 import { PianoRollScreen } from './components/PianoRollScreen';
 import { LoopCirclesScreen } from './components/LoopCirclesScreen';
 import { CrteGranularScreen } from './components/CrteGranularScreen';
@@ -546,7 +549,7 @@ function isTextEntryTarget(el: Element | null): boolean {
   return false;
 }
 
-type ActiveScreen = 'sampler' | 'chop' | 'sequencer' | 'pianoroll' | 'synth' | 'torus' | 'mixer' | 'harmony' | 'loops' | 'crte';
+type ActiveScreen = 'sampler' | 'chop' | 'sequencer' | 'pianoroll' | 'synth' | 'torus' | 'mixer' | 'harmony' | 'loops' | 'crte' | 'polyseq';
 
 /** Alt+1..9, in tab order. */
 const SCREEN_HOTKEY_ORDER: readonly ActiveScreen[] = [
@@ -1196,6 +1199,21 @@ export default function App() {
   /** Monotonic token: only the latest `loadPadFxPlugin` call may apply its post-load state. */
   const padFxLoadTokenRef = useRef(0);
   // Multi-target plugin inserts (master, pad, track:<id>). The ref carries live plugin state captured for project save.
+  const [polyPattern, setPolyPattern] = useState<PolyPattern>(() =>
+    createPattern({
+      name: 'Poly pattern',
+      lanes: [
+        createLane({ name: 'Lane 1', length: 5, steps: [60, 63, 67, 70, 72].map((midi) => createStep({ on: true, midi })) }),
+        createLane({ name: 'Lane 2', length: 7, division: '1/8', steps: [48, 0, 51, 0, 55, 0, 53].map((midi) => createStep({ on: midi > 0, midi: midi || 48 })) }),
+      ],
+    })
+  );
+  const polyPatternRef = useRef(polyPattern);
+  polyPatternRef.current = polyPattern;
+  const polyDriverRef = useRef<PolySeqDriver | null>(null);
+  const polyLastMidiRef = useRef<Map<string, number>>(new Map());
+  const [polyPlaying, setPolyPlaying] = useState(false);
+  const [polyPlayheads, setPolyPlayheads] = useState<Record<string, number>>({});
   const [pluginChains, setPluginChains] = useState<PluginChains>({});
   const pluginChainsRef = useRef<PluginChains>(pluginChains);
   const [insertsPanelOpen, setInsertsPanelOpen] = useState(false);
@@ -1538,6 +1556,7 @@ export default function App() {
       else delete nextChains.pad;
       pluginChainsRef.current = nextChains;
       setPluginChains(nextChains);
+      setPolyPattern(project.polySeq ?? createPattern({ name: 'Poly pattern', lanes: [] }));
       instrumentPluginStatesRef.current = { ...(project.instrumentPluginStates ?? {}) };
 
       // Apply saved state to reused plugin instances across master, pad, and tracks.
@@ -1680,6 +1699,67 @@ export default function App() {
     }
     return ok;
   }, [findPadById]);
+
+  const polyTargetOptions = useMemo(
+    () => [
+      { kind: 'synth' as const, label: 'Project synth' },
+      ...quickPatchSlots.map((q) => ({ kind: 'patch' as const, id: q.catalogId, label: `Patch: ${q.label}` })),
+      ...Array.from({ length: 16 }, (_, i) => ({ kind: 'drum' as const, id: `A${String(i + 1).padStart(2, '0')}`, label: `Pad A${String(i + 1).padStart(2, '0')}` })),
+    ],
+    [quickPatchSlots]
+  );
+
+  const togglePolyPlay = useCallback(() => {
+    if (polyDriverRef.current?.running) {
+      polyDriverRef.current.stop();
+      mpcAudio.cancelScheduledNotes();
+      setPolyPlaying(false);
+      setPolyPlayheads({});
+      return;
+    }
+    if (!ensureAudioReady() || !mpcAudio.ctx) return;
+    const ctx = mpcAudio.ctx;
+    void ctx.resume();
+    polyLastMidiRef.current.clear();
+    const driver = new PolySeqDriver(() => polyPatternRef.current, {
+      now: () => ctx.currentTime,
+      onEvent: (e, cc) => {
+        if (e.type !== 'note') return;
+        const vel = Math.min(1, e.velocity * (cc[7] != null ? cc[7] / 127 : 1));
+        if (e.target.kind === 'drum') {
+          const pad = e.target.id ? lookupPadById(e.target.id) : undefined;
+          if (pad) mpcAudio.triggerPad(pad, vel, { when: e.time, padLookup: lookupPadById });
+          return;
+        }
+        let patchOverride;
+        if (e.target.kind === 'patch' && e.target.id) patchOverride = getSoundDesignPatchById(e.target.id);
+        if (cc[74] != null) {
+          const base = patchOverride ?? patchRef.current;
+          patchOverride = { ...base, filter: { ...base.filter, frequency: 200 * Math.pow(2, (cc[74] / 127) * 6) } };
+        }
+        const prevMidi = polyLastMidiRef.current.get(e.laneId);
+        polyLastMidiRef.current.set(e.laneId, e.midi);
+        mpcAudio.scheduleSynthNote(
+          midiNumberToNoteName(e.midi),
+          vel,
+          e.time,
+          e.durationSec,
+          `poly:${e.laneId}`,
+          undefined,
+          patchOverride,
+          e.glide && prevMidi !== undefined && prevMidi !== e.midi ? midiNumberToNoteName(prevMidi) : undefined
+        );
+      },
+      onPlayhead: (laneId, step, time) => {
+        window.setTimeout(() => setPolyPlayheads((p) => (p[laneId] === step ? p : { ...p, [laneId]: step })), Math.max(0, (time - ctx.currentTime) * 1000));
+      },
+    });
+    polyDriverRef.current = driver;
+    driver.start();
+    setPolyPlaying(true);
+  }, [ensureAudioReady, lookupPadById]);
+
+  useEffect(() => () => polyDriverRef.current?.stop(), []);
 
   const openWamInstrumentGui = useCallback(
     (key: string, pluginId: string, title: string, dest: 'synth' | 'drum' | { trackId: string } = 'synth') => {
@@ -5516,6 +5596,9 @@ export default function App() {
       setAudioRecordingTrackId(null);
       mpcAudio.cancelTimelineAudioRecording();
     }
+    polyDriverRef.current?.stop();
+    setPolyPlaying(false);
+    setPolyPlayheads({});
     stopSequencer();
     stopChopFlip();
     lydianStateRef.current.latched = false;
@@ -5642,6 +5725,7 @@ export default function App() {
       automationLanes: automationLanesRef.current.length > 0 ? automationLanesRef.current : undefined,
       submixMix: { ...submixMixRef.current },
       padFxScope: padFxScopeRef.current,
+      ...(polyPatternRef.current.lanes.length > 0 ? { polySeq: polyPatternRef.current } : {}),
       ...(Object.keys(pluginChainsRef.current).length > 0 ? { pluginChains: { ...pluginChainsRef.current } } : {}),
       ...(Object.keys(instrumentPluginStatesRef.current).length > 0
         ? { instrumentPluginStates: { ...instrumentPluginStatesRef.current } }
@@ -6020,6 +6104,7 @@ export default function App() {
     }, AUTOSAVE_DEBOUNCE_MS);
   }, [
     buildProjectState,
+    polyPattern,
     restoreState,
     projectName,
     padBanks,
@@ -8627,6 +8712,7 @@ export default function App() {
     { id: 'harmony', label: 'Harmony Lab' },
     { id: 'loops', label: 'Loop Circles' },
     { id: 'crte', label: 'CRTE Granular' },
+    { id: 'polyseq', label: 'Poly Seq' },
   ];
 
   return (
@@ -9669,6 +9755,17 @@ export default function App() {
                 onClearAllCircles={circleLooper.clearAllCircles}
                 onSendCircleToPad={handleSendCircleToPad}
                 targetPadLabel={selectedPadId}
+              />
+            )}
+
+            {activeScreen === 'polyseq' && (
+              <PolySeqScreen
+                pattern={polyPattern}
+                onChange={setPolyPattern}
+                isPlaying={polyPlaying}
+                onTogglePlay={togglePolyPlay}
+                playheads={polyPlayheads}
+                targetOptions={polyTargetOptions}
               />
             )}
 

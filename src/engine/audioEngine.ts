@@ -2271,39 +2271,41 @@ export class MpcAudioEngine {
     noteName: string,
     velocity: number,
     now: number,
-    destinationOverride?: AudioNode
+    destinationOverride?: AudioNode,
+    patchOverride?: SynthPatch
   ): ActiveSynthVoice | null {
+    const patch = patchOverride ?? this.patch;
     const destBus = destinationOverride ?? this.synthBus;
     if (!this.ctx || !destBus) return null;
     const baseFreq = noteNameToFreq(noteName);
     const bentFreq = baseFreq * semitonesToPlaybackRate(this.pitchBendSemitones);
-    const oscType = this.patch.oscillator.type;
+    const oscType = patch.oscillator.type;
     const isFat = oscType.startsWith('fat');
     const baseWave = (isFat ? oscType.replace('fat', '') : oscType) as OscillatorType;
-    const spread = this.patch.oscillator.spread || 18;
+    const spread = patch.oscillator.spread || 18;
     const detunes = isFat ? [-spread, 0, spread] : [0];
 
     const filter = this.ctx.createBiquadFilter();
-    filter.type = this.patch.filter.type;
-    filter.Q.setValueAtTime(this.patch.filter.Q, now);
+    filter.type = patch.filter.type;
+    filter.Q.setValueAtTime(patch.filter.Q, now);
 
-    const baseCutoff = Math.max(80, Math.min(16000, this.patch.filter.frequency));
-    const peakCutoff = Math.min(18000, baseCutoff * Math.pow(2, this.patch.filter.envOctaves || 1.5));
+    const baseCutoff = Math.max(80, Math.min(16000, patch.filter.frequency));
+    const peakCutoff = Math.min(18000, baseCutoff * Math.pow(2, patch.filter.envOctaves || 1.5));
     filter.frequency.setValueAtTime(baseCutoff, now);
     filter.frequency.exponentialRampToValueAtTime(
       Math.max(baseCutoff + 1, peakCutoff),
-      now + Math.max(0.005, this.patch.filter.envAttack)
+      now + Math.max(0.005, patch.filter.envAttack)
     );
     filter.frequency.exponentialRampToValueAtTime(
       baseCutoff,
-      now + Math.max(0.01, this.patch.filter.envAttack) + Math.max(0.02, this.patch.filter.envDecay)
+      now + Math.max(0.01, patch.filter.envAttack) + Math.max(0.02, patch.filter.envDecay)
     );
 
     const ampGain = this.ctx.createGain();
     const peakGain = (0.42 * velocity) / Math.sqrt(detunes.length);
-    const sustainGain = Math.max(0.0005, peakGain * Math.max(0.05, this.patch.envelope.sustain));
-    const attack = Math.max(0.005, this.patch.envelope.attack);
-    const decay = Math.max(0.02, this.patch.envelope.decay);
+    const sustainGain = Math.max(0.0005, peakGain * Math.max(0.05, patch.envelope.sustain));
+    const attack = Math.max(0.005, patch.envelope.attack);
+    const decay = Math.max(0.02, patch.envelope.decay);
 
     ampGain.gain.setValueAtTime(0.0001, now);
     ampGain.gain.linearRampToValueAtTime(peakGain, now + attack);
@@ -2993,7 +2995,10 @@ export class MpcAudioEngine {
     when: number,
     durationSec: number,
     voiceId?: string,
-    destinationOverride?: AudioNode
+    destinationOverride?: AudioNode,
+    patchOverride?: SynthPatch,
+    /** Slide into this note from the given note (glide / portamento). */
+    glideFromNote?: string
   ): void {
     if (this.htmlAudioFallback || !this.ctx || this.ctx.state !== 'running') {
       this.triggerSynthNoteOn(noteName, velocity, voiceId);
@@ -3017,8 +3022,18 @@ export class MpcAudioEngine {
         .forEach((v) => this.endScheduledVoice(v, startAt, 0.02));
     }
 
-    const voice = this.buildSynthVoice(noteName, velocity, startAt, destinationOverride);
+    const voice = this.buildSynthVoice(noteName, velocity, startAt, destinationOverride, patchOverride);
     if (!voice) return;
+    if (glideFromNote) {
+      const ratio = noteNameToFreq(glideFromNote) / noteNameToFreq(noteName);
+      const target = voice.baseFreq * semitonesToPlaybackRate(this.pitchBendSemitones);
+      const glideEnd = startAt + Math.min(0.12, Math.max(0.02, durationSec * 0.5));
+      for (const osc of voice.oscillators) {
+        osc.frequency.cancelScheduledValues(startAt);
+        osc.frequency.setValueAtTime(target * ratio, startAt);
+        osc.frequency.exponentialRampToValueAtTime(target, glideEnd);
+      }
+    }
     const scheduled: ScheduledSynthVoice = { ...voice, voiceId, startAt, endAt: Infinity };
     this.scheduledSynthVoices.add(scheduled);
     this.scheduledSynthByKey.set(key, scheduled);
@@ -3030,7 +3045,7 @@ export class MpcAudioEngine {
         voice.ampGain.disconnect();
       } catch (_) {}
     };
-    const releaseSec = Math.max(0.04, this.patch.envelope.release);
+    const releaseSec = Math.max(0.04, (patchOverride ?? this.patch).envelope.release);
     this.endScheduledVoice(scheduled, startAt + Math.max(0.02, durationSec), releaseSec);
   }
 
