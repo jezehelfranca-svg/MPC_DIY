@@ -121,7 +121,7 @@ Engine in `src/engine/polyseq/` (types, player, driver, persist), UI in `src/com
 - [x] Per-lane min/max bounds and switches for pitch, octave, probability, velocity, gate, ratchets, glide and CC, applied each lane cycle with a seeded generator (`polyseq/evolve.ts`); evolved steps are a playback overlay, the written pattern is untouched. Global Generative Running/Frozen toggle.
 
 ### Task 7.5 — Live Snapshot Pattern Families & Background Editing
-- [ ] Not started.
+- [x] Pattern families A–Z, each with its own key, scale and custom scales; sub-pattern snapshots of the live evolved lanes (`polyseq/bank.ts`); separate edit and play targets so one family can be edited while another plays. Saved with the project (`polyBank`); old single-pattern saves load as family A.
 
 ### Task 7.6 — MIDI Routing, Export & Learn (Later Phase)
 - [ ] Not started.

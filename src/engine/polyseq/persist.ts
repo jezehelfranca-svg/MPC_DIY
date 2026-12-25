@@ -1,3 +1,4 @@
+import { createBank, FAMILY_LETTERS, MAX_SNAPSHOTS_PER_FAMILY, type PolyBank, type PolyFamily, type PolySnapshot } from './bank';
 import { createEvolve, EVOLVE_PARAMS, sanitizeBounds, type LaneEvolve } from './evolve';
 import { BUILTIN_SCALES, sanitizeIntervals, type ScaleDef } from './scales';
 import { createLane, createPattern, createStep, polyId, LANE_DIVISIONS, type PolyLane, type PolyPattern, type PolyStep } from './types';
@@ -95,4 +96,43 @@ export function sanitizePolyPattern(raw: unknown): PolyPattern | undefined {
     ...(customScales.length > 0 ? { customScales } : {}),
     ...(raw.generative === false ? { generative: false } : {}),
   });
+}
+
+/** Rebuild a PolyBank from untrusted saved JSON. A bare legacy pattern becomes family A. */
+export function sanitizePolyBank(raw: unknown, legacyPattern?: unknown): PolyBank | undefined {
+  if (isObj(raw) && Array.isArray(raw.families)) {
+    const seen = new Set<string>();
+    const families: PolyFamily[] = [];
+    for (const f of raw.families.slice(0, 26)) {
+      if (!isObj(f)) continue;
+      const letter = typeof f.letter === 'string' ? f.letter.toUpperCase() : '';
+      if (!FAMILY_LETTERS.includes(letter) || seen.has(letter)) continue;
+      const pattern = sanitizePolyPattern(f.pattern);
+      if (!pattern) continue;
+      seen.add(letter);
+      const snapshots: PolySnapshot[] = Array.isArray(f.snapshots)
+        ? f.snapshots.slice(0, MAX_SNAPSHOTS_PER_FAMILY).filter(isObj).flatMap((s, i) => {
+            const lanes = sanitizePolyPattern({ lanes: s.lanes })?.lanes;
+            if (!lanes) return [];
+            return [{
+              id: typeof s.id === 'string' ? s.id.slice(0, 64) : polyId('snap'),
+              name: typeof s.name === 'string' ? s.name.slice(0, 40) : `${letter}${i + 1}`,
+              lanes,
+              seed: num(s.seed, pattern.seed),
+            }];
+          })
+        : [];
+      families.push({ id: typeof f.id === 'string' ? f.id.slice(0, 64) : polyId('fam'), letter, pattern, snapshots });
+    }
+    if (families.length === 0) return undefined;
+    families.sort((a, b) => a.letter.localeCompare(b.letter));
+    const has = (id: unknown) => typeof id === 'string' && families.some((f) => f.id === id);
+    return {
+      families,
+      playId: has(raw.playId) ? (raw.playId as string) : families[0].id,
+      editId: has(raw.editId) ? (raw.editId as string) : families[0].id,
+    };
+  }
+  const legacy = sanitizePolyPattern(legacyPattern);
+  return legacy ? createBank(legacy) : undefined;
 }

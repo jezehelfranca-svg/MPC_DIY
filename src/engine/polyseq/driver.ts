@@ -1,5 +1,5 @@
 import { collectEvents, createPlayerState, type PlayerState, type PolyEvent } from './player';
-import type { PolyPattern } from './types';
+import type { PolyLane, PolyPattern } from './types';
 
 export const POLY_TICK_MS = 25;
 export const POLY_LOOKAHEAD_SEC = 0.12;
@@ -45,6 +45,27 @@ export class PolySeqDriver {
     this.state = null;
     if (this.handle != null) (this.deps.clearTimer ?? ((h) => clearTimeout(h as number)))(this.handle);
     this.handle = null;
+  }
+
+  /** Restart every lane from step 1 at the next scheduling moment (used when the play target switches). */
+  resetPhase(): void {
+    if (!this.state) return;
+    this.state = createPlayerState(this.deps.now() + POLY_START_OFFSET_SEC);
+    this.ccByLane.clear();
+  }
+
+  /** The playing pattern's lanes with the current evolved steps and CC baked in, for snapshots. */
+  snapshotLanes(): PolyLane[] {
+    const pattern = this.getPattern();
+    return pattern.lanes.map((lane) => {
+      const ov = this.state?.evolved[lane.id];
+      if (!ov) return lane;
+      return {
+        ...lane,
+        steps: ov.steps.map((s) => ({ ...s })),
+        ccLanes: lane.ccLanes.map((c, i) => ({ ...c, values: [...(ov.cc[i] ?? c.values)] })),
+      };
+    });
   }
 
   /** Run one scheduling pass (exposed for tests). */
