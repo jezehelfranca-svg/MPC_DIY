@@ -25,6 +25,7 @@ test('FM-1 catalog and hardware map match expected structure', () => {
   assert.ok(ids.has('felucca'), 'Felucca 1.8.6 cartridge must be present');
   assert.ok(ids.has('melodee'), 'Melodee 1.6.1 cartridge must be present');
   assert.ok(ids.has('fmini-1'), 'FMini-1 2.6.0 cartridge must be present');
+  assert.ok(ids.has('problem6'), 'PROBLEM 6 polysynth firmware must be present');
   assert.equal(EMULATOR_MENU_ITEMS.length, 4);
   assert.equal(EMULATOR_RESOURCES.length, 10);
   for (const r of EMULATOR_RESOURCES) {
@@ -85,4 +86,14 @@ test('computeCpuPercent returns bounded percentage', () => {
   const pct = computeCpuPercent(13.333, 128, 10, 48000);
   assert.equal(pct, 50);
   assert.equal(computeCpuPercent(0, 0, 0, 48000), 0);
+});
+
+test('PROBLEM 6 firmware entry carries its licence, maker and a firmware-hub package', () => {
+  const p6 = FM1_CARTRIDGES.find((c) => c.id === 'problem6');
+  assert.ok(p6);
+  assert.equal(p6.license, 'MPL-2.0');
+  assert.equal(p6.author, 'swtdr34mz');
+  assert.equal(p6.tag, 'Poly Synth');
+  assert.ok(p6.url.startsWith('https://thefirmwarehub.com/fw/') && p6.url.endsWith('.fwsc'));
+  assert.ok(isSupportedFirmwareName(p6.url.split('/').pop() ?? ''));
 });

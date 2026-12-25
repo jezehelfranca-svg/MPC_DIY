@@ -22,7 +22,7 @@ export interface Fm1Cartridge {
   repo: string;
   defaultMidiChannel: number;
   midiNote: string;
-  tag: 'Multi-Synth' | 'Minimoog' | 'FM Synth' | 'C64 SID' | 'Groovebox' | 'Drums';
+  tag: 'Multi-Synth' | 'Minimoog' | 'Poly Synth' | 'FM Synth' | 'C64 SID' | 'Groovebox' | 'Drums';
   recommendedMhz?: 80 | 120 | 160;
   webEditorUrl?: string;
   webDemoUrl?: string;
@@ -92,6 +92,21 @@ export const FM1_CARTRIDGES: readonly Fm1Cartridge[] = [
     defaultMidiChannel: 1,
     midiNote: 'MIDI Ch 1–4',
     tag: 'Minimoog',
+    recommendedMhz: 120,
+  },
+  {
+    id: 'problem6',
+    name: 'PROBLEM 6',
+    version: '1.8.0',
+    author: 'swtdr34mz',
+    license: 'MPL-2.0',
+    about: '7-voice analogue-style polysynth: two oscillators, POLY MOD, VINTAGE voice drift, voice spread, reverbs with shimmer, arpeggiator and a low split. Unofficial, in the spirit of the Prophet-6.',
+    url: 'https://thefirmwarehub.com/fw/prophet67-1.8.0.fwsc',
+    repo: 'https://github.com/swtdr34mz-afk/PROBLEM-6',
+    webDemoUrl: 'https://swtdr34mz-afk.github.io/PROBLEM-6/emu/',
+    defaultMidiChannel: 1,
+    midiNote: 'MIDI Ch 1',
+    tag: 'Poly Synth',
     recommendedMhz: 120,
   },
   {
@@ -196,7 +211,7 @@ export const EMULATOR_MENU_ITEMS: readonly EmulatorMenuItem[] = [
     label: 'M-VAVE FM-1 (WASM)',
     shortLabel: 'FM-1 WASM',
     badge: 'Live',
-    description: 'Boot 10 community .fwsc firmwares (incl. FMini-1, Felucca & Melodee) in-browser',
+    description: 'Boot 11 community .fwsc firmwares (incl. FMini-1, Felucca & Melodee) in-browser',
   },
   {
     id: 'dx7',
