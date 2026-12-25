@@ -12,6 +12,8 @@ export interface PolySeqMidiProps {
   followClock: boolean;
   onFollowClockChange: (on: boolean) => void;
   clockStatus: string;
+  /** MIDI out for lanes whose target is 'MIDI out'. */
+  midiOut?: { ports: { id: string; name: string }[]; portId: string; onPortChange: (id: string) => void };
   controls: PolyControl[];
   bindings: PolyBindings;
   learnTarget: string | null;
@@ -89,6 +91,30 @@ export function PolySeqMidiPanel(p: PolySeqMidiProps) {
               {p.clockStatus}
             </span>
           </div>
+
+          {p.midiOut && (
+            <div className="flex flex-wrap items-center gap-2" role="group" aria-label="MIDI output">
+              <label className={labelCls}>
+                MIDI out port
+                <select
+                  className={selectCls}
+                  aria-label="MIDI out port"
+                  value={p.midiOut.portId}
+                  onChange={(e) => p.midiOut!.onPortChange(e.target.value)}
+                >
+                  <option value="">Off</option>
+                  {p.midiOut.ports.map((o) => (
+                    <option key={o.id} value={o.id}>
+                      {o.name}
+                    </option>
+                  ))}
+                </select>
+              </label>
+              <span className="text-[11px] text-[#8e9ab0]">
+                Lanes set to target "MIDI out" send notes and CC on their channel and stay silent inside the app.
+              </span>
+            </div>
+          )}
 
           <div className="flex flex-col gap-2" role="group" aria-label="MIDI Learn">
             <span className={headCls}>MIDI Learn</span>

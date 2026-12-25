@@ -74,6 +74,8 @@ export interface UseMidiInputsResult {
   resolvedLedOutPortId: string | null;
   /** Sends a pad LED velocity (0 = off) for a pad index, only when LED feedback is enabled. */
   sendPadLedState: (padIndex: number, velocity: number) => void;
+  /** Sends raw MIDI bytes to a connected output port, optionally at a WebMIDI timestamp (ms, performance.now clock). */
+  sendMidiOut: (portId: string, bytes: number[], timestampMs?: number) => void;
   /** Turns off every pad LED this hook has lit. */
   clearPadLeds: () => void;
   profile: ControllerProfile;
@@ -549,6 +551,17 @@ export function useMidiInputs(
     sent.clear();
   }, []);
 
+  const sendMidiOut = useCallback((portId: string, bytes: number[], timestampMs?: number) => {
+    const output = outputsMapRef.current.get(portId);
+    if (!output || output.state !== 'connected') return;
+    try {
+      if (typeof timestampMs === 'number' && Number.isFinite(timestampMs)) output.send(bytes, timestampMs);
+      else output.send(bytes);
+    } catch {
+      // ignore transient send errors on hot-unplug
+    }
+  }, []);
+
   const sendPadLedState = useCallback((padIndex: number, velocity: number) => {
     const current = profileRef.current;
     if (current.ledFeedbackEnabled !== true) return;
@@ -767,6 +780,7 @@ export function useMidiInputs(
     resolvedClockInPortId,
     resolvedLedOutPortId,
     sendPadLedState,
+    sendMidiOut,
     clearPadLeds,
     profile,
     setProfile,

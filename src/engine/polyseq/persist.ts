@@ -50,7 +50,7 @@ export function sanitizePolyPattern(raw: unknown): PolyPattern | undefined {
         })
       : [];
     const division = LANE_DIVISIONS.find((d) => d === l.division) ?? '1/16';
-    const kind = isObj(l.target) && (l.target.kind === 'drum' || l.target.kind === 'patch') ? l.target.kind : 'synth';
+    const kind = isObj(l.target) && (l.target.kind === 'drum' || l.target.kind === 'patch' || l.target.kind === 'midi') ? l.target.kind : 'synth';
     const id = isObj(l.target) && typeof l.target.id === 'string' ? l.target.id.slice(0, 80) : undefined;
     const ccLanes = Array.isArray(l.ccLanes)
       ? l.ccLanes.slice(0, 16).filter(isObj).map((c) => ({
