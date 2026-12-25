@@ -111,3 +111,33 @@ test('Vintage drift adds a per-voice drift oscillator and notes release cleanly'
   node.scheduleEvents(noteOff(60));
   assert.ok(ctx.oscs.slice(base).every((o) => o.stopped));
 });
+
+test('Keyboard split plays the Low Zone Preset below the split point and the main sound above it', async () => {
+  const Synth = await loadSynth();
+  const ctx = new FakeCtx();
+  const node = (await Synth.createInstance('g', ctx, null)).audioNode;
+  await node.setParameterValues({ split: { id: 'split', value: 60 }, lowPreset: { id: 'lowPreset', value: 3 } });
+  let base = ctx.oscs.length;
+  node.scheduleEvents(noteOn(48));
+  const low = ctx.oscs.slice(base).map((o) => o.detune.value).sort((a, b) => a - b);
+  assert.deepEqual(low, [-1197, -3], 'Sub Bass: osc 2 one octave down, detune 3 cents');
+  base = ctx.oscs.length;
+  node.scheduleEvents(noteOn(72));
+  const high = ctx.oscs.slice(base).map((o) => o.detune.value).sort((a, b) => a - b);
+  assert.deepEqual(high, [-5, 5], 'above the split the main (default) sound plays');
+  // split off: everything plays the main sound again
+  await node.setParameterValues({ split: { id: 'split', value: 0 } });
+  base = ctx.oscs.length;
+  node.scheduleEvents(noteOn(40));
+  assert.deepEqual(ctx.oscs.slice(base).map((o) => o.detune.value).sort((a, b) => a - b), [-5, 5]);
+});
+
+test('Loading a preset leaves the split setup alone', async () => {
+  const Synth = await loadSynth();
+  const node = (await Synth.createInstance('g', new FakeCtx(), null)).audioNode;
+  await node.setParameterValues({ split: { id: 'split', value: 55 }, lowPreset: { id: 'lowPreset', value: 7 } });
+  await node.setParameterValues({ preset: { id: 'preset', value: 6 } });
+  const v = (await node.getState()).params;
+  assert.equal(v.split, 55);
+  assert.equal(v.lowPreset, 7);
+});

@@ -33,6 +33,8 @@ const PARAM_INFO = {
   lfoPitch: { label: 'LFO to Pitch', type: 'float', minValue: 0, maxValue: 100, defaultValue: 0, units: ' ct' },
   lfoCutoff: { label: 'LFO to Cutoff', type: 'float', minValue: 0, maxValue: 3, defaultValue: 0, units: ' oct' },
   vintage: { label: 'Vintage Drift', type: 'float', minValue: 0, maxValue: 1, defaultValue: 0 },
+  split: { label: 'Split Point', type: 'float', minValue: 0, maxValue: 96, defaultValue: 0, discreteStep: 1, units: ' (0=off)' },
+  lowPreset: { label: 'Low Zone Preset', type: 'choice', minValue: 0, maxValue: 7, defaultValue: 3, discreteStep: 1, choices: ['Init', 'Warm Pad', 'Brass Stab', 'Sub Bass', 'Pluck Lead', 'Vintage Keys', 'Wide Strings', 'Wobble Bass'] },
   preset: { label: 'Preset', type: 'choice', minValue: 0, maxValue: 7, defaultValue: 0, discreteStep: 1, choices: ['Init', 'Warm Pad', 'Brass Stab', 'Sub Bass', 'Pluck Lead', 'Vintage Keys', 'Wide Strings', 'Wobble Bass'] },
 };
 
@@ -198,9 +200,9 @@ class PolySynthWam {
     this.params[id] = value;
     const now = this.audioContext.currentTime;
     if (id === 'cutoff') {
-      for (const v of this.voices.values()) v.filter.frequency.setTargetAtTime(value, now, 0.015);
+      for (const v of this.voices.values()) if (!v.low) v.filter.frequency.setTargetAtTime(value, now, 0.015);
     } else if (id === 'resonance') {
-      for (const v of this.voices.values()) v.filter.Q.setTargetAtTime(value, now, 0.015);
+      for (const v of this.voices.values()) if (!v.low) v.filter.Q.setTargetAtTime(value, now, 0.015);
     } else if (id === 'gain' && this._master) {
       this._master.gain.setTargetAtTime(value * 0.4, now, 0.015);
     } else if (id === 'lfoRate' && this._lfo) {
@@ -215,11 +217,23 @@ class PolySynthWam {
     for (const cb of this.guiListeners) cb(id, value);
   }
 
+  /** Parameters for a note: below the split point the Low Zone Preset plays instead of the main sound. */
+  _paramsFor(midi) {
+    const split = Math.round(this.params.split);
+    if (split <= 0 || midi >= split) return { p: this.params, low: false };
+    const preset = PRESETS[Math.round(this.params.lowPreset)] || {};
+    const p = {};
+    for (const [id, info] of Object.entries(PARAM_INFO)) {
+      p[id] = Object.prototype.hasOwnProperty.call(preset, id) ? preset[id] : info.defaultValue;
+    }
+    return { p, low: true };
+  }
+
   _applyPreset(index) {
     const preset = PRESETS[index];
     if (!preset) return;
     for (const [id, info] of Object.entries(PARAM_INFO)) {
-      if (id === 'preset') continue;
+      if (id === 'preset' || id === 'split' || id === 'lowPreset') continue; // the split setup is not part of a sound
       const v = Object.prototype.hasOwnProperty.call(preset, id) ? preset[id] : info.defaultValue;
       this._setParamValue(id, v);
     }
@@ -275,7 +289,8 @@ class PolySynthWam {
       if (oldest !== undefined) this._noteOff(oldest, when);
     }
 
-    const p = this.params;
+    const zone = this._paramsFor(midi);
+    const p = zone.p;
     const wave1 = WAVEFORMS[Math.round(p.waveform)] || 'sawtooth';
     const w2 = Math.round(p.osc2Wave);
     const wave2 = w2 >= 0 && w2 < WAVEFORMS.length ? WAVEFORMS[w2] : wave1;
@@ -331,7 +346,7 @@ class PolySynthWam {
     }
 
     // Amp envelope.
-    const peak = Math.max(0.01, vel * 0.45);
+    const peak = Math.max(0.01, vel * 0.45 * (zone.low ? p.gain / Math.max(0.05, this.params.gain) : 1));
     const sus = Math.max(0.0005, peak * p.sustain);
     const atk = Math.max(0.004, p.attack);
     const dec = Math.max(0.02, p.decay);
@@ -350,7 +365,7 @@ class PolySynthWam {
     }
     if (this._lfoCutoff) this._lfoCutoff.connect(filter.detune);
 
-    const voice = { midi, oscs, filter, env, oscGain, nodes, voiceFilterCents, amtCents, released: false };
+    const voice = { midi, oscs, filter, env, oscGain, nodes, voiceFilterCents, amtCents, low: zone.low, rel: Math.max(0.02, p.release), frel: Math.max(0.02, p.fRelease), released: false };
     this.voices.set(midi, voice);
     this.voiceOrder.push(midi);
     oscs[0].onended = () => {
@@ -370,8 +385,8 @@ class PolySynthWam {
     voice.released = true;
     this.voices.delete(midi);
     this.voiceOrder = this.voiceOrder.filter((m) => m !== midi);
-    const rel = Math.max(0.02, this.params.release);
-    const frel = Math.max(0.02, this.params.fRelease);
+    const rel = voice.rel;
+    const frel = voice.frel;
     try {
       voice.env.gain.cancelScheduledValues(when);
       voice.env.gain.setValueAtTime(Math.max(0.0005, voice.env.gain.value || 0.05), when);
