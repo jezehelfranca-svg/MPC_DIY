@@ -14,8 +14,10 @@ load time in `../wamLoader.ts`. Each bundle also embeds `@webaudiomodules/sdk` (
 | simpleEq.js.txt | Simple EQ | com.sequencerParty.simpleEQ |
 | polySynth.js.txt | WAM Poly Synth (built-in, MIT) | com.mpcDiy.polySynth |
 | fmBass.js.txt | WAM FM Bass (built-in, MIT) | com.mpcDiy.fmBass |
+| shimmerReverb.js.txt | Shimmer Reverb (built-in, MIT) | com.mpcDiy.shimmerReverb |
+| tapeDelay.js.txt | Tape Delay (built-in, MIT) | com.mpcDiy.tapeDelay |
 
-Note: the upstream Sequencer Party repo contains no standalone LICENSE file; the MIT declaration is from package metadata. `polySynth.js.txt` and `fmBass.js.txt` are authored in-repo under MIT license.
+Note: the upstream Sequencer Party repo contains no standalone LICENSE file; the MIT declaration is from package metadata. `polySynth.js.txt`, `fmBass.js.txt`, `shimmerReverb.js.txt` and `tapeDelay.js.txt` are authored in-repo under MIT license.
 
 ## MIT License (Tom Burns / Sequencer Party; WebAudioModules Working Group for the SDK; Jason Miller for preact)
 
