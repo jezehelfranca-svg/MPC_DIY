@@ -210,3 +210,29 @@ test('midi map: learn, rising-edge buttons, knob, family switch', () => {
   assert.equal(applyPolyControl(bank, 'play', 127, true).command, 'togglePlay');
   assert.ok(listControls(2, ['A']).some((c) => c.id === 'family:A'));
 });
+
+import { eventToMidiMessages, panicMessages } from './midiOut';
+test('midi out messages and SPP seek keep lanes in phase', () => {
+  const l = createLane({ length: 4, midiChannel: 3, target: { kind: 'midi' }, steps: [on({ glide: true, velocity: 1 }), createStep(), createStep(), createStep()], ccLanes: [{ id: 'c', cc: 74, values: [50, null, null, null] }] });
+  const evs = collectEvents(createPlayerState(1), createPattern({ bpm: 60, lanes: [l] }), 1.01);
+  const msgs = evs.flatMap(eventToMidiMessages);
+  assert.ok(msgs.some((m) => m.bytes[0] === 0x92 && m.bytes[2] === 127 && m.timeSec === 1));
+  assert.ok(msgs.some((m) => m.bytes[0] === 0x82 && m.timeSec > 1));
+  assert.ok(msgs.some((m) => m.bytes[0] === 0xb2 && m.bytes[1] === 74 && m.bytes[2] === 50));
+  assert.ok(msgs.some((m) => m.bytes[0] === 0xb2 && m.bytes[1] === 65 && m.bytes[2] === 127));
+  assert.deepEqual(panicMessages([3, 3]).length, 3);
+  assert.equal(sanitizePolyPattern({ lanes: [{ target: { kind: 'midi' } }] })!.lanes[0].target.kind, 'midi');
+
+  // seek: 5-step 1/16 lane at 60bpm = 0.25s per step; at 1.3 beats (5.2 steps) the next step is #6 -> index 1 at 0.8 steps later
+  let t = 100;
+  const p = createPattern({ bpm: 60, lanes: [lane(5)] });
+  const got: { step: number; time: number }[] = [];
+  const d = new PolySeqDriver(() => p, { now: () => t, onEvent: (e) => { if (e.type === 'note') got.push({ step: e.step, time: e.time }); }, setTimer: () => 0, clearTimer: () => {} });
+  d.start();
+  got.length = 0;
+  d.seekBeats(1.3);
+  t = 100.2;
+  d.tick();
+  assert.equal(got[0].step, 1);
+  assert.ok(Math.abs(got[0].time - (100.26)) < 1e-9);
+});

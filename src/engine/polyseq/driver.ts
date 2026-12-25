@@ -1,5 +1,5 @@
 import { collectEvents, createPlayerState, type PlayerState, type PolyEvent } from './player';
-import type { PolyLane, PolyPattern } from './types';
+import { laneStepSec, type PolyLane, type PolyPattern } from './types';
 
 export const POLY_TICK_MS = 25;
 export const POLY_LOOKAHEAD_SEC = 0.12;
@@ -52,6 +52,31 @@ export class PolySeqDriver {
     if (!this.state) return;
     this.state = createPlayerState(this.deps.now() + POLY_START_OFFSET_SEC);
     this.ccByLane.clear();
+  }
+
+  /**
+   * Jump every lane to the position `beats` quarter-notes from the start of the cycle (Song Position Pointer).
+   * Each lane lands on the step it would be on after that long, so the polyrhythm stays in phase with a master.
+   */
+  seekBeats(beats: number): void {
+    if (!this.state) return;
+    const start = this.deps.now() + POLY_START_OFFSET_SEC;
+    const pattern = this.getPattern();
+    this.state = createPlayerState(start);
+    this.ccByLane.clear();
+    const b = Math.max(0, beats);
+    for (const lane of pattern.lanes) {
+      const stepSec = laneStepSec(pattern.bpm, lane.division);
+      const pos = (b * 60) / pattern.bpm / stepSec; // lane steps elapsed
+      const whole = Math.floor(pos + 1e-9);
+      const frac = pos - whole;
+      const nextAbs = frac < 1e-6 ? whole : whole + 1;
+      this.state.clocks[lane.id] = {
+        step: nextAbs % lane.length,
+        time: start + (frac < 1e-6 ? 0 : (1 - frac) * stepSec),
+        loopCount: Math.floor(nextAbs / lane.length),
+      };
+    }
   }
 
   /** The playing pattern's lanes with the current evolved steps and CC baked in, for snapshots. */

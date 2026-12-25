@@ -37,6 +37,7 @@ import { HarmonyLabScreen } from './components/HarmonyLabScreen';
 import { PolySeqScreen } from './components/PolySeqScreen';
 import { PolySeqDriver } from './engine/polyseq/driver';
 import { createLane, createPattern, createStep, type PolyPattern } from './engine/polyseq/types';
+import { eventToMidiMessages, panicMessages } from './engine/polyseq/midiOut';
 import { buildPolyMidi, exportLengthBeats } from './engine/polyseq/midiExport';
 import { applyPolyControl, bindControl, controlKind, findControlForCc, listControls, PolyCcTracker, sanitizeBindings, unbindControl, type PolyBindings } from './engine/polyseq/midiMap';
 import { downloadMidi } from './engine/harmony/midiFile';
@@ -1272,6 +1273,23 @@ export default function App() {
   const polyLearnRef = useRef<string | null>(null);
   polyLearnRef.current = polyLearn;
   const polyCcTrackerRef = useRef(new PolyCcTracker());
+  const [polyMidiOutPortId, setPolyMidiOutPortId] = useState(() => {
+    try {
+      return window.localStorage.getItem('mpc_diy_polyseq_midiout_v1') ?? '';
+    } catch {
+      return '';
+    }
+  });
+  const polyMidiOutRef = useRef(polyMidiOutPortId);
+  polyMidiOutRef.current = polyMidiOutPortId;
+  const polySendMidiRef = useRef<(portId: string, bytes: number[], ts?: number) => void>(() => {});
+  const polyMidiChannelsRef = useRef<Set<number>>(new Set());
+  const polyPendingBeatsRef = useRef(0);
+  const polyMidiPanic = useCallback(() => {
+    const port = polyMidiOutRef.current;
+    if (port) for (const bytes of panicMessages(polyMidiChannelsRef.current)) polySendMidiRef.current(port, bytes);
+    polyMidiChannelsRef.current.clear();
+  }, []);
   const [polyFollowClock, setPolyFollowClock] = useState(false);
   const polyFollowClockRef = useRef(false);
   polyFollowClockRef.current = polyFollowClock;
@@ -1785,6 +1803,7 @@ export default function App() {
   const polyTargetOptions = useMemo(
     () => [
       { kind: 'synth' as const, label: 'Project synth' },
+      { kind: 'midi' as const, label: 'MIDI out (external)' },
       ...quickPatchSlots.map((q) => ({ kind: 'patch' as const, id: q.catalogId, label: `Patch: ${q.label}` })),
       ...Array.from({ length: 16 }, (_, i) => ({ kind: 'drum' as const, id: `A${String(i + 1).padStart(2, '0')}`, label: `Pad A${String(i + 1).padStart(2, '0')}` })),
     ],
@@ -1794,6 +1813,7 @@ export default function App() {
   const togglePolyPlay = useCallback(() => {
     if (polyDriverRef.current?.running) {
       polyDriverRef.current.stop();
+      polyMidiPanic();
       mpcAudio.cancelScheduledNotes();
       setPolyPlaying(false);
       setPolyPlayheads({});
@@ -1806,6 +1826,14 @@ export default function App() {
     const driver = new PolySeqDriver(() => playFamily(polyBankRef.current).pattern, {
       now: () => ctx.currentTime,
       onEvent: (e, cc) => {
+        if (e.target.kind === 'midi') {
+          const port = polyMidiOutRef.current;
+          if (!port) return;
+          polyMidiChannelsRef.current.add(e.channel);
+          const nowMs = performance.now();
+          for (const m of eventToMidiMessages(e)) polySendMidiRef.current(port, m.bytes, nowMs + (m.timeSec - ctx.currentTime) * 1000);
+          return;
+        }
         if (e.type !== 'note') return;
         const vel = Math.min(1, e.velocity * (cc[7] != null ? cc[7] / 127 : 1));
         if (e.target.kind === 'drum') {
@@ -1839,7 +1867,7 @@ export default function App() {
     polyDriverRef.current = driver;
     driver.start();
     setPolyPlaying(true);
-  }, [ensureAudioReady, lookupPadById]);
+  }, [ensureAudioReady, lookupPadById, polyMidiPanic]);
 
   useEffect(() => () => polyDriverRef.current?.stop(), []);
 
@@ -5700,6 +5728,7 @@ export default function App() {
       mpcAudio.cancelTimelineAudioRecording();
     }
     polyDriverRef.current?.stop();
+    polyMidiPanic();
     setPolyPlaying(false);
     setPolyPlayheads({});
     stopSequencer();
@@ -8117,6 +8146,7 @@ export default function App() {
       }
     },
     onExternalStart: () => {
+      polyPendingBeatsRef.current = 0;
       if (polyFollowClockRef.current && !polyDriverRef.current?.running) polyActionsRef.current.togglePlay();
       ensureAudioReady();
       if (playbackSourceRef.current === 'timeline' && timelineSessionRef.current) {
@@ -8144,7 +8174,10 @@ export default function App() {
       setIsPlaying(true);
     },
     onExternalContinue: () => {
-      if (polyFollowClockRef.current && !polyDriverRef.current?.running) polyActionsRef.current.togglePlay();
+      if (polyFollowClockRef.current && !polyDriverRef.current?.running) {
+        polyActionsRef.current.togglePlay();
+        if (polyPendingBeatsRef.current > 0) polyDriverRef.current?.seekBeats(polyPendingBeatsRef.current);
+      }
       ensureAudioReady();
       if (isPlayingRef.current) return;
       if (playbackSourceRef.current === 'timeline' && timelineSessionRef.current) {
@@ -8162,6 +8195,12 @@ export default function App() {
       }
     },
     onExternalSongPosition: (midiBeats, tick) => {
+      if (polyFollowClockRef.current) {
+        // MIDI beats are 16th notes; Poly Seq positions are in quarter-note beats
+        const beats = Math.max(0, midiBeats) / 4;
+        polyPendingBeatsRef.current = beats;
+        if (polyDriverRef.current?.running) polyDriverRef.current.seekBeats(beats);
+      }
       if (playbackSourceRef.current === 'timeline' && timelineSessionRef.current) {
         handleSeekTimelineTick(tick);
       } else {
@@ -8183,6 +8222,7 @@ export default function App() {
     onProgramChange: handleMidiProgramChange,
   });
   midiPanicRef.current = midi.panicMidi;
+  polySendMidiRef.current = midi.sendMidiOut;
   // Always applies with the latest render's closures (the debounce below fires after a tick)
   padChannelForProgramChangeRef.current = midi.profile.padChannel;
   applyProgramChangeRef.current = (program, channel) => {
@@ -10027,6 +10067,19 @@ export default function App() {
                   cycleBeats: exportLengthBeats(playFamily(polyBank).pattern),
                   followClock: polyFollowClock,
                   onFollowClockChange: setPolyFollowClock,
+                  midiOut: {
+                    ports: midi.outputPorts.filter((o) => o.state !== 'disconnected').map((o) => ({ id: o.id, name: o.name })),
+                    portId: polyMidiOutPortId,
+                    onPortChange: (id: string) => {
+                      polyMidiPanic();
+                      setPolyMidiOutPortId(id);
+                      try {
+                        window.localStorage.setItem('mpc_diy_polyseq_midiout_v1', id);
+                      } catch {
+                        // storage unavailable: the choice lasts for this session
+                      }
+                    },
+                  },
                   clockStatus:
                     midi.syncStatus.role === 'receive' && midi.syncStatus.lockState === 'locked' && midi.syncStatus.externalBpm
                       ? `External clock locked at ${Math.round(midi.syncStatus.externalBpm)} BPM`

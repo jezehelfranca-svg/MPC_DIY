@@ -20,8 +20,8 @@ export const DIVISION_STEPS_PER_BEAT: Record<LaneDivision, number> = {
   '1/32': 8,
 };
 
-export type LaneTargetKind = 'synth' | 'drum' | 'patch';
-/** Where a lane plays: the project synth, a drum pad/kit voice, or an `sd:*` sound-design patch. */
+export type LaneTargetKind = 'synth' | 'drum' | 'patch' | 'midi';
+/** Where a lane plays: the project synth, a drum pad/kit voice, an `sd:*` sound-design patch, or an external MIDI port ('midi', silent internally). */
 export interface LaneTarget {
   kind: LaneTargetKind;
   /** Pad id (drum), patch id such as `sd:warm-pad` (patch), or plugin id (synth). Unset = default. */

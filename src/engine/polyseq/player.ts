@@ -16,7 +16,7 @@ export type PolyEvent =
       step: number;
       target: PolyLane['target'];
     }
-  | { type: 'cc'; laneId: string; time: number; cc: number; value: number; channel: number; step: number };
+  | { type: 'cc'; laneId: string; time: number; cc: number; value: number; channel: number; step: number; target: PolyLane['target'] };
 
 export interface LaneClock {
   /** Next step index (0-based) to schedule. */
@@ -112,7 +112,7 @@ export function collectEvents(
           const cc = lane.ccLanes[ci];
           const v = (ov ? ov.cc[ci] : cc.values)?.[idx];
           if (v != null) {
-            events.push({ type: 'cc', laneId: lane.id, time: clock.time, cc: cc.cc, value: v, channel: lane.midiChannel, step: idx });
+            events.push({ type: 'cc', laneId: lane.id, time: clock.time, cc: cc.cc, value: v, channel: lane.midiChannel, step: idx, target: lane.target });
           }
         }
         const prevTied = s.tie && steps[(idx - 1 + lane.length) % lane.length]?.on;

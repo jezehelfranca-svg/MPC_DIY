@@ -127,4 +127,5 @@ Engine in `src/engine/polyseq/` (types, player, driver, persist), UI in `src/com
 - [x] `.mid` export (`polyseq/midiExport.ts`): one track per audible lane on its MIDI channel with velocities, gates, ratchets, CC automation and glide (CC 65). Exports the live evolved moment while playing, or renders full polyrhythm cycles of the authored pattern when stopped.
 - [x] External MIDI clock: Poly Seq can follow tempo, Start/Continue/Stop and clock loss from the existing MIDI Sync receiver (opt-in toggle).
 - [x] MIDI Learn (`polyseq/midiMap.ts`, `onPolyCc` in the router): map CCs to Play, Generative, Snapshot, lane mute/solo, evolve amount and family switching. Bindings are kept in localStorage per browser.
-- [ ] Not done: Poly Seq does not send MIDI out (notes or clock) yet, and clock follow does not use Song Position Pointer.
+- [x] MIDI out: a lane can target "MIDI out (external)" and sends notes, CC and glide (CC 65) on its channel to a chosen port, silent inside the app (`polyseq/midiOut.ts`). Clock follow honors Song Position Pointer (`PolySeqDriver.seekBeats`).
+- [ ] Not done: Poly Seq does not send MIDI clock out, and is not linked to Song/Scenes.
