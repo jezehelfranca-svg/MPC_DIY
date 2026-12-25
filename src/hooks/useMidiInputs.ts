@@ -223,6 +223,7 @@ export function useMidiInputs(
       onTransportAction: (...args) => callbacksRef.current.onTransportAction(...args),
       onChopTap: () => callbacksRef.current.onChopTap?.() ?? false,
       onProgramChange: (...args) => callbacksRef.current.onProgramChange?.(...args),
+      onPolyCc: (...args) => callbacksRef.current.onPolyCc?.(...args) ?? false,
       onLearnedBinding: (action: TransportActionId, binding: MidiTransportBinding) => {
         setLearnAction(null);
         setProfile((prev) => updateTransportBinding(prev, action, binding));

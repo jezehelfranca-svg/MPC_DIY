@@ -23,6 +23,7 @@ import { isInKey } from '../engine/polyseq/scales';
 import { EvolvePanel, GenerativeToggle, ScalePanel } from './PolySeqEvolvePanel';
 import { keyOf, snapToPatternKey } from './polySeqUi';
 import { PolySeqFamilyBar } from './PolySeqFamilyBar';
+import { PolySeqMidiPanel, type PolySeqMidiProps } from './PolySeqMidiPanel';
 import type { PolyBank } from '../engine/polyseq/bank';
 
 export interface PolySeqTargetOption {
@@ -43,6 +44,8 @@ export interface PolySeqScreenProps {
   bank?: PolyBank;
   onBankChange?: (b: PolyBank) => void;
   onCapture?: () => void;
+  /** MIDI export, clock follow and MIDI Learn (7.6). Panel renders only when given. */
+  midi?: PolySeqMidiProps;
 }
 
 const selectCls =
@@ -64,7 +67,7 @@ function toggleCls(active: boolean, color: string) {
   return `${btnCls} ${active ? color : ''}`;
 }
 
-export function PolySeqScreen({ pattern, onChange, isPlaying, onTogglePlay, playheads, targetOptions, bank, onBankChange, onCapture }: PolySeqScreenProps) {
+export function PolySeqScreen({ pattern, onChange, isPlaying, onTogglePlay, playheads, targetOptions, bank, onBankChange, onCapture, midi }: PolySeqScreenProps) {
   const [selLaneId, setSelLaneId] = useState<string | null>(null);
   const [selStep, setSelStep] = useState(0);
   const [rangeShift, setRangeShift] = useState(0);
@@ -201,6 +204,8 @@ export function PolySeqScreen({ pattern, onChange, isPlaying, onTogglePlay, play
       {bank && onBankChange && <PolySeqFamilyBar bank={bank} onBankChange={onBankChange} onCapture={onCapture} />}
 
       <ScalePanel pattern={pattern} onChange={onChange} />
+
+      {midi && <PolySeqMidiPanel {...midi} />}
 
       {/* Lane list */}
       <div className="flex flex-col gap-2" role="list" aria-label="Lanes">
