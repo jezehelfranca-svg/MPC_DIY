@@ -124,4 +124,7 @@ Engine in `src/engine/polyseq/` (types, player, driver, persist), UI in `src/com
 - [x] Pattern families A–Z, each with its own key, scale and custom scales; sub-pattern snapshots of the live evolved lanes (`polyseq/bank.ts`); separate edit and play targets so one family can be edited while another plays. Saved with the project (`polyBank`); old single-pattern saves load as family A.
 
 ### Task 7.6 — MIDI Routing, Export & Learn (Later Phase)
-- [ ] Not started.
+- [x] `.mid` export (`polyseq/midiExport.ts`): one track per audible lane on its MIDI channel with velocities, gates, ratchets, CC automation and glide (CC 65). Exports the live evolved moment while playing, or renders full polyrhythm cycles of the authored pattern when stopped.
+- [x] External MIDI clock: Poly Seq can follow tempo, Start/Continue/Stop and clock loss from the existing MIDI Sync receiver (opt-in toggle).
+- [x] MIDI Learn (`polyseq/midiMap.ts`, `onPolyCc` in the router): map CCs to Play, Generative, Snapshot, lane mute/solo, evolve amount and family switching. Bindings are kept in localStorage per browser.
+- [ ] Not done: Poly Seq does not send MIDI out (notes or clock) yet, and clock follow does not use Song Position Pointer.

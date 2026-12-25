@@ -168,3 +168,45 @@ test('evolution stays inside bounds and key, is deterministic, and freezes', () 
   const out = evolveLane(l, { steps: l.steps, cc: [] }, l.evolve!, key, [], 1, 0, 1);
   assert.equal(out.steps.length, 8);
 });
+
+import { buildPolyMidi, exportLengthBeats } from './midiExport';
+import { parseMidiFile } from '../harmony/midiImporter';
+import { applyPolyControl, bindControl, findControlForCc, listControls, PolyCcTracker, sanitizeBindings } from './midiMap';
+import { createBank } from './bank';
+
+test('midi export: length is one realign cycle, bytes parse back with lanes, ratchets and CC', () => {
+  const a = createLane({ length: 5, steps: Array.from({ length: 5 }, (_, i) => on({ midi: 60 + i, ratchets: i === 0 ? 2 : 1 })), ccLanes: [{ id: 'c', cc: 74, values: [90, null, null, null, null] }], midiChannel: 3 });
+  const b = lane(7, '1/8', { midiChannel: 5 });
+  const p = createPattern({ bpm: 120, lanes: [a, b] });
+  assert.equal(exportLengthBeats(p), 17.5); // lcm of 1.25 and 3.5 beats
+  const bytes = buildPolyMidi(p);
+  assert.equal(String.fromCharCode(...bytes.slice(0, 4)), 'MThd');
+  const parsed = parseMidiFile(bytes);
+  const withNotes = parsed.tracks.filter((t) => t.notes.length > 0);
+  assert.deepEqual(withNotes.map((t) => t.notes.length), [84, 35]); // 14 loops x (5 steps + 1 ratchet); 5 loops x 7 steps
+  const hasCc74Ch3 = bytes.some((_, i) => bytes[i] === 0xb2 && bytes[i + 1] === 74 && bytes[i + 2] === 90);
+  assert.ok(hasCc74Ch3);
+  assert.equal(buildPolyMidi({ ...p, lanes: [{ ...a, mute: true }, b] }).length < bytes.length, true);
+});
+
+test('midi map: learn, rising-edge buttons, knob, family switch', () => {
+  let bindings = bindControl({}, 'laneMute:1', { channel: 1, cc: 20 });
+  bindings = bindControl(bindings, 'evolve:1', { channel: 1, cc: 21 });
+  bindings = bindControl(bindings, 'play', { channel: 1, cc: 20 }); // steals CC 20 from laneMute:1
+  assert.equal(findControlForCc(bindings, 1, 20), 'play');
+  assert.equal(bindings['laneMute:1'], undefined);
+  assert.deepEqual(sanitizeBindings({ 'play': { channel: 99, cc: 1 }, 'bad': { channel: 1, cc: 1 }, 'snapshot': { channel: 2, cc: 5 } }), { snapshot: { channel: 2, cc: 5 } });
+  const t = new PolyCcTracker();
+  assert.deepEqual([t.press('x', 127), t.press('x', 127), t.press('x', 0), t.press('x', 100)], [true, false, false, true]);
+  const bank = createBank(createPattern({ lanes: [lane(4), lane(4)] }));
+  const muted = applyPolyControl(bank, 'laneMute:2', 127, true).bank;
+  assert.equal(muted.families[0].pattern.lanes[1].mute, true);
+  assert.equal(applyPolyControl(bank, 'laneMute:2', 127, false).bank, bank);
+  const knob = applyPolyControl(bank, 'evolve:1', 64, false).bank;
+  assert.ok(Math.abs(knob.families[0].pattern.lanes[0].evolve!.amount - 64 / 127) < 1e-9);
+  const gen = applyPolyControl(bank, 'generative', 127, true).bank;
+  assert.equal(gen.families[0].pattern.generative, false);
+  assert.equal(applyPolyControl(gen, 'generative', 127, true).bank.families[0].pattern.generative, undefined);
+  assert.equal(applyPolyControl(bank, 'play', 127, true).command, 'togglePlay');
+  assert.ok(listControls(2, ['A']).some((c) => c.id === 'family:A'));
+});

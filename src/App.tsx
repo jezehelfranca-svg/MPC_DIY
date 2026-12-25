@@ -37,6 +37,9 @@ import { HarmonyLabScreen } from './components/HarmonyLabScreen';
 import { PolySeqScreen } from './components/PolySeqScreen';
 import { PolySeqDriver } from './engine/polyseq/driver';
 import { createLane, createPattern, createStep, type PolyPattern } from './engine/polyseq/types';
+import { buildPolyMidi, exportLengthBeats } from './engine/polyseq/midiExport';
+import { applyPolyControl, bindControl, controlKind, findControlForCc, listControls, PolyCcTracker, sanitizeBindings, unbindControl, type PolyBindings } from './engine/polyseq/midiMap';
+import { downloadMidi } from './engine/harmony/midiFile';
 import { captureSnapshot, createBank, editFamily, playFamily, updateEditPattern, type PolyBank } from './engine/polyseq/bank';
 import { PianoRollScreen } from './components/PianoRollScreen';
 import { LoopCirclesScreen } from './components/LoopCirclesScreen';
@@ -1248,6 +1251,30 @@ export default function App() {
   );
   const polyDriverRef = useRef<PolySeqDriver | null>(null);
   const polyLastMidiRef = useRef<Map<string, number>>(new Map());
+  const [polyBindings, setPolyBindings] = useState<PolyBindings>(() => {
+    try {
+      return sanitizeBindings(JSON.parse(window.localStorage.getItem('mpc_diy_polyseq_cc_v1') ?? '{}'));
+    } catch {
+      return {};
+    }
+  });
+  const polyBindingsRef = useRef(polyBindings);
+  polyBindingsRef.current = polyBindings;
+  const updatePolyBindings = useCallback((next: PolyBindings) => {
+    setPolyBindings(next);
+    try {
+      window.localStorage.setItem('mpc_diy_polyseq_cc_v1', JSON.stringify(next));
+    } catch {
+      // storage unavailable: mappings last for this session
+    }
+  }, []);
+  const [polyLearn, setPolyLearn] = useState<string | null>(null);
+  const polyLearnRef = useRef<string | null>(null);
+  polyLearnRef.current = polyLearn;
+  const polyCcTrackerRef = useRef(new PolyCcTracker());
+  const [polyFollowClock, setPolyFollowClock] = useState(false);
+  const polyFollowClockRef = useRef(false);
+  polyFollowClockRef.current = polyFollowClock;
   const [polyPlaying, setPolyPlaying] = useState(false);
   const [polyPlayheads, setPolyPlayheads] = useState<Record<string, number>>({});
   const [pluginChains, setPluginChains] = useState<PluginChains>({});
@@ -1826,6 +1853,16 @@ export default function App() {
     const live = b.editId === b.playId && polyDriverRef.current?.running ? polyDriverRef.current.snapshotLanes() : null;
     setPolyBank(captureSnapshot(b, b.editId, live ?? editFamily(b).pattern.lanes));
   }, []);
+
+  const exportPolyMidi = useCallback((cycles: number) => {
+    const fam = playFamily(polyBankRef.current);
+    const running = polyDriverRef.current?.running;
+    // While playing, export the live evolved moment exactly as it sounds now (frozen), otherwise render the authored pattern.
+    const lanes = running ? polyDriverRef.current!.snapshotLanes().map((l) => ({ ...l, evolve: undefined })) : fam.pattern.lanes;
+    downloadMidi(buildPolyMidi({ ...fam.pattern, lanes }, { cycles }), `poly-seq-${fam.letter}`);
+  }, []);
+  const polyActionsRef = useRef({ togglePlay: () => {}, snapshot: () => {} });
+  polyActionsRef.current = { togglePlay: togglePolyPlay, snapshot: capturePolySnapshot };
 
   const openWamInstrumentGui = useCallback(
     (key: string, pluginId: string, title: string, dest: 'synth' | 'drum' | { trackId: string } = 'synth') => {
@@ -8045,7 +8082,30 @@ export default function App() {
       }
       return false;
     },
+    onPolyCc: (channel, cc, value) => {
+      const learn = polyLearnRef.current;
+      if (learn) {
+        updatePolyBindings(bindControl(polyBindingsRef.current, learn, { channel, cc }));
+        setPolyLearn(null);
+        return true;
+      }
+      const id = findControlForCc(polyBindingsRef.current, channel, cc);
+      if (!id) return false;
+      const pressed = controlKind(id) === 'button' ? polyCcTrackerRef.current.press(id, value) : false;
+      const res = applyPolyControl(polyBankRef.current, id, value, pressed);
+      if (res.bank !== polyBankRef.current) setPolyBank(res.bank);
+      if (res.command === 'togglePlay') polyActionsRef.current.togglePlay();
+      if (res.command === 'snapshot') polyActionsRef.current.snapshot();
+      return true;
+    },
     onExternalBpm: (extBpm) => {
+      if (polyFollowClockRef.current) {
+        const tempo = Math.max(30, Math.min(300, Math.round(extBpm)));
+        setPolyBank((b) => ({
+          ...b,
+          families: b.families.map((f) => (f.id === b.playId && f.pattern.bpm !== tempo ? { ...f, pattern: { ...f.pattern, bpm: tempo } } : f)),
+        }));
+      }
       const clamped = Math.max(40, Math.min(200, Math.round(extBpm)));
       if (clamped !== bpmRef.current) {
         setBpm(clamped);
@@ -8057,6 +8117,7 @@ export default function App() {
       }
     },
     onExternalStart: () => {
+      if (polyFollowClockRef.current && !polyDriverRef.current?.running) polyActionsRef.current.togglePlay();
       ensureAudioReady();
       if (playbackSourceRef.current === 'timeline' && timelineSessionRef.current) {
         const startTick = timelineSessionRef.current.loopEnabled
@@ -8083,6 +8144,7 @@ export default function App() {
       setIsPlaying(true);
     },
     onExternalContinue: () => {
+      if (polyFollowClockRef.current && !polyDriverRef.current?.running) polyActionsRef.current.togglePlay();
       ensureAudioReady();
       if (isPlayingRef.current) return;
       if (playbackSourceRef.current === 'timeline' && timelineSessionRef.current) {
@@ -8094,6 +8156,7 @@ export default function App() {
       setIsPlaying(true);
     },
     onExternalStop: () => {
+      if (polyFollowClockRef.current && polyDriverRef.current?.running) polyActionsRef.current.togglePlay();
       if (isPlayingRef.current) {
         stopSequencer();
       }
@@ -8110,6 +8173,7 @@ export default function App() {
       }
     },
     onClockLost: (reason) => {
+      if (polyFollowClockRef.current && polyDriverRef.current?.running) polyActionsRef.current.togglePlay();
       mpcAudio.cancelScheduledNotes();
       if (isPlayingRef.current || countingInRef.current) {
         stopSequencer();
@@ -9958,6 +10022,22 @@ export default function App() {
                 bank={polyBank}
                 onBankChange={setPolyBank}
                 onCapture={capturePolySnapshot}
+                midi={{
+                  onExportMidi: exportPolyMidi,
+                  cycleBeats: exportLengthBeats(playFamily(polyBank).pattern),
+                  followClock: polyFollowClock,
+                  onFollowClockChange: setPolyFollowClock,
+                  clockStatus:
+                    midi.syncStatus.role === 'receive' && midi.syncStatus.lockState === 'locked' && midi.syncStatus.externalBpm
+                      ? `External clock locked at ${Math.round(midi.syncStatus.externalBpm)} BPM`
+                      : 'No external clock: set MIDI Sync to Receive in the MIDI settings',
+                  controls: listControls(playFamily(polyBank).pattern.lanes.length, polyBank.families.map((f) => f.letter)),
+                  bindings: polyBindings,
+                  learnTarget: polyLearn,
+                  onLearn: setPolyLearn,
+                  onClearBinding: (id) => updatePolyBindings(unbindControl(polyBindings, id)),
+                  onClearAllBindings: () => updatePolyBindings({}),
+                }}
                 isPlaying={polyPlaying}
                 onTogglePlay={togglePolyPlay}
                 playheads={polyPlayheads}

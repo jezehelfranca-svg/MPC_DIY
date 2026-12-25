@@ -637,3 +637,19 @@ test('loadSavedControllerProfile sanitizes fxCcStart and fxKnobBindings', () => 
     g.localStorage = prior;
   }
 });
+
+test('Epic 7.6: a CC taken by Poly Seq never reaches mod wheel or Perform FX; others pass through', () => {
+  const log: string[] = [];
+  const profile = createDefaultControllerProfile('mpk-custom');
+  const router = new MidiRouter(profile, {
+    onNoteOn: () => {}, onNoteOff: () => {}, onPadDown: () => {}, onPadUp: () => {}, onSceneLaunch: () => {},
+    onToggleHold: () => {}, onPerformFx: (id, v) => log.push(`fx:${id}`), onModWheel: (n) => log.push(`mod:${n.toFixed(2)}`),
+    onPitchBend: () => {}, onTransportAction: () => {},
+    onPolyCc: (ch, cc, val) => { log.push(`poly:${ch}:${cc}:${val}`); return cc === 1; },
+  });
+  router.setResolvedPorts('perf-1', 'ctrl-1');
+  router.handleMessage({ portId: 'perf-1', portName: 'p', data: [0xb0, 1, 127] }); // mod wheel CC taken by Poly Seq
+  router.handleMessage({ portId: 'perf-1', portName: 'p', data: [0xb0, 2, 64] }); // not taken
+  assert.deepEqual(log.filter((l) => l.startsWith('mod')), []);
+  assert.deepEqual(log.filter((l) => l.startsWith('poly')), ['poly:1:1:127', 'poly:1:2:64']);
+});

@@ -61,6 +61,11 @@ export interface MidiRouterCallbacks {
   onLearnedBinding?: (action: TransportActionId, binding: MidiTransportBinding) => void;
   /** Fired when a CC knob is learned for Perform FX / K1..K8 (knobIndex 0..7). */
   onLearnedFxKnob?: (knobIndex: number, binding: MidiFxKnobBinding) => void;
+  /**
+   * Poly Seq MIDI Learn / mapped CCs. Return true when the CC was consumed (learned or mapped),
+   * so it never also reaches Perform FX or the mod wheel.
+   */
+  onPolyCc?: (channel: number, cc: number, value: number, portName: string) => boolean;
   /** 0xC0 Program Change (program 0..127, 1-based channel). */
   onProgramChange?: (program: number, channel: number) => void;
   onMonitor?: (entry: MidiMonitorEntry) => void;
@@ -285,6 +290,10 @@ export class MidiRouter {
 
     // 4. Performance Port: Control Change (Learn K1..K8, Learned FX, Mod, Sustain, Perform FX)
     if (isCC) {
+      if (this.callbacks.onPolyCc?.(channel, data1, data2, portName)) {
+        this.emitMonitor(portName, 'performance', channel, `CC${data1} val ${data2}`, 'Poly Seq');
+        return;
+      }
       const norm = data2 / 127;
       const fxStart = this.profile.fxCcStart ?? 20;
 
