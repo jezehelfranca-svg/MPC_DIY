@@ -141,3 +141,46 @@ test('Loading a preset leaves the split setup alone', async () => {
   assert.equal(v.split, 55);
   assert.equal(v.lowPreset, 7);
 });
+
+test('Choosing Init after another preset resets every sound parameter but keeps the split setup', async () => {
+  const Synth = await loadSynth();
+  const node = (await Synth.createInstance('g', new FakeCtx(), null)).audioNode;
+  await node.setParameterValues({ split: { id: 'split', value: 55 }, lowPreset: { id: 'lowPreset', value: 7 } });
+  await node.setParameterValues({ preset: { id: 'preset', value: 3 } });
+  assert.notEqual((await node.getState()).params.cutoff, 3200);
+  await node.setParameterValues({ preset: { id: 'preset', value: 0 } });
+  const v = (await node.getState()).params;
+  assert.equal(v.cutoff, 3200);
+  assert.equal(v.unison, 1);
+  assert.equal(v.fEnvAmount, 0);
+  assert.equal(v.split, 55);
+  assert.equal(v.lowPreset, 7);
+});
+
+test('A low-zone voice gets its own LFO from the Low Zone Preset; main voices share the global LFO', async () => {
+  const Synth = await loadSynth();
+  const ctx = new FakeCtx();
+  const node = (await Synth.createInstance('g', ctx, null)).audioNode;
+  await node.setParameterValues({ split: { id: 'split', value: 60 }, lowPreset: { id: 'lowPreset', value: 7 } }); // Wobble Bass: LFO to cutoff
+  const before = ctx.oscs.length;
+  node.scheduleEvents(noteOn(40));
+  const added = ctx.oscs.length - before;
+  assert.equal(added, 3, 'two voice oscillators plus the voice LFO');
+  const before2 = ctx.oscs.length;
+  node.scheduleEvents(noteOn(72));
+  assert.equal(ctx.oscs.length - before2, 2, 'main voice shares the global LFO, no extra oscillator');
+});
+
+test('Release changes apply to a held main-zone note', async () => {
+  const Synth = await loadSynth();
+  const ctx = new FakeCtx();
+  const inst = await Synth.createInstance('g', ctx, null);
+  const node = inst.audioNode;
+  node.scheduleEvents(noteOn(60));
+  await node.setParameterValues({ release: { id: 'release', value: 1.5 } });
+  const voice = inst.voices.get(60);
+  let rampTo = 0;
+  voice.env.gain.exponentialRampToValueAtTime = (_v: number, t: number) => { rampTo = t; };
+  node.scheduleEvents(noteOff(60));
+  assert.equal(rampTo, 1.5);
+});

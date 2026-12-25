@@ -189,7 +189,7 @@ class PolySynthWam {
   _setParam(id, value) {
     if (id === 'preset') {
       this.params.preset = value;
-      if (value > 0) this._applyPreset(Math.round(value));
+      this._applyPreset(Math.round(value)); // 0 = Init: resets every sound parameter to its default
       for (const cb of this.guiListeners) cb('preset', value);
       return;
     }
@@ -326,13 +326,31 @@ class PolySynthWam {
       nodes.push(drift, driftGain);
     }
 
+    // The shared LFO follows the main sound. A low-zone voice has its own LFO so its preset's wobble or vibrato is kept.
+    let voiceLfoPitch = null;
+    let voiceLfoCut = null;
+    if (zone.low && (p.lfoPitch > 0 || p.lfoCutoff > 0)) {
+      const vl = ctx.createOscillator();
+      vl.type = LFO_WAVES[Math.round(p.lfoShape)] || 'sine';
+      vl.frequency.value = p.lfoRate;
+      voiceLfoPitch = ctx.createGain();
+      voiceLfoPitch.gain.value = p.lfoPitch;
+      voiceLfoCut = ctx.createGain();
+      voiceLfoCut.gain.value = p.lfoCutoff * 1200;
+      vl.connect(voiceLfoPitch);
+      vl.connect(voiceLfoCut);
+      vl.start(when);
+      nodes.push(vl, voiceLfoPitch, voiceLfoCut);
+    }
+
     const oscs = [];
     const makeOsc = (type, cents) => {
       const o = ctx.createOscillator();
       o.type = type;
       o.frequency.setValueAtTime(freq, when);
       o.detune.setValueAtTime(cents + voiceCents, when);
-      if (this._lfoPitch) this._lfoPitch.connect(o.detune);
+      if (voiceLfoPitch) voiceLfoPitch.connect(o.detune);
+      else if (!zone.low && this._lfoPitch) this._lfoPitch.connect(o.detune);
       if (driftGain) driftGain.connect(o.detune);
       o.connect(oscGain);
       o.start(when);
@@ -363,7 +381,8 @@ class PolySynthWam {
       filter.detune.linearRampToValueAtTime(voiceFilterCents + amtCents, when + fa);
       filter.detune.linearRampToValueAtTime(voiceFilterCents + amtCents * p.fSustain, when + fa + fd);
     }
-    if (this._lfoCutoff) this._lfoCutoff.connect(filter.detune);
+    if (voiceLfoCut) voiceLfoCut.connect(filter.detune);
+    else if (!zone.low && this._lfoCutoff) this._lfoCutoff.connect(filter.detune);
 
     const voice = { midi, oscs, filter, env, oscGain, nodes, voiceFilterCents, amtCents, low: zone.low, rel: Math.max(0.02, p.release), frel: Math.max(0.02, p.fRelease), released: false };
     this.voices.set(midi, voice);
@@ -385,8 +404,9 @@ class PolySynthWam {
     voice.released = true;
     this.voices.delete(midi);
     this.voiceOrder = this.voiceOrder.filter((m) => m !== midi);
-    const rel = voice.rel;
-    const frel = voice.frel;
+    // Main-zone voices follow the Release knobs live; low-zone voices keep their preset's release.
+    const rel = voice.low ? voice.rel : Math.max(0.02, this.params.release);
+    const frel = voice.low ? voice.frel : Math.max(0.02, this.params.fRelease);
     try {
       voice.env.gain.cancelScheduledValues(when);
       voice.env.gain.setValueAtTime(Math.max(0.0005, voice.env.gain.value || 0.05), when);
