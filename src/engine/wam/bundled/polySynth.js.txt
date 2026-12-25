@@ -1,8 +1,14 @@
 /**
- * Built-in WAM 2.0 Poly Synth instrument (MIT License).
+ * Built-in WAM 2.0 Poly Synth instrument (MIT License): two oscillators with unison and detune, per-voice
+ * filter envelope, shared LFO, VINTAGE voice drift and a preset bank.
  * Zero external fetches, zero AudioWorklet dependency — runs identically offline and in single-file builds.
  * Schedules Note On/Off, Pitch Bend, and All-Notes-Off directly on the Web Audio clock.
  */
+const WAVEFORMS = ['sine', 'sawtooth', 'square', 'triangle'];
+const LFO_WAVES = ['sine', 'triangle', 'square', 'sawtooth'];
+const MAX_VOICES = 12;
+
+// The first eight parameters stay first and unchanged: hardware knobs K1-K8 map to them in order.
 const PARAM_INFO = {
   waveform: { label: 'Waveform', type: 'choice', minValue: 0, maxValue: 3, defaultValue: 1, discreteStep: 1, choices: ['Sine', 'Saw', 'Square', 'Triangle'] },
   cutoff: { label: 'Cutoff', type: 'float', minValue: 120, maxValue: 12000, defaultValue: 3200, units: 'Hz' },
@@ -12,10 +18,35 @@ const PARAM_INFO = {
   sustain: { label: 'Sustain', type: 'float', minValue: 0.0, maxValue: 1.0, defaultValue: 0.55 },
   release: { label: 'Release', type: 'float', minValue: 0.02, maxValue: 2.0, defaultValue: 0.28, units: 's' },
   gain: { label: 'Gain', type: 'float', minValue: 0.0, maxValue: 1.0, defaultValue: 0.72 },
+  osc2Wave: { label: 'Osc 2 Wave', type: 'choice', minValue: 0, maxValue: 4, defaultValue: 4, discreteStep: 1, choices: ['Sine', 'Saw', 'Square', 'Triangle', 'Same as Osc 1'] },
+  osc2Semi: { label: 'Osc 2 Pitch', type: 'float', minValue: -24, maxValue: 24, defaultValue: 0, discreteStep: 1, units: ' st' },
+  detune: { label: 'Osc Detune', type: 'float', minValue: 0, maxValue: 50, defaultValue: 5, units: ' ct' },
+  unison: { label: 'Unison', type: 'float', minValue: 1, maxValue: 4, defaultValue: 1, discreteStep: 1, units: ' x' },
+  spread: { label: 'Unison Spread', type: 'float', minValue: 0, maxValue: 60, defaultValue: 14, units: ' ct' },
+  fEnvAmount: { label: 'Filter Env Amt', type: 'float', minValue: 0, maxValue: 6, defaultValue: 0, units: ' oct' },
+  fAttack: { label: 'Filter Attack', type: 'float', minValue: 0.004, maxValue: 1.5, defaultValue: 0.01, units: 's' },
+  fDecay: { label: 'Filter Decay', type: 'float', minValue: 0.03, maxValue: 2.0, defaultValue: 0.35, units: 's' },
+  fSustain: { label: 'Filter Sustain', type: 'float', minValue: 0.0, maxValue: 1.0, defaultValue: 0.2 },
+  fRelease: { label: 'Filter Release', type: 'float', minValue: 0.02, maxValue: 2.5, defaultValue: 0.3, units: 's' },
+  lfoShape: { label: 'LFO Shape', type: 'choice', minValue: 0, maxValue: 3, defaultValue: 0, discreteStep: 1, choices: ['Sine', 'Triangle', 'Square', 'Saw'] },
+  lfoRate: { label: 'LFO Rate', type: 'float', minValue: 0.1, maxValue: 20, defaultValue: 5, units: ' Hz' },
+  lfoPitch: { label: 'LFO to Pitch', type: 'float', minValue: 0, maxValue: 100, defaultValue: 0, units: ' ct' },
+  lfoCutoff: { label: 'LFO to Cutoff', type: 'float', minValue: 0, maxValue: 3, defaultValue: 0, units: ' oct' },
+  vintage: { label: 'Vintage Drift', type: 'float', minValue: 0, maxValue: 1, defaultValue: 0 },
+  preset: { label: 'Preset', type: 'choice', minValue: 0, maxValue: 7, defaultValue: 0, discreteStep: 1, choices: ['Init', 'Warm Pad', 'Brass Stab', 'Sub Bass', 'Pluck Lead', 'Vintage Keys', 'Wide Strings', 'Wobble Bass'] },
 };
 
-const WAVEFORMS = ['sine', 'sawtooth', 'square', 'triangle'];
-const MAX_VOICES = 12;
+// Each preset overrides only the listed parameters; everything else returns to its default.
+const PRESETS = [
+  {},
+  { waveform: 1, osc2Wave: 4, detune: 9, unison: 3, spread: 22, cutoff: 1500, resonance: 1.2, attack: 0.55, decay: 0.8, sustain: 0.8, release: 1.2, fEnvAmount: 1.2, fAttack: 0.7, fDecay: 1.2, fSustain: 0.5, fRelease: 1.2, lfoRate: 0.4, lfoCutoff: 0.25, vintage: 0.4, gain: 0.7 },
+  { waveform: 1, osc2Wave: 1, detune: 8, unison: 2, spread: 10, cutoff: 700, resonance: 2.2, attack: 0.03, decay: 0.35, sustain: 0.7, release: 0.18, fEnvAmount: 3.2, fAttack: 0.05, fDecay: 0.45, fSustain: 0.35, fRelease: 0.2, vintage: 0.25, gain: 0.7 },
+  { waveform: 2, osc2Wave: 0, osc2Semi: -12, detune: 3, unison: 1, cutoff: 420, resonance: 4.5, attack: 0.006, decay: 0.28, sustain: 0.65, release: 0.12, fEnvAmount: 2.4, fAttack: 0.004, fDecay: 0.22, fSustain: 0.1, fRelease: 0.15, gain: 0.5 },
+  { waveform: 2, osc2Wave: 1, osc2Semi: 12, detune: 6, unison: 2, spread: 8, cutoff: 900, resonance: 5, attack: 0.005, decay: 0.2, sustain: 0.25, release: 0.25, fEnvAmount: 3.5, fAttack: 0.004, fDecay: 0.18, fSustain: 0.05, fRelease: 0.2, lfoRate: 5.5, lfoPitch: 6, vintage: 0.2, gain: 0.42 },
+  { waveform: 3, osc2Wave: 0, osc2Semi: 12, detune: 4, unison: 1, cutoff: 2600, resonance: 0.9, attack: 0.008, decay: 0.9, sustain: 0.35, release: 0.45, fEnvAmount: 1.0, fAttack: 0.005, fDecay: 0.6, fSustain: 0.2, fRelease: 0.4, lfoRate: 4.6, lfoPitch: 4, vintage: 0.7, gain: 0.5 },
+  { waveform: 1, osc2Wave: 1, detune: 12, unison: 4, spread: 30, cutoff: 2800, resonance: 0.8, attack: 0.45, decay: 0.6, sustain: 0.85, release: 0.9, fEnvAmount: 0.6, fAttack: 0.5, fDecay: 0.8, fSustain: 0.6, fRelease: 0.9, lfoRate: 0.25, lfoPitch: 7, vintage: 0.5, gain: 0.6 },
+  { waveform: 1, osc2Wave: 2, osc2Semi: -12, detune: 6, unison: 1, cutoff: 500, resonance: 6.5, attack: 0.008, decay: 0.3, sustain: 0.8, release: 0.15, fEnvAmount: 0.8, fAttack: 0.004, fDecay: 0.3, fSustain: 0.4, fRelease: 0.2, lfoShape: 1, lfoRate: 3, lfoCutoff: 1.6, gain: 0.5 },
+];
 
 function midiToFreq(midi, bendSemitones = 0) {
   return 440 * Math.pow(2, (midi + bendSemitones - 69) / 12);
@@ -50,16 +81,8 @@ class PolySynthWam {
       hasMidiInput: true,
       hasMidiOutput: false,
     };
-    this.params = {
-      waveform: 1,
-      cutoff: 3200,
-      resonance: 1.4,
-      attack: 0.015,
-      decay: 0.24,
-      sustain: 0.55,
-      release: 0.28,
-      gain: 0.72,
-    };
+    this.params = {};
+    for (const [id, info] of Object.entries(PARAM_INFO)) this.params[id] = info.defaultValue;
     this.pitchBendSemitones = 0;
     this.voices = new Map();
     this.voiceOrder = [];
@@ -71,17 +94,26 @@ class PolySynthWam {
   async initialize(initialState) {
     const ctx = this.audioContext;
     const output = ctx.createGain();
-    const filter = ctx.createBiquadFilter();
-    filter.type = 'lowpass';
-    filter.frequency.value = this.params.cutoff;
-    filter.Q.value = this.params.resonance;
     const master = ctx.createGain();
     master.gain.value = this.params.gain * 0.4;
-    filter.connect(master);
     master.connect(output);
 
-    this._filter = filter;
+    // One shared LFO feeds every voice's oscillator detune (pitch) and filter detune (cutoff).
+    const lfo = ctx.createOscillator();
+    lfo.type = LFO_WAVES[Math.round(this.params.lfoShape)] || 'sine';
+    lfo.frequency.value = this.params.lfoRate;
+    const lfoPitch = ctx.createGain();
+    lfoPitch.gain.value = this.params.lfoPitch;
+    const lfoCutoff = ctx.createGain();
+    lfoCutoff.gain.value = this.params.lfoCutoff * 1200;
+    lfo.connect(lfoPitch);
+    lfo.connect(lfoCutoff);
+    lfo.start();
+
     this._master = master;
+    this._lfo = lfo;
+    this._lfoPitch = lfoPitch;
+    this._lfoCutoff = lfoCutoff;
 
     if (initialState && typeof initialState === 'object') {
       await this._applyState(initialState);
@@ -142,7 +174,7 @@ class PolySynthWam {
       if (self.destroyed) return;
       self.destroyed = true;
       self._allNotesOff(ctx.currentTime);
-      try { filter.disconnect(); } catch {}
+      try { lfo.stop(); lfo.disconnect(); lfoPitch.disconnect(); lfoCutoff.disconnect(); } catch {}
       try { master.disconnect(); } catch {}
       try { output.disconnect(); } catch {}
       self.guiListeners.clear();
@@ -153,25 +185,59 @@ class PolySynthWam {
   }
 
   _setParam(id, value) {
+    if (id === 'preset') {
+      this.params.preset = value;
+      if (value > 0) this._applyPreset(Math.round(value));
+      for (const cb of this.guiListeners) cb('preset', value);
+      return;
+    }
+    this._setParamValue(id, value);
+  }
+
+  _setParamValue(id, value) {
     this.params[id] = value;
     const now = this.audioContext.currentTime;
-    if (id === 'cutoff' && this._filter) {
-      this._filter.frequency.setTargetAtTime(value, now, 0.015);
-    } else if (id === 'resonance' && this._filter) {
-      this._filter.Q.setTargetAtTime(value, now, 0.015);
+    if (id === 'cutoff') {
+      for (const v of this.voices.values()) v.filter.frequency.setTargetAtTime(value, now, 0.015);
+    } else if (id === 'resonance') {
+      for (const v of this.voices.values()) v.filter.Q.setTargetAtTime(value, now, 0.015);
     } else if (id === 'gain' && this._master) {
       this._master.gain.setTargetAtTime(value * 0.4, now, 0.015);
+    } else if (id === 'lfoRate' && this._lfo) {
+      this._lfo.frequency.setTargetAtTime(value, now, 0.02);
+    } else if (id === 'lfoShape' && this._lfo) {
+      this._lfo.type = LFO_WAVES[Math.round(value)] || 'sine';
+    } else if (id === 'lfoPitch' && this._lfoPitch) {
+      this._lfoPitch.gain.setTargetAtTime(value, now, 0.02);
+    } else if (id === 'lfoCutoff' && this._lfoCutoff) {
+      this._lfoCutoff.gain.setTargetAtTime(value * 1200, now, 0.02);
     }
     for (const cb of this.guiListeners) cb(id, value);
+  }
+
+  _applyPreset(index) {
+    const preset = PRESETS[index];
+    if (!preset) return;
+    for (const [id, info] of Object.entries(PARAM_INFO)) {
+      if (id === 'preset') continue;
+      const v = Object.prototype.hasOwnProperty.call(preset, id) ? preset[id] : info.defaultValue;
+      this._setParamValue(id, v);
+    }
   }
 
   async _applyState(state) {
     const src = state && typeof state.params === 'object' ? state.params : state;
     if (!src || typeof src !== 'object') return;
+    // A saved preset index is only a label: the saved parameters below already hold its sound.
+    if (typeof src.preset === 'number' && Number.isFinite(src.preset)) {
+      this.params.preset = Math.max(0, Math.min(PARAM_INFO.preset.maxValue, Math.round(src.preset)));
+      for (const cb of this.guiListeners) cb('preset', this.params.preset);
+    }
     for (const [id, info] of Object.entries(PARAM_INFO)) {
+      if (id === 'preset') continue;
       const v = src[id];
       if (typeof v === 'number' && Number.isFinite(v)) {
-        this._setParam(id, Math.max(info.minValue, Math.min(info.maxValue, v)));
+        this._setParamValue(id, Math.max(info.minValue, Math.min(info.maxValue, v)));
       }
     }
   }
@@ -192,8 +258,7 @@ class PolySynthWam {
       for (const v of this.voices.values()) {
         const f = midiToFreq(v.midi, this.pitchBendSemitones);
         try {
-          v.osc1.frequency.setTargetAtTime(f, when, 0.008);
-          v.osc2.frequency.setTargetAtTime(f, when, 0.008);
+          for (const o of v.oscs) o.frequency.setTargetAtTime(f, when, 0.008);
         } catch {}
       }
     }
@@ -201,7 +266,7 @@ class PolySynthWam {
 
   _noteOn(midi, vel, when) {
     const ctx = this.audioContext;
-    if (!this._filter) return;
+    if (!this._master) return;
     if (this.voices.has(midi)) {
       this._noteOff(midi, when);
     }
@@ -210,38 +275,92 @@ class PolySynthWam {
       if (oldest !== undefined) this._noteOff(oldest, when);
     }
 
-    const wave = WAVEFORMS[Math.round(this.params.waveform)] || 'sawtooth';
+    const p = this.params;
+    const wave1 = WAVEFORMS[Math.round(p.waveform)] || 'sawtooth';
+    const w2 = Math.round(p.osc2Wave);
+    const wave2 = w2 >= 0 && w2 < WAVEFORMS.length ? WAVEFORMS[w2] : wave1;
     const freq = midiToFreq(midi, this.pitchBendSemitones);
-    const osc1 = ctx.createOscillator();
-    const osc2 = ctx.createOscillator();
-    osc1.type = wave;
-    osc2.type = wave;
-    osc1.frequency.setValueAtTime(freq, when);
-    osc2.frequency.setValueAtTime(freq, when);
-    osc1.detune.setValueAtTime(-5, when);
-    osc2.detune.setValueAtTime(5, when);
+    const unison = Math.max(1, Math.min(4, Math.round(p.unison)));
+    const vint = p.vintage;
 
+    // Per-voice filter so each note gets its own filter envelope.
+    const filter = ctx.createBiquadFilter();
+    filter.type = 'lowpass';
+    filter.frequency.value = p.cutoff;
+    filter.Q.value = p.resonance;
     const env = ctx.createGain();
+    const oscGain = ctx.createGain();
+    oscGain.gain.value = 1 / Math.sqrt(unison);
+    oscGain.connect(filter);
+    filter.connect(env);
+    env.connect(this._master);
+
+    // VINTAGE: a fixed random tuning and cutoff error per voice plus a slow wander, like an analog voice card.
+    const voiceCents = vint > 0 ? (Math.random() * 2 - 1) * vint * 9 : 0;
+    const voiceFilterCents = vint > 0 ? (Math.random() * 2 - 1) * vint * 160 : 0;
+    const nodes = [];
+    let drift = null;
+    let driftGain = null;
+    if (vint > 0) {
+      drift = ctx.createOscillator();
+      drift.frequency.value = 0.15 + Math.random() * 0.45;
+      driftGain = ctx.createGain();
+      driftGain.gain.value = vint * 7;
+      drift.connect(driftGain);
+      drift.start(when);
+      nodes.push(drift, driftGain);
+    }
+
+    const oscs = [];
+    const makeOsc = (type, cents) => {
+      const o = ctx.createOscillator();
+      o.type = type;
+      o.frequency.setValueAtTime(freq, when);
+      o.detune.setValueAtTime(cents + voiceCents, when);
+      if (this._lfoPitch) this._lfoPitch.connect(o.detune);
+      if (driftGain) driftGain.connect(o.detune);
+      o.connect(oscGain);
+      o.start(when);
+      oscs.push(o);
+    };
+    for (let u = 0; u < unison; u++) {
+      const spreadPos = unison === 1 ? 0 : (u / (unison - 1)) * 2 - 1;
+      const spreadCents = spreadPos * p.spread;
+      makeOsc(wave1, -p.detune + spreadCents);
+      makeOsc(wave2, p.detune + p.osc2Semi * 100 + spreadCents);
+    }
+
+    // Amp envelope.
     const peak = Math.max(0.01, vel * 0.45);
-    const sus = Math.max(0.0005, peak * this.params.sustain);
-    const atk = Math.max(0.004, this.params.attack);
-    const dec = Math.max(0.02, this.params.decay);
+    const sus = Math.max(0.0005, peak * p.sustain);
+    const atk = Math.max(0.004, p.attack);
+    const dec = Math.max(0.02, p.decay);
     env.gain.setValueAtTime(0.0001, when);
     env.gain.linearRampToValueAtTime(peak, when + atk);
     env.gain.exponentialRampToValueAtTime(sus, when + atk + dec);
 
-    osc1.connect(env);
-    osc2.connect(env);
-    env.connect(this._filter);
-    osc1.start(when);
-    osc2.start(when);
+    // Filter envelope, in cents on the filter's detune (linear in cents = exponential in Hz).
+    const amtCents = p.fEnvAmount * 1200;
+    filter.detune.setValueAtTime(voiceFilterCents, when);
+    if (amtCents > 0) {
+      const fa = Math.max(0.004, p.fAttack);
+      const fd = Math.max(0.03, p.fDecay);
+      filter.detune.linearRampToValueAtTime(voiceFilterCents + amtCents, when + fa);
+      filter.detune.linearRampToValueAtTime(voiceFilterCents + amtCents * p.fSustain, when + fa + fd);
+    }
+    if (this._lfoCutoff) this._lfoCutoff.connect(filter.detune);
 
-    const voice = { midi, osc1, osc2, env, released: false };
+    const voice = { midi, oscs, filter, env, oscGain, nodes, voiceFilterCents, amtCents, released: false };
     this.voices.set(midi, voice);
     this.voiceOrder.push(midi);
-    osc1.onended = () => {
+    oscs[0].onended = () => {
       if (this.voices.get(midi) === voice) this.voices.delete(midi);
-      try { osc1.disconnect(); osc2.disconnect(); env.disconnect(); } catch {}
+      try {
+        for (const o of oscs) { o.disconnect(); if (this._lfoPitch) { try { this._lfoPitch.disconnect(o.detune); } catch {} } }
+        for (const n of nodes) { if (n.stop) { try { n.stop(); } catch {} } n.disconnect(); }
+        if (this._lfoCutoff) { try { this._lfoCutoff.disconnect(filter.detune); } catch {} }
+        oscGain.disconnect(); filter.disconnect(); env.disconnect();
+      } catch {}
     };
   }
 
@@ -252,12 +371,19 @@ class PolySynthWam {
     this.voices.delete(midi);
     this.voiceOrder = this.voiceOrder.filter((m) => m !== midi);
     const rel = Math.max(0.02, this.params.release);
+    const frel = Math.max(0.02, this.params.fRelease);
     try {
       voice.env.gain.cancelScheduledValues(when);
       voice.env.gain.setValueAtTime(Math.max(0.0005, voice.env.gain.value || 0.05), when);
       voice.env.gain.exponentialRampToValueAtTime(0.0001, when + rel);
-      voice.osc1.stop(when + rel + 0.02);
-      voice.osc2.stop(when + rel + 0.02);
+      if (voice.amtCents > 0) {
+        voice.filter.detune.cancelScheduledValues(when);
+        voice.filter.detune.setValueAtTime(voice.filter.detune.value, when);
+        voice.filter.detune.linearRampToValueAtTime(voice.voiceFilterCents, when + frel);
+      }
+      const stopAt = when + rel + 0.02;
+      for (const o of voice.oscs) o.stop(stopAt);
+      for (const n of voice.nodes) { if (n.stop) n.stop(stopAt); }
     } catch {}
   }
 
@@ -271,17 +397,18 @@ class PolySynthWam {
 
   async createGui() {
     const root = document.createElement('div');
-    root.style.cssText = 'background:#111622;color:#e6ecf8;border:1px solid #2b354b;border-radius:8px;padding:12px;font-family:system-ui,sans-serif;max-width:460px;width:100%;box-sizing:border-box;';
+    root.style.cssText = 'background:#111622;color:#e6ecf8;border:1px solid #2b354b;border-radius:8px;padding:12px;font-family:system-ui,sans-serif;max-width:620px;width:100%;box-sizing:border-box;';
     const title = document.createElement('div');
     title.textContent = 'WAM Poly Synth';
     title.style.cssText = 'font-size:12px;font-weight:700;letter-spacing:0.06em;text-transform:uppercase;color:#fcd34d;margin-bottom:10px;';
     root.appendChild(title);
 
     const grid = document.createElement('div');
-    grid.style.cssText = 'display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px 12px;';
+    grid.style.cssText = 'display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:8px 12px;';
     const updaters = {};
 
-    for (const [id, info] of Object.entries(PARAM_INFO)) {
+    const guiOrder = Object.entries(PARAM_INFO).sort((a, b) => (a[0] === 'preset' ? -1 : 0) - (b[0] === 'preset' ? -1 : 0));
+    for (const [id, info] of guiOrder) {
       const wrap = document.createElement('label');
       wrap.style.cssText = 'display:flex;flex-direction:column;gap:3px;font-size:11px;color:#b8c3d8;';
       const head = document.createElement('span');
@@ -295,7 +422,7 @@ class PolySynthWam {
 
       const fmt = (v) => {
         if (info.choices) return info.choices[Math.round(v)] || String(v);
-        if (info.maxValue >= 100) return `${Math.round(v)}${info.units || ''}`;
+        if (info.discreteStep >= 1 || info.maxValue >= 100) return `${Math.round(v)}${info.units || ''}`;
         return `${v.toFixed(2)}${info.units || ''}`;
       };
 
@@ -318,7 +445,7 @@ class PolySynthWam {
         input.type = 'range';
         input.min = String(info.minValue);
         input.max = String(info.maxValue);
-        input.step = info.maxValue >= 100 ? '1' : '0.005';
+        input.step = info.discreteStep ? String(info.discreteStep) : info.maxValue >= 100 ? '1' : '0.005';
         input.value = String(this.params[id]);
         input.style.cssText = 'width:100%;accent-color:#f59e0b;';
         valEl.textContent = fmt(this.params[id]);
