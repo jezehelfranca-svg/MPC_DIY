@@ -1,6 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { PadSourceOption as ArrangerPadSource } from './hooks/useArranger';
-import { Volume2 } from 'lucide-react';
+import { ChevronDown, Volume2 } from 'lucide-react';
 import { TransportBar } from './components/TransportBar';
 import { MobileBottomDock } from './components/MobileBottomDock';
 import { MpcPadMatrix, type PadPerformMode } from './components/MpcPadMatrix';
@@ -25,12 +25,14 @@ import {
   migratePadFxToChain,
   readBuiltinParamsFromState,
   sanitizeChains,
+  setSlotBypass,
+  setSlotMix,
   targetKey,
   type ChainTarget,
   type PluginChains,
   type PluginSlot,
 } from './engine/plugins/pluginSlots';
-import { mapKnobToParamList } from './engine/plugins/knobMapping';
+import { mapKnobToParamList, mapKnobToSlotTarget } from './engine/plugins/knobMapping';
 import { HarmonyLabScreen } from './components/HarmonyLabScreen';
 import { PolySeqScreen } from './components/PolySeqScreen';
 import { PolySeqDriver } from './engine/polyseq/driver';
@@ -38,6 +40,10 @@ import { createLane, createPattern, createStep, type PolyPattern } from './engin
 import { PianoRollScreen } from './components/PianoRollScreen';
 import { LoopCirclesScreen } from './components/LoopCirclesScreen';
 import { CrteGranularScreen } from './components/CrteGranularScreen';
+import { EmulatorHubScreen } from './components/EmulatorHubScreen';
+import { EMULATOR_MENU_ITEMS, type EmulatorViewId } from './engine/fm1/fm1Catalog';
+import { fm1Host } from './engine/fm1/fm1Host';
+import { dx7Host } from './engine/dx7/dx7Host';
 import { useCircleLooper } from './hooks/useCircleLooper';
 import {
   buildPianoRollStepMap,
@@ -549,7 +555,7 @@ function isTextEntryTarget(el: Element | null): boolean {
   return false;
 }
 
-type ActiveScreen = 'sampler' | 'chop' | 'sequencer' | 'pianoroll' | 'synth' | 'torus' | 'mixer' | 'harmony' | 'loops' | 'crte' | 'polyseq';
+type ActiveScreen = 'sampler' | 'chop' | 'sequencer' | 'pianoroll' | 'synth' | 'torus' | 'mixer' | 'harmony' | 'loops' | 'crte' | 'polyseq' | 'fm1';
 
 /** Alt+1..9, in tab order. */
 const SCREEN_HOTKEY_ORDER: readonly ActiveScreen[] = [
@@ -698,6 +704,28 @@ function mixCoachRecommendationValues(
 export default function App() {
   // Navigation & Audio State
   const [activeScreen, setActiveScreen] = useState<ActiveScreen>('sampler');
+  const [emulatorView, setEmulatorView] = useState<EmulatorViewId>('fm1');
+  const [emulatorMenuOpen, setEmulatorMenuOpen] = useState(false);
+  const emulatorViewRef = useRef<EmulatorViewId>('fm1');
+  const emulatorMenuRef = useRef<HTMLDivElement | null>(null);
+  emulatorViewRef.current = emulatorView;
+  useEffect(() => {
+    if (!emulatorMenuOpen) return;
+    const onPointerDown = (e: MouseEvent) => {
+      if (emulatorMenuRef.current && !emulatorMenuRef.current.contains(e.target as Node)) {
+        setEmulatorMenuOpen(false);
+      }
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setEmulatorMenuOpen(false);
+    };
+    document.addEventListener('mousedown', onPointerDown);
+    document.addEventListener('keydown', onKeyDown);
+    return () => {
+      document.removeEventListener('mousedown', onPointerDown);
+      document.removeEventListener('keydown', onKeyDown);
+    };
+  }, [emulatorMenuOpen]);
   const [mobileDeck, setMobileDeck] = useState<MobileDeckTab>('pads');
   const isIos = useMemo(
     () => typeof navigator !== 'undefined' && isIosDevice(navigator.userAgent, navigator.maxTouchPoints),
@@ -1611,9 +1639,32 @@ export default function App() {
               ? mpcAudio.getTrackInsertChain(focused.targetKey.slice(6))
               : null;
       const slot = (pluginChainsRef.current[focused.targetKey] ?? []).find((s) => s.id === focused.slotId);
-      const descriptors = chainRuntime?.getParamDescriptors(focused.slotId) ?? [];
-      const mapped = mapKnobToParamList(descriptors, knobIndex, norm);
-      if (chainRuntime && slot && mapped) {
+      if (chainRuntime && slot) {
+        const descriptors = chainRuntime.getParamDescriptors(focused.slotId);
+        const mapped = mapKnobToSlotTarget(descriptors, knobIndex, norm);
+        if (!mapped) return;
+        const targetObj: ChainTarget =
+          focused.targetKey === 'master'
+            ? { type: 'master' }
+            : focused.targetKey === 'pad'
+              ? { type: 'pad' }
+              : { type: 'track', trackId: focused.targetKey.slice(6) };
+        if (mapped.kind === 'bypass') {
+          if (mapped.bypass !== slot.bypass) {
+            const nextChains = setSlotBypass(pluginChainsRef.current, targetObj, slot.id, mapped.bypass);
+            pluginChainsRef.current = nextChains;
+            setChainForTarget(targetObj, getChain(nextChains, targetObj));
+          }
+          return;
+        }
+        if (mapped.kind === 'mix') {
+          if (Math.abs(mapped.mix - slot.mix) > 1e-4) {
+            const nextChains = setSlotMix(pluginChainsRef.current, targetObj, slot.id, mapped.mix);
+            pluginChainsRef.current = nextChains;
+            setChainForTarget(targetObj, getChain(nextChains, targetObj));
+          }
+          return;
+        }
         const currentParams = slot.source === 'builtin' ? readBuiltinParamsFromState(slot.state) : {};
         const range = Math.max(0.0001, mapped.descriptor.max - mapped.descriptor.min);
         const current = currentParams[mapped.paramId] ?? mapped.descriptor.defaultValue;
@@ -1628,18 +1679,14 @@ export default function App() {
         if (res.applied) {
           chainRuntime.setParamValue(focused.slotId, mapped.paramId, mapped.value);
           if (slot.source === 'builtin') {
-            const targetObj: ChainTarget =
-              focused.targetKey === 'master'
-                ? { type: 'master' }
-                : focused.targetKey === 'pad'
-                  ? { type: 'pad' }
-                  : { type: 'track', trackId: focused.targetKey.slice(6) };
             const prevChain = getChain(pluginChainsRef.current, targetObj);
             const nextChain = prevChain.map((s) =>
               s.id === slot.id
                 ? { ...s, state: { params: { ...readBuiltinParamsFromState(s.state), [mapped.paramId]: mapped.value } } }
                 : s,
             );
+            const nextChains: PluginChains = { ...pluginChainsRef.current, [focused.targetKey]: nextChain };
+            pluginChainsRef.current = nextChains;
             setChainForTarget(targetObj, nextChain);
           }
         }
@@ -7327,6 +7374,41 @@ export default function App() {
     [bpm, findPadById, handleUpdatePad, notify, setLiveLoopPadState]
   );
 
+  const handleBounceFm1ToPad = useCallback(
+    (buffer: AudioBuffer, name: string) => {
+      const padId = selectedPadIdRef.current;
+      const target = findPadById(padId);
+      if (!target) {
+        notify('Select a pad first to receive the FM-1 recording.', 'info');
+        return;
+      }
+      if (mpcAudio.isPadLooping(padId)) {
+        mpcAudio.stopLoopingPad(padId);
+        setLiveLoopPadState(padId, null);
+      }
+      mpcAudio.setPadBuffer(padId, buffer);
+      handleUpdatePad(padId, {
+        name,
+        shortLabel: 'FM-1',
+        recipeId: 'custom',
+        triggerMode: 'oneshot',
+        hasCustomSample: true,
+        startNorm: 0,
+        endNorm: 1,
+        layers: undefined,
+        layerPlayMode: undefined,
+        zoneLayout: undefined,
+        sourcePadId: undefined,
+        chopSampleId: undefined,
+        release: undefined,
+      });
+      setBufferRevision((r) => r + 1);
+      setProjectAudioRev((r) => r + 1);
+      notify(`Recorded FM-1 (${buffer.duration.toFixed(1)}s) to pad ${padId}.`, 'success');
+    },
+    [findPadById, handleUpdatePad, notify, setLiveLoopPadState]
+  );
+
   // Tempo-synced 4/4 sidechain pump: push settings to the engine, then keep quarter-note ducks queued
   useEffect(() => {
     mpcAudio.setSidechainPump(sidechainPumpDepth, sidechainPumpTarget);
@@ -7871,9 +7953,29 @@ export default function App() {
     bpm,
     onNoteOn: (noteName, velocity) => {
       ensureAudioReady();
+      if (activeScreenRef.current === 'fm1') {
+        if (emulatorViewRef.current === 'dx7') {
+          dx7Host.noteOn(noteNameToMidi(noteName), Math.round(velocity * 127));
+          return;
+        }
+        if (emulatorViewRef.current === 'fm1' && fm1Host.getTelemetry().status === 'running') {
+          fm1Host.noteOn(noteNameToMidi(noteName), Math.round(velocity * 127));
+          return;
+        }
+      }
       triggerNoteOn(noteName, velocity, false, 'midi');
     },
     onNoteOff: (noteName) => {
+      if (activeScreenRef.current === 'fm1') {
+        if (emulatorViewRef.current === 'dx7') {
+          dx7Host.noteOff(noteNameToMidi(noteName));
+          return;
+        }
+        if (emulatorViewRef.current === 'fm1' && fm1Host.getTelemetry().status === 'running') {
+          fm1Host.noteOff(noteNameToMidi(noteName));
+          return;
+        }
+      }
       triggerNoteOff(noteName, 'midi');
     },
     onPadDown: (padIndex, velocity) => {
@@ -8713,6 +8815,7 @@ export default function App() {
     { id: 'loops', label: 'Loop Circles' },
     { id: 'crte', label: 'CRTE Granular' },
     { id: 'polyseq', label: 'Poly Seq' },
+    { id: 'fm1', label: 'Emulators' },
   ];
 
   return (
@@ -8739,7 +8842,7 @@ export default function App() {
       </div>
 
       {/* Strict 3-Zone Top Bar */}
-      <header className="bg-[#0e1118] border-b border-[#222836] sticky top-0 z-30 safe-top safe-x">
+      <header className="bg-[#0e1118] border-b border-[#222836] sticky top-0 z-40 safe-top safe-x">
         <div className="max-w-[1440px] mx-auto px-3 sm:px-4 h-12 flex items-center justify-between gap-4 sm:gap-8">
           {/* Zone 1: Single-line Brand Wordmark */}
           <h1 className="font-display text-base sm:text-lg font-bold tracking-tight text-white whitespace-nowrap shrink-0">
@@ -8747,32 +8850,103 @@ export default function App() {
           </h1>
 
           {/* Zone 2: Clean Single-Line Navigation Links (Desktop) */}
-          <nav
-            aria-label="Workstation Views"
-            className="hidden md:flex items-center gap-4 xl:gap-5 overflow-x-auto no-scrollbar"
-          >
-            {navItems.map((item) => {
-              const active = activeScreen === item.id;
-              return (
-                <button
-                  key={item.id}
-                  type="button"
-                  onClick={() => {
-                    setActiveScreen(item.id);
-                    setMobileDeck((cur) => resolveMobileDeckForScreenNavigation(cur));
-                  }}
-                  aria-current={active ? 'page' : undefined}
-                  className={`py-1 text-sm font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer border-b-2 ${
-                    active
-                      ? 'text-white border-rose-500'
-                      : 'text-[#8e9ab0] hover:text-white border-transparent'
-                  }`}
+          <div className="hidden md:flex items-center gap-4 xl:gap-5 min-w-0">
+            <nav
+              aria-label="Workstation Views"
+              className="flex items-center gap-4 xl:gap-5 overflow-x-auto no-scrollbar min-w-0"
+            >
+              {navItems
+                .filter((item) => item.id !== 'fm1')
+                .map((item) => {
+                  const active = activeScreen === item.id;
+                  return (
+                    <button
+                      key={item.id}
+                      type="button"
+                      onClick={() => {
+                        setActiveScreen(item.id);
+                        setEmulatorMenuOpen(false);
+                        setMobileDeck((cur) => resolveMobileDeckForScreenNavigation(cur));
+                      }}
+                      aria-current={active ? 'page' : undefined}
+                      className={`py-1 text-sm font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer border-b-2 ${
+                        active
+                          ? 'text-white border-rose-500'
+                          : 'text-[#8e9ab0] hover:text-white border-transparent'
+                      }`}
+                    >
+                      {item.label}
+                    </button>
+                  );
+                })}
+            </nav>
+
+            {/* Emulators Dropdown (kept outside overflow-x-auto so popover never clips) */}
+            <div ref={emulatorMenuRef} className="relative shrink-0">
+              <button
+                type="button"
+                aria-haspopup="menu"
+                aria-expanded={emulatorMenuOpen}
+                onClick={() => setEmulatorMenuOpen((open) => !open)}
+                className={`inline-flex items-center gap-1 py-1 text-sm font-medium transition-colors whitespace-nowrap cursor-pointer border-b-2 ${
+                  activeScreen === 'fm1'
+                    ? 'text-white border-amber-400'
+                    : 'text-[#8e9ab0] hover:text-white border-transparent'
+                }`}
+              >
+                <span>Emulators</span>
+                <ChevronDown
+                  className={`w-3.5 h-3.5 transition-transform ${emulatorMenuOpen ? 'rotate-180 text-amber-300' : ''}`}
+                />
+              </button>
+
+              {emulatorMenuOpen && (
+                <div
+                  role="menu"
+                  aria-label="Emulators Menu"
+                  className="absolute right-0 top-full mt-2 w-80 rounded-lg border border-[#2a3245] bg-[#10141f] p-1.5 shadow-2xl z-50"
                 >
-                  {item.label}
-                </button>
-              );
-            })}
-          </nav>
+                  {EMULATOR_MENU_ITEMS.map((item) => {
+                    const selected = activeScreen === 'fm1' && emulatorView === item.id;
+                    return (
+                      <button
+                        key={item.id}
+                        type="button"
+                        role="menuitem"
+                        onClick={() => {
+                          setEmulatorView(item.id);
+                          setActiveScreen('fm1');
+                          setEmulatorMenuOpen(false);
+                          setMobileDeck((cur) => resolveMobileDeckForScreenNavigation(cur));
+                        }}
+                        className={`flex w-full flex-col gap-0.5 rounded-md px-2.5 py-2 text-left transition-colors cursor-pointer ${
+                          selected
+                            ? 'bg-amber-500/15 border border-amber-400/50 text-white'
+                            : 'border border-transparent text-[#cbd5e1] hover:bg-[#182032] hover:text-white'
+                        }`}
+                      >
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="text-xs font-bold">{item.label}</span>
+                          <span
+                            className={`rounded px-1.5 py-0.5 font-mono text-[9px] font-semibold uppercase ${
+                              item.badge === 'Live'
+                                ? 'bg-emerald-500/20 text-emerald-300'
+                                : 'bg-[#1c2333] text-amber-300'
+                            }`}
+                          >
+                            {item.badge}
+                          </span>
+                        </div>
+                        <span className="text-[11px] leading-snug text-[#8e9ab0]">
+                          {item.description}
+                        </span>
+                      </button>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+          </div>
 
           {/* Zone 3: Single Primary Action */}
           <div className="shrink-0">
@@ -9777,6 +9951,17 @@ export default function App() {
                 ensureAudioReady={ensureAudioReady}
                 onNotify={notify}
                 onBounceToPad={handleBounceCrteToPad}
+              />
+            )}
+
+            {activeScreen === 'fm1' && (
+              <EmulatorHubScreen
+                activeView={emulatorView}
+                onChangeView={setEmulatorView}
+                targetPadLabel={selectedPadId}
+                ensureAudioReady={ensureAudioReady}
+                onNotify={notify}
+                onBounceToPad={handleBounceFm1ToPad}
               />
             )}
 

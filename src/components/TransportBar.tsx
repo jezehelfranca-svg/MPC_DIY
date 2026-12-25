@@ -182,7 +182,7 @@ export const TransportBar: React.FC<TransportBarProps> = ({
   return (
     <section
       aria-label="MPC Transport Controls"
-      className="bg-[#12151e] border-b border-[#232836] px-2.5 sm:px-4 py-2 md:py-2.5 safe-x"
+      className="bg-[#12151e] border-b border-[#232836] px-2.5 sm:px-4 py-2 md:py-2.5 safe-x md:sticky md:top-[49px] md:z-30 md:shadow-[0_6px_18px_rgba(0,0,0,0.45)]"
     >
       {/* Shared hidden project file input (used by both mobile and desktop buttons) */}
       <input

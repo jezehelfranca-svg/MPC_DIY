@@ -112,3 +112,33 @@ export function mapKnobToParamList(
     descriptor,
   };
 }
+
+export type SlotKnobTarget =
+  | { kind: 'param'; paramId: string; value: number; descriptor: UnifiedParamDescriptor }
+  | { kind: 'bypass'; bypass: boolean }
+  | { kind: 'mix'; mix: number };
+
+/**
+ * Maps hardware knob index `0..7` (K1–K8 = CC20–27) for a focused plugin slot:
+ * - Indices `0..descriptors.length-1` map directly to plugin parameters.
+ * - When a plugin has fewer than 8 parameters:
+ *   - K8 (index 7, highest spare knob) controls slot dry/wet Mix (`0..1`).
+ *   - K7 (index 6, second-highest spare knob) toggles Bypass at `>= 0.5` when spare (`descriptors.length <= 6`).
+ * - Any other spare knob or out-of-range index returns `null`.
+ */
+export function mapKnobToSlotTarget(
+  descriptors: readonly UnifiedParamDescriptor[],
+  knobIndex0to7: number,
+  normalized0to1: number,
+): SlotKnobTarget | null {
+  if (!Number.isFinite(knobIndex0to7)) return null;
+  const idx = Math.trunc(knobIndex0to7);
+  if (idx < 0 || idx >= MAX_MAPPED_KNOBS) return null;
+  const mapped = mapKnobToParamList(descriptors, idx, normalized0to1);
+  if (mapped) return { kind: 'param', ...mapped };
+  const norm = Number.isFinite(normalized0to1) ? Math.min(1, Math.max(0, normalized0to1)) : 0;
+  if (idx === MAX_MAPPED_KNOBS - 1) return { kind: 'mix', mix: norm };
+  if (idx === MAX_MAPPED_KNOBS - 2) return { kind: 'bypass', bypass: norm >= 0.5 };
+  return null;
+}
+

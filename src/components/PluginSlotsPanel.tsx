@@ -130,6 +130,16 @@ function formatParamValue(desc: UnifiedParamDescriptor, value: number): string {
   return desc.unit ? `${formatted} ${desc.unit}` : formatted;
 }
 
+function sameParamValues(a: Record<string, number>, b: Record<string, number>): boolean {
+  const keysA = Object.keys(a);
+  const keysB = Object.keys(b);
+  if (keysA.length !== keysB.length) return false;
+  for (const k of keysA) {
+    if (Math.abs((a[k] ?? Number.NaN) - (b[k] ?? Number.NaN)) > 1e-6) return false;
+  }
+  return true;
+}
+
 const SlotKnobs: React.FC<SlotKnobsProps> = ({ slot, runtime, descriptors, isFocused, onParamChange }) => {
   const [liveValues, setLiveValues] = useState<Record<string, number>>(() =>
     slot.source === 'builtin' ? readBuiltinParamsFromState(slot.state) : {},
@@ -142,13 +152,30 @@ const SlotKnobs: React.FC<SlotKnobsProps> = ({ slot, runtime, descriptors, isFoc
     }
     if (!runtime) return;
     let cancelled = false;
-    void runtime.getParamValues(slot.id).then((vals) => {
-      if (!cancelled && Object.keys(vals).length > 0) setLiveValues(vals);
-    });
+    let inFlight = false;
+    const refresh = () => {
+      if (cancelled || inFlight) return;
+      inFlight = true;
+      void runtime.getParamValues(slot.id).then((vals) => {
+        if (!cancelled && Object.keys(vals).length > 0) {
+          setLiveValues((prev) => (sameParamValues(prev, vals) ? prev : vals));
+        }
+      }).finally(() => {
+        inFlight = false;
+      });
+    };
+    refresh();
+    if (!isFocused) {
+      return () => {
+        cancelled = true;
+      };
+    }
+    const timer = window.setInterval(refresh, 100);
     return () => {
       cancelled = true;
+      window.clearInterval(timer);
     };
-  }, [runtime, slot.id, slot.source, slot.state]);
+  }, [runtime, slot.id, slot.source, slot.state, isFocused]);
 
   if (descriptors.length === 0) {
     return (
@@ -490,6 +517,11 @@ export const PluginSlotsPanel: React.FC<PluginSlotsPanelProps> = ({
                     onClick={() => commit(setSlotBypass(chains(), target, slot.id, !slot.bypass))}
                     className={toggleClass(slot.bypass, 'rose')}
                   >
+                    {isFocused && descriptors.length <= 6 && (
+                      <span className="rounded bg-amber-500/30 px-1 font-mono text-[9px] font-bold text-amber-200">
+                        K7
+                      </span>
+                    )}
                     Bypass
                   </button>
                   {!isBuiltin && (
@@ -559,8 +591,13 @@ export const PluginSlotsPanel: React.FC<PluginSlotsPanelProps> = ({
 
               <div className="flex min-h-[44px] flex-col justify-center gap-0.5 sm:min-h-0">
                 <div className="flex items-baseline justify-between text-[10px]">
-                  <label htmlFor={mixId} className="text-[#96a2b8]">
-                    Mix
+                  <label htmlFor={mixId} className="flex items-center gap-1 text-[#96a2b8]">
+                    {isFocused && descriptors.length <= 7 && (
+                      <span className="rounded bg-amber-500/30 px-1 font-mono text-[9px] font-bold text-amber-200">
+                        K8
+                      </span>
+                    )}
+                    <span>Mix</span>
                   </label>
                   <span className="font-mono tabular-nums text-sky-300">{Math.round(slot.mix * 100)}%</span>
                 </div>

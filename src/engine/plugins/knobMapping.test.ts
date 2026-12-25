@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import {
   buildWamParamDescriptors,
   mapKnobToParamList,
+  mapKnobToSlotTarget,
   paramValueToNorm,
   scaleNormToParam,
 } from './knobMapping';
@@ -63,3 +64,72 @@ test('mapKnobToParamList maps K1..K8 (0..7) and rejects out-of-range indices', (
   assert.equal(mapKnobToParamList(desc, -1, 0.5), null);
   assert.equal(mapKnobToParamList(desc, 8, 0.5), null);
 });
+
+function makeDesc(count: number) {
+  const info: Record<string, unknown> = {};
+  for (let i = 0; i < count; i++) {
+    info[`p${i + 1}`] = { minValue: 0, maxValue: 10, defaultValue: 0 };
+  }
+  return buildWamParamDescriptors(info, count);
+}
+
+test('mapKnobToSlotTarget: 4-param plugin maps K1-K4 to params, K7 to bypass, K8 to mix', () => {
+  const desc = makeDesc(4);
+  for (let k = 0; k < 4; k++) {
+    const t = mapKnobToSlotTarget(desc, k, 0.5);
+    assert.equal(t?.kind, 'param');
+    if (t?.kind === 'param') {
+      assert.equal(t.paramId, `p${k + 1}`);
+      assert.equal(t.value, 5);
+    }
+  }
+  assert.equal(mapKnobToSlotTarget(desc, 4, 0.5), null);
+  assert.equal(mapKnobToSlotTarget(desc, 5, 0.5), null);
+  assert.deepEqual(mapKnobToSlotTarget(desc, 6, 0), { kind: 'bypass', bypass: false });
+  assert.deepEqual(mapKnobToSlotTarget(desc, 6, 0.49), { kind: 'bypass', bypass: false });
+  assert.deepEqual(mapKnobToSlotTarget(desc, 6, 0.5), { kind: 'bypass', bypass: true });
+  assert.deepEqual(mapKnobToSlotTarget(desc, 6, 1), { kind: 'bypass', bypass: true });
+  assert.deepEqual(mapKnobToSlotTarget(desc, 7, 0.25), { kind: 'mix', mix: 0.25 });
+  assert.deepEqual(mapKnobToSlotTarget(desc, 7, -0.5), { kind: 'mix', mix: 0 });
+  assert.deepEqual(mapKnobToSlotTarget(desc, 7, 1.5), { kind: 'mix', mix: 1 });
+  assert.deepEqual(mapKnobToSlotTarget(desc, 7, Number.NaN), { kind: 'mix', mix: 0 });
+});
+
+test('mapKnobToSlotTarget: 7-param plugin keeps K7 as param 7 and only K8 as mix', () => {
+  const desc = makeDesc(7);
+  const k7 = mapKnobToSlotTarget(desc, 6, 0.8);
+  assert.equal(k7?.kind, 'param');
+  if (k7?.kind === 'param') {
+    assert.equal(k7.paramId, 'p7');
+    assert.equal(k7.value, 8);
+  }
+  assert.deepEqual(mapKnobToSlotTarget(desc, 7, 0.6), { kind: 'mix', mix: 0.6 });
+});
+
+test('mapKnobToSlotTarget: 8+ param plugin uses K1-K8 for params with no spare fallback', () => {
+  const desc = makeDesc(10);
+  for (let k = 0; k < 8; k++) {
+    const t = mapKnobToSlotTarget(desc, k, 0.3);
+    assert.equal(t?.kind, 'param');
+    if (t?.kind === 'param') {
+      assert.equal(t.paramId, `p${k + 1}`);
+      assert.equal(t.value, 3);
+    }
+  }
+  assert.equal(mapKnobToSlotTarget(desc, -1, 0.5), null);
+  assert.equal(mapKnobToSlotTarget(desc, 8, 0.5), null);
+  assert.equal(mapKnobToSlotTarget(desc, Number.NaN, 0.5), null);
+});
+
+test('mapKnobToSlotTarget: 0-param and 6-param plugins still expose K7 bypass and K8 mix', () => {
+  assert.equal(mapKnobToSlotTarget([], 0, 0.5), null);
+  assert.equal(mapKnobToSlotTarget([], 5, 0.5), null);
+  assert.deepEqual(mapKnobToSlotTarget([], 6, 0.5), { kind: 'bypass', bypass: true });
+  assert.deepEqual(mapKnobToSlotTarget([], 7, 0.4), { kind: 'mix', mix: 0.4 });
+
+  const desc6 = makeDesc(6);
+  assert.equal(mapKnobToSlotTarget(desc6, 5, 0.2)?.kind, 'param');
+  assert.deepEqual(mapKnobToSlotTarget(desc6, 6, 0.2), { kind: 'bypass', bypass: false });
+  assert.deepEqual(mapKnobToSlotTarget(desc6, 7, 0.9), { kind: 'mix', mix: 0.9 });
+});
+

@@ -36,20 +36,34 @@ export const WamInstrumentGuiModal: React.FC<WamInstrumentGuiModalProps> = ({
   useEffect(() => {
     if (!open || !instrument) return;
     let alive = true;
+    let inFlight = false;
     const loadMeta = async () => {
-      const ds = instrument.getParamDescriptors();
-      const vs = await instrument.getParamValues();
-      if (!alive) return;
-      setDescriptors(ds);
-      setValues(vs);
+      if (!alive || inFlight) return;
+      inFlight = true;
+      try {
+        const ds = instrument.getParamDescriptors();
+        const vs = await instrument.getParamValues();
+        if (!alive) return;
+        setDescriptors((prev) => (prev.length === ds.length && prev.every((d, i) => d.id === ds[i]?.id) ? prev : ds));
+        setValues((prev) => {
+          const keysA = Object.keys(prev);
+          const keysB = Object.keys(vs);
+          if (keysA.length === keysB.length && keysA.every((k) => Math.abs((prev[k] ?? Number.NaN) - (vs[k] ?? Number.NaN)) <= 1e-6)) {
+            return prev;
+          }
+          return vs;
+        });
+      } finally {
+        inFlight = false;
+      }
     };
     void loadMeta();
-    const id = window.setInterval(() => void loadMeta(), 800);
+    const id = window.setInterval(() => void loadMeta(), isKnobFocused ? 100 : 800);
     return () => {
       alive = false;
       window.clearInterval(id);
     };
-  }, [open, instrument, pluginId]);
+  }, [open, instrument, pluginId, isKnobFocused]);
 
   useEffect(() => {
     const host = hostRef.current;
