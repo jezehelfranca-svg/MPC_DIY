@@ -655,7 +655,7 @@ function sanitizePad(saved: Raw, base: PadConfig, validPadIds: ReadonlySet<strin
     startNorm,
     endNorm,
     attack: num(saved.attack, 0.001, 0.5, base.attack),
-    decay: num(saved.decay, 0.05, 2.5, base.decay),
+    decay: num(saved.decay, 0.05, 600, base.decay),
     reverse: bool(saved.reverse, base.reverse),
     triggerMode: oneOf(saved.triggerMode, TRIGGER_MODES, base.triggerMode),
     chokeGroup: int(saved.chokeGroup, 0, 4, base.chokeGroup),

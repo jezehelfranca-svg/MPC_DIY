@@ -46,7 +46,7 @@ import { PianoRollScreen } from './components/PianoRollScreen';
 import { LoopCirclesScreen } from './components/LoopCirclesScreen';
 import { CrteGranularScreen } from './components/CrteGranularScreen';
 import { EmulatorHubScreen } from './components/EmulatorHubScreen';
-import { EMULATOR_MENU_ITEMS, type EmulatorViewId } from './engine/fm1/fm1Catalog';
+import { EMULATOR_MENU_ITEMS, prepareTakeChannels, type EmulatorViewId } from './engine/fm1/fm1Catalog';
 import { fm1Host } from './engine/fm1/fm1Host';
 import { dx7Host } from './engine/dx7/dx7Host';
 import { useCircleLooper } from './hooks/useCircleLooper';
@@ -7476,7 +7476,20 @@ export default function App() {
         mpcAudio.stopLoopingPad(padId);
         setLiveLoopPadState(padId, null);
       }
-      mpcAudio.setPadBuffer(padId, buffer);
+      // Trim leading/trailing silence and normalize so the pad's decay envelope starts at the first note
+      // and the take isn't left at a whisper-quiet recording level.
+      let take = buffer;
+      const prepared = mpcAudio.ctx
+        ? prepareTakeChannels(
+            Array.from({ length: buffer.numberOfChannels }, (_, ch) => buffer.getChannelData(ch)),
+            buffer.sampleRate
+          )
+        : null;
+      if (prepared && mpcAudio.ctx) {
+        take = mpcAudio.ctx.createBuffer(prepared.length, prepared[0].length, buffer.sampleRate);
+        prepared.forEach((c, ch) => take.copyToChannel(c as Float32Array<ArrayBuffer>, ch));
+      }
+      mpcAudio.setPadBuffer(padId, take);
       handleUpdatePad(padId, {
         name,
         shortLabel: engineLabel,
@@ -7485,6 +7498,14 @@ export default function App() {
         hasCustomSample: true,
         startNorm: 0,
         endNorm: 1,
+        // A previous sound's settings must not shape the take: the default 1.4 s decay faded every
+        // longer recording out, and tune/reverse/filter/choke would colour or cut it.
+        decay: Math.max(2.2, take.duration + 1),
+        tune: 0,
+        fineTune: 0,
+        reverse: false,
+        filterCutoff: 16000,
+        chokeGroup: 0,
         layers: undefined,
         layerPlayMode: undefined,
         zoneLayout: undefined,
@@ -7494,7 +7515,7 @@ export default function App() {
       });
       setBufferRevision((r) => r + 1);
       setProjectAudioRev((r) => r + 1);
-      notify(`Recorded ${engineLabel} (${buffer.duration.toFixed(1)}s) to pad ${padId}.`, 'success');
+      notify(`Recorded ${engineLabel} (${take.duration.toFixed(1)}s) to pad ${padId}.`, 'success');
     },
     [findPadById, handleUpdatePad, notify, setLiveLoopPadState]
   );
