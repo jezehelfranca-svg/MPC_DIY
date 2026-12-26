@@ -152,7 +152,9 @@ export const Dx7EmuScreen: React.FC<Dx7EmuScreenProps> = ({
     }
     setLoadingBank(true);
     try {
-      const res = await fetch(bank.url);
+      const bankUrl =
+        import.meta.env.MODE === 'single' ? (await import('../engine/dx7/dx7Inline')).inlineDx7Url(bank.url) : bank.url;
+      const res = await fetch(bankUrl);
       if (!res.ok) throw new Error(`Could not load ${bank.code} (HTTP ${res.status}).`);
       const buf = await res.arrayBuffer();
       const parsed = parseDx7Sysex(buf);

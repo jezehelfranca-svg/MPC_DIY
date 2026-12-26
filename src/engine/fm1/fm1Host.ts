@@ -122,7 +122,8 @@ export class Fm1Host {
         throw new Error('AudioWorklet is not supported in this browser.');
       }
       if (!this.workletLoadedFor.has(ctx)) {
-        await ctx.audioWorklet.addModule(DEFAULT_WORKLET_URL);
+        const workletUrl = import.meta.env.MODE === 'single' ? (await import('./fm1Inline')).inlineWorkletUrl : DEFAULT_WORKLET_URL;
+        await ctx.audioWorklet.addModule(workletUrl);
         this.workletLoadedFor.add(ctx);
       }
       if (this.node) return this.node;
@@ -190,7 +191,8 @@ export class Fm1Host {
 
   private async ensureWasm(): Promise<ArrayBuffer> {
     if (this.wasmBytes) return this.wasmBytes;
-    const res = await fetch(DEFAULT_WASM_URL);
+    const wasmUrl = import.meta.env.MODE === 'single' ? (await import('./fm1Inline')).inlineWasmUrl : DEFAULT_WASM_URL;
+    const res = await fetch(wasmUrl);
     if (!res.ok) throw new Error(`Failed to fetch fm1_web.wasm (${res.status}).`);
     this.wasmBytes = await res.arrayBuffer();
     return this.wasmBytes;
@@ -208,6 +210,13 @@ export class Fm1Host {
 
     try {
       let pkg = this.firmwareCache.get(cart.url);
+      if (!pkg && import.meta.env.MODE === 'single') {
+        const bundled = await (await import('./fm1Inline')).inlineFirmware(cart.url.split('/').pop() ?? '');
+        if (bundled) {
+          pkg = bundled;
+          this.firmwareCache.set(cart.url, pkg);
+        }
+      }
       if (!pkg) {
         const res = await fetch(cart.url);
         if (!res.ok) {
