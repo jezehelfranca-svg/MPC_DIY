@@ -551,3 +551,39 @@ export function isSilentBuffer(buf: AudioBuffer, threshold = 0.001): boolean {
   }
   return true;
 }
+
+/**
+ * Prepares a recorded emulator take for a pad: trims leading/trailing silence (so the pad's decay
+ * envelope starts at the first note instead of fading out during a quiet intro) and normalizes the peak.
+ * Pure on channel arrays; returns null when the take is silent.
+ */
+export function prepareTakeChannels(
+  channels: readonly Float32Array[],
+  sampleRate: number,
+  opts: { threshold?: number; leadSec?: number; tailSec?: number; targetPeak?: number; maxBoost?: number } = {},
+): Float32Array[] | null {
+  const { threshold = 0.004, leadSec = 0.01, tailSec = 0.15, targetPeak = 0.9, maxBoost = 8 } = opts;
+  if (channels.length === 0) return null;
+  const len = Math.min(...channels.map((c) => c.length));
+  let first = -1;
+  let last = -1;
+  let peak = 0;
+  for (let i = 0; i < len; i++) {
+    let a = 0;
+    for (const c of channels) a = Math.max(a, Math.abs(c[i]));
+    if (a > peak) peak = a;
+    if (a > threshold) {
+      if (first < 0) first = i;
+      last = i;
+    }
+  }
+  if (first < 0 || peak <= 0) return null;
+  const start = Math.max(0, first - Math.round(leadSec * sampleRate));
+  const end = Math.min(len, last + 1 + Math.round(tailSec * sampleRate));
+  const boost = Math.min(maxBoost, Math.max(1, targetPeak / peak));
+  return channels.map((c) => {
+    const out = c.slice(start, end);
+    if (boost !== 1) for (let i = 0; i < out.length; i++) out[i] *= boost;
+    return out;
+  });
+}
