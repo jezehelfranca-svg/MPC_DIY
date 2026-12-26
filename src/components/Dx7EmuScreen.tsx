@@ -23,7 +23,7 @@ import {
   type Dx7InstalledBank,
 } from '../engine/dx7/dx7BankCatalog';
 import { dx7Host, type Dx7Telemetry } from '../engine/dx7/dx7Host';
-import { FM1_KEYS } from '../engine/fm1/fm1Catalog';
+import { FM1_KEYS, isSilentBuffer } from '../engine/fm1/fm1Catalog';
 
 export interface Dx7EmuScreenProps {
   targetPadLabel: string;
@@ -189,6 +189,18 @@ export const Dx7EmuScreen: React.FC<Dx7EmuScreenProps> = ({
     });
   }, []);
 
+  // Leaving this screen mid-take must not strand the recording (its Stop button lives here): finish it into the pad.
+  const bounceRef = useRef(onBounceToPad);
+  bounceRef.current = onBounceToPad;
+  useEffect(
+    () => () => {
+      if (!dx7Host.getTelemetry().isRecording) return;
+      const buf = dx7Host.stopRecording();
+      if (buf && buf.length > 0 && !isSilentBuffer(buf)) bounceRef.current(buf, `DX7 ${dx7Host.getTelemetry().patchName}`.slice(0, 22));
+    },
+    []
+  );
+
   useEffect(() => {
     if (!telemetry.isRecording) {
       setRecSec(0);
@@ -221,6 +233,10 @@ export const Dx7EmuScreen: React.FC<Dx7EmuScreenProps> = ({
         onNotify('No audio captured from DX7.', 'error');
         return;
       }
+      if (isSilentBuffer(buf)) {
+        onNotify('The take was silent, so the pad was left unchanged. Play some notes while recording.', 'error');
+        return;
+      }
       onBounceToPad(buf, `DX7 ${telemetry.patchName}`.slice(0, 22));
       return;
     }
@@ -229,7 +245,10 @@ export const Dx7EmuScreen: React.FC<Dx7EmuScreenProps> = ({
       return;
     }
     await dx7Host.ensureEngine();
-    dx7Host.startRecording();
+    if (!dx7Host.startRecording()) {
+      onNotify('DX7 could not start recording. Wait for the engine to load, then try again.', 'error');
+      return;
+    }
     onNotify(`Recording DX7 → Pad ${targetPadLabel}…`, 'info');
   };
 

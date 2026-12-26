@@ -540,3 +540,14 @@ export function computeCpuPercent(busyMs: number, frames: number, quanta: number
   if (!(budgetMs > 0)) return 0;
   return Math.min(999, Math.round((busyMs / budgetMs) * 100));
 }
+
+/** True when an AudioBuffer holds no audible signal (peak below about -60 dBFS on every channel). */
+export function isSilentBuffer(buf: AudioBuffer, threshold = 0.001): boolean {
+  for (let ch = 0; ch < buf.numberOfChannels; ch++) {
+    const d = buf.getChannelData(ch);
+    for (let i = 0; i < d.length; i++) {
+      if (Math.abs(d[i]) > threshold) return false;
+    }
+  }
+  return true;
+}

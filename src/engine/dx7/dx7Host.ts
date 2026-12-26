@@ -381,6 +381,20 @@ export class Dx7Host {
     buf.getChannelData(1).set(right.length === left.length ? right : left);
     return buf;
   }
+
+  cancelRecording(): void {
+    if (!this.isRecording) return;
+    this.isRecording = false;
+    if (this.captureNode) {
+      try { this.captureNode.onaudioprocess = null; } catch { /* ignore */ }
+      try { this.outGain?.disconnect(this.captureNode); } catch { /* ignore */ }
+      try { this.captureNode.disconnect(); } catch { /* ignore */ }
+      this.captureNode = null;
+    }
+    this.captureLeft = [];
+    this.captureRight = [];
+    this.emit();
+  }
 }
 
 export const dx7Host = new Dx7Host();

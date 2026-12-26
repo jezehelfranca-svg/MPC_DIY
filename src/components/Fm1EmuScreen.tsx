@@ -22,6 +22,7 @@ import {
   validateFirmwareBytes,
   type Fm1Cartridge,
   type Fm1EncoderDef,
+  isSilentBuffer,
 } from '../engine/fm1/fm1Catalog';
 import { fm1Host, type Fm1Telemetry } from '../engine/fm1/fm1Host';
 
@@ -179,6 +180,18 @@ export const Fm1EmuScreen: React.FC<Fm1EmuScreenProps> = ({
     });
   }, []);
 
+  // Leaving this screen mid-take must not strand the recording (its Stop button lives here): finish it into the pad.
+  const bounceRef = useRef(onBounceToPad);
+  bounceRef.current = onBounceToPad;
+  useEffect(
+    () => () => {
+      if (!fm1Host.getTelemetry().isRecording) return;
+      const buf = fm1Host.stopRecording();
+      if (buf && buf.length > 0 && !isSilentBuffer(buf)) bounceRef.current(buf, `FM1 ${(fm1Host.getTelemetry().cartridgeName ?? 'FM-1').slice(0, 18)}`);
+    },
+    []
+  );
+
   useEffect(() => {
     if (!telemetry.isRecording) {
       setRecSec(0);
@@ -222,6 +235,10 @@ export const Fm1EmuScreen: React.FC<Fm1EmuScreenProps> = ({
         onNotify('No audio captured from FM-1.', 'error');
         return;
       }
+      if (isSilentBuffer(buf)) {
+        onNotify('The take was silent, so the pad was left unchanged. Play notes (MIDI channel ' + telemetry.midiChannel + ') while recording.', 'error');
+        return;
+      }
       const label = (telemetry.cartridgeName ?? 'FM-1').slice(0, 18);
       onBounceToPad(buf, `FM1 ${label}`);
       return;
@@ -230,7 +247,10 @@ export const Fm1EmuScreen: React.FC<Fm1EmuScreenProps> = ({
       onNotify('Boot a cartridge first before recording to a pad.', 'info');
       return;
     }
-    fm1Host.startRecording();
+    if (!fm1Host.startRecording()) {
+      onNotify('FM-1 could not start recording. Make sure a cartridge is running, then try again.', 'error');
+      return;
+    }
     onNotify(`Recording FM-1 → Pad ${targetPadLabel}…`, 'info');
   };
 
