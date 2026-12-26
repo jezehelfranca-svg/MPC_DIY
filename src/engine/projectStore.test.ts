@@ -104,7 +104,7 @@ test('serialize/deserialize round-trip dedupes shared audio and restores state',
 
   const padBanks = createDefaultPadConfigs();
   padBanks.C = padBanks.C.map((p) => ({ ...p, hasCustomSample: true, chopSampleId: 'chop-xyz', sourcePadId: 'C01' }));
-  padBanks.D[0] = { ...padBanks.D[0], hasCustomSample: true, gain: 1.2, tune: -5 };
+  padBanks.D[0] = { ...padBanks.D[0], hasCustomSample: true, gain: 1.2, tune: -5, decay: 12.5 };
 
   const project = serializeProject(
     makeSnapshot({ padBanks, padAudio, liveLayers: [{ seqId: DEMO_SEQUENCES[1].id, muted: false, volume: 0.7 }] })
@@ -128,6 +128,7 @@ test('serialize/deserialize round-trip dedupes shared audio and restores state',
   assert.deepEqual(restored.mixer, project.mixer);
   assert.equal(restored.padBanks.D[0].gain, 1.2);
   assert.equal(restored.padBanks.D[0].tune, -5);
+  assert.equal(restored.padBanks.D[0].decay, 12.5, 'long emulator takes keep a duration-based decay across save/load');
   assert.equal(restored.padBanks.C[4].hasCustomSample, true);
   assert.equal(restored.padBanks.C[4].sourcePadId, 'C01');
 
