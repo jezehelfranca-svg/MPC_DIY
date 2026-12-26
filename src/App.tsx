@@ -8061,9 +8061,12 @@ export default function App() {
     for (const m of keybedEmulatorNotesRef.current.values()) releaseEmulatorMidi(m);
     keybedEmulatorNotesRef.current.clear();
   }, [releaseEmulatorMidi]);
+  const prevEmulatorTargetRef = useRef<string | null>(null);
   useEffect(() => {
     const target = resolveEmulatorNoteTarget(activeScreen, emulatorView, fm1Host.getTelemetry().status === 'running');
-    if (!target) releaseAllEmulatorNotes();
+    // Release on any target change too (FM-1 <-> DX7), not only when routing is lost
+    if (target !== prevEmulatorTargetRef.current) releaseAllEmulatorNotes();
+    prevEmulatorTargetRef.current = target;
   }, [activeScreen, emulatorView, releaseAllEmulatorNotes]);
 
   const midi = useMidiInputs({
@@ -8511,6 +8514,11 @@ export default function App() {
         }
         if (key === 'x') {
           setBaseOctave((o) => Math.min(5, o + 1));
+          return;
+        }
+        // Pad shortcuts that are not note keys (Q, R, C, V, 1-4...) must not hit pads here
+        if (PIANO_KEY_MAP_OFFSETS[key] === undefined && PAD_KEYBOARD_SHORTCUTS[key] !== undefined) {
+          e.preventDefault();
           return;
         }
         const emuMapping = PIANO_KEY_MAP_OFFSETS[key];
