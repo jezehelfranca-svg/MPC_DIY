@@ -1,4 +1,5 @@
 import React, { useEffect, useRef, useState } from 'react';
+import { EmulatorRecStatus, type EmulatorRecResult } from './EmulatorRecStatus';
 import {
   Circle,
   Cpu,
@@ -30,7 +31,8 @@ export interface Fm1EmuScreenProps {
   targetPadLabel: string;
   ensureAudioReady: () => boolean;
   onNotify: (text: string, tone?: 'info' | 'success' | 'error') => void;
-  onBounceToPad: (buffer: AudioBuffer, name: string) => void;
+  /** Saves the take to the selected pad; returns the saved (trimmed) duration in seconds, or undefined when nothing was saved. */
+  onBounceToPad: (buffer: AudioBuffer, name: string) => number | undefined;
 }
 
 const WHITE_KEYS = FM1_KEYS.filter((k) => !k.isBlack);
@@ -228,29 +230,41 @@ export const Fm1EmuScreen: React.FC<Fm1EmuScreenProps> = ({
     onNotify(`Booting ${file.name}…`, 'info');
   };
 
+  const [recResult, setRecResult] = useState<EmulatorRecResult | null>(null);
+  const report = (text: string, tone: EmulatorRecResult['tone']) => {
+    setRecResult({ tone, text });
+    onNotify(text, tone);
+  };
+
   const handleToggleRecord = () => {
     if (telemetry.isRecording) {
       const buf = fm1Host.stopRecording();
       if (!buf || buf.length === 0) {
-        onNotify('No audio captured from FM-1.', 'error');
+        report('No audio captured from FM-1.', 'error');
         return;
       }
       if (isSilentBuffer(buf)) {
-        onNotify('The take was silent, so the pad was left unchanged. Play notes (MIDI channel ' + telemetry.midiChannel + ') while recording.', 'error');
+        report('The take was silent, so the pad was left unchanged. Play notes (MIDI channel ' + telemetry.midiChannel + ') while recording.', 'error');
         return;
       }
       const label = (telemetry.cartridgeName ?? 'FM-1').slice(0, 18);
-      onBounceToPad(buf, `FM1 ${label}`);
+      const savedSec = onBounceToPad(buf, `FM1 ${label}`);
+      setRecResult(
+        savedSec === undefined
+          ? { tone: 'error', text: 'The take was not saved to a pad.' }
+          : { tone: 'success', text: `Recorded ${savedSec.toFixed(1)}s of FM-1 → pad ${targetPadLabel}` }
+      );
       return;
     }
     if (telemetry.status !== 'running') {
-      onNotify('Boot a cartridge first before recording to a pad.', 'info');
+      report('Boot a cartridge first before recording to a pad.', 'info');
       return;
     }
     if (!fm1Host.startRecording()) {
-      onNotify('FM-1 could not start recording. Make sure a cartridge is running, then try again.', 'error');
+      report('FM-1 could not start recording. Make sure a cartridge is running, then try again.', 'error');
       return;
     }
+    setRecResult(null);
     onNotify(`Recording FM-1 → Pad ${targetPadLabel}…`, 'info');
   };
 
@@ -383,6 +397,8 @@ export const Fm1EmuScreen: React.FC<Fm1EmuScreenProps> = ({
               </>
             )}
           </button>
+
+          <EmulatorRecStatus isRecording={telemetry.isRecording} recSec={recSec} targetPadLabel={targetPadLabel} result={recResult} />
 
           <button
             type="button"

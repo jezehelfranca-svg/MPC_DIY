@@ -1,4 +1,5 @@
 import React, { useEffect, useRef, useState } from 'react';
+import { EmulatorRecStatus, type EmulatorRecResult } from './EmulatorRecStatus';
 import {
   ChevronLeft,
   ChevronRight,
@@ -29,7 +30,8 @@ export interface Dx7EmuScreenProps {
   targetPadLabel: string;
   ensureAudioReady: () => boolean;
   onNotify: (text: string, tone?: 'info' | 'success' | 'error') => void;
-  onBounceToPad: (buffer: AudioBuffer, name: string) => void;
+  /** Saves the take to the selected pad; returns the saved (trimmed) duration in seconds, or undefined when nothing was saved. */
+  onBounceToPad: (buffer: AudioBuffer, name: string) => number | undefined;
 }
 
 const WHITE_KEYS = FM1_KEYS.filter((k) => !k.isBlack);
@@ -226,29 +228,41 @@ export const Dx7EmuScreen: React.FC<Dx7EmuScreenProps> = ({
     onNotify(`Loaded ${res.patches.length} DX7 voice(s) from ${file.name}.`, 'success');
   };
 
+  const [recResult, setRecResult] = useState<EmulatorRecResult | null>(null);
+  const report = (text: string, tone: EmulatorRecResult['tone']) => {
+    setRecResult({ tone, text });
+    onNotify(text, tone);
+  };
+
   const handleToggleRecord = async () => {
     if (telemetry.isRecording) {
       const buf = dx7Host.stopRecording();
       if (!buf || buf.length === 0) {
-        onNotify('No audio captured from DX7.', 'error');
+        report('No audio captured from DX7.', 'error');
         return;
       }
       if (isSilentBuffer(buf)) {
-        onNotify('The take was silent, so the pad was left unchanged. Play some notes while recording.', 'error');
+        report('The take was silent, so the pad was left unchanged. Play some notes while recording.', 'error');
         return;
       }
-      onBounceToPad(buf, `DX7 ${telemetry.patchName}`.slice(0, 22));
+      const savedSec = onBounceToPad(buf, `DX7 ${telemetry.patchName}`.slice(0, 22));
+      setRecResult(
+        savedSec === undefined
+          ? { tone: 'error', text: 'The take was not saved to a pad.' }
+          : { tone: 'success', text: `Recorded ${savedSec.toFixed(1)}s of DX7 → pad ${targetPadLabel}` }
+      );
       return;
     }
     if (!ensureAudioReady()) {
-      onNotify('Click anywhere or Enable Audio first.', 'error');
+      report('Click anywhere or Enable Audio first.', 'error');
       return;
     }
     await dx7Host.ensureEngine();
     if (!dx7Host.startRecording()) {
-      onNotify('DX7 could not start recording. Wait for the engine to load, then try again.', 'error');
+      report('DX7 could not start recording. Wait for the engine to load, then try again.', 'error');
       return;
     }
+    setRecResult(null);
     onNotify(`Recording DX7 → Pad ${targetPadLabel}…`, 'info');
   };
 
@@ -384,6 +398,8 @@ export const Dx7EmuScreen: React.FC<Dx7EmuScreenProps> = ({
               </>
             )}
           </button>
+
+          <EmulatorRecStatus isRecording={telemetry.isRecording} recSec={recSec} targetPadLabel={targetPadLabel} result={recResult} />
 
           <button
             type="button"
