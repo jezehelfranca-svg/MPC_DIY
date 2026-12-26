@@ -23,7 +23,7 @@ import {
   type Dx7InstalledBank,
 } from '../engine/dx7/dx7BankCatalog';
 import { dx7Host, type Dx7Telemetry } from '../engine/dx7/dx7Host';
-import { FM1_KEYS } from '../engine/fm1/fm1Catalog';
+import { FM1_KEYS, isSilentBuffer } from '../engine/fm1/fm1Catalog';
 
 export interface Dx7EmuScreenProps {
   targetPadLabel: string;
@@ -196,7 +196,7 @@ export const Dx7EmuScreen: React.FC<Dx7EmuScreenProps> = ({
     () => () => {
       if (!dx7Host.getTelemetry().isRecording) return;
       const buf = dx7Host.stopRecording();
-      if (buf && buf.length > 0) bounceRef.current(buf, `DX7 ${dx7Host.getTelemetry().patchName}`.slice(0, 22));
+      if (buf && buf.length > 0 && !isSilentBuffer(buf)) bounceRef.current(buf, `DX7 ${dx7Host.getTelemetry().patchName}`.slice(0, 22));
     },
     []
   );
@@ -231,6 +231,10 @@ export const Dx7EmuScreen: React.FC<Dx7EmuScreenProps> = ({
       const buf = dx7Host.stopRecording();
       if (!buf || buf.length === 0) {
         onNotify('No audio captured from DX7.', 'error');
+        return;
+      }
+      if (isSilentBuffer(buf)) {
+        onNotify('The take was silent, so the pad was left unchanged. Play some notes while recording.', 'error');
         return;
       }
       onBounceToPad(buf, `DX7 ${telemetry.patchName}`.slice(0, 22));

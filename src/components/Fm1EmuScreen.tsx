@@ -22,6 +22,7 @@ import {
   validateFirmwareBytes,
   type Fm1Cartridge,
   type Fm1EncoderDef,
+  isSilentBuffer,
 } from '../engine/fm1/fm1Catalog';
 import { fm1Host, type Fm1Telemetry } from '../engine/fm1/fm1Host';
 
@@ -186,7 +187,7 @@ export const Fm1EmuScreen: React.FC<Fm1EmuScreenProps> = ({
     () => () => {
       if (!fm1Host.getTelemetry().isRecording) return;
       const buf = fm1Host.stopRecording();
-      if (buf && buf.length > 0) bounceRef.current(buf, `FM1 ${(fm1Host.getTelemetry().cartridgeName ?? 'FM-1').slice(0, 18)}`);
+      if (buf && buf.length > 0 && !isSilentBuffer(buf)) bounceRef.current(buf, `FM1 ${(fm1Host.getTelemetry().cartridgeName ?? 'FM-1').slice(0, 18)}`);
     },
     []
   );
@@ -232,6 +233,10 @@ export const Fm1EmuScreen: React.FC<Fm1EmuScreenProps> = ({
       const buf = fm1Host.stopRecording();
       if (!buf || buf.length === 0) {
         onNotify('No audio captured from FM-1.', 'error');
+        return;
+      }
+      if (isSilentBuffer(buf)) {
+        onNotify('The take was silent, so the pad was left unchanged. Play notes (MIDI channel ' + telemetry.midiChannel + ') while recording.', 'error');
         return;
       }
       const label = (telemetry.cartridgeName ?? 'FM-1').slice(0, 18);
