@@ -8051,6 +8051,8 @@ export default function App() {
   const heldEmulatorKeysRef = useRef(new HeldKeyNotes());
   // On-screen keybed: note name -> MIDI note actually sent to an emulator, so noteOff always matches
   const keybedEmulatorNotesRef = useRef(new Map<string, number>());
+  // MIDI-keyboard notes sent to an emulator, so their note-off still reaches it after a screen change
+  const midiEmulatorNotesRef = useRef(new Set<number>());
   // Release even if the screen changed since the press: a stuck note is worse than a redundant noteOff
   const releaseEmulatorMidi = useCallback((midiNote: number) => {
     fm1Host.noteOff(midiNote);
@@ -8060,24 +8062,36 @@ export default function App() {
     for (const m of heldEmulatorKeysRef.current.releaseAll()) releaseEmulatorMidi(m);
     for (const m of keybedEmulatorNotesRef.current.values()) releaseEmulatorMidi(m);
     keybedEmulatorNotesRef.current.clear();
+    for (const m of midiEmulatorNotesRef.current) releaseEmulatorMidi(m);
+    midiEmulatorNotesRef.current.clear();
   }, [releaseEmulatorMidi]);
-  const prevEmulatorTargetRef = useRef<string | null>(null);
+  // Whenever the screen or emulator changes, drop every held emulator note: the target may
+  // have changed (FM-1 <-> DX7) or been lost, and the cartridge can boot after the screen opens.
   useEffect(() => {
-    const target = resolveEmulatorNoteTarget(activeScreen, emulatorView, fm1Host.getTelemetry().status === 'running');
-    // Release on any target change too (FM-1 <-> DX7), not only when routing is lost
-    if (target !== prevEmulatorTargetRef.current) releaseAllEmulatorNotes();
-    prevEmulatorTargetRef.current = target;
+    releaseAllEmulatorNotes();
   }, [activeScreen, emulatorView, releaseAllEmulatorNotes]);
 
   const midi = useMidiInputs({
     bpm,
     onNoteOn: (noteName, velocity) => {
       ensureAudioReady();
-      if (sendEmulatorNote(noteNameToMidi(noteName), true, Math.round(velocity * 127))) return;
+      {
+        const m = noteNameToMidi(noteName);
+        if (sendEmulatorNote(m, true, Math.round(velocity * 127))) {
+          midiEmulatorNotesRef.current.add(m);
+          return;
+        }
+      }
       triggerNoteOn(noteName, velocity, false, 'midi');
     },
     onNoteOff: (noteName) => {
-      if (sendEmulatorNote(noteNameToMidi(noteName), false)) return;
+      {
+        const m = noteNameToMidi(noteName);
+        if (midiEmulatorNotesRef.current.delete(m)) {
+          releaseEmulatorMidi(m);
+          return;
+        }
+      }
       triggerNoteOff(noteName, 'midi');
     },
     onPadDown: (padIndex, velocity) => {
