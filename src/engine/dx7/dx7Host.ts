@@ -157,9 +157,10 @@ export class Dx7Host {
           throw new Error('AudioWorklet is not supported in this browser.');
         }
         if (!this.workletLoadedFor.has(ctx)) {
-          await ctx.audioWorklet.addModule(WASM_DATA_URL);
-          await ctx.audioWorklet.addModule(WASM_GLUE_URL);
-          await ctx.audioWorklet.addModule(WORKLET_URL);
+          const inline = import.meta.env.MODE === 'single' ? (await import('./dx7Inline')).inlineDx7Url : null;
+          for (const url of [WASM_DATA_URL, WASM_GLUE_URL, WORKLET_URL]) {
+            await ctx.audioWorklet.addModule(inline ? inline(url) : url);
+          }
           this.workletLoadedFor.add(ctx);
         }
 
