@@ -5,6 +5,7 @@
  * through Perform FX, Master Inserts, and can be resampled straight onto any MPC pad.
  */
 import { mpcAudio } from '../audioEngine';
+import { encodeMidiPitchBend } from './emulatorInput';
 import {
   FM1_POT_REST,
   computeCpuPercent,
@@ -31,6 +32,8 @@ export interface Fm1Telemetry {
   isRecording: boolean;
   recordSeconds: number;
   midiChannel: number;
+  /** MIDI notes currently held (from any source: MIDI, computer keys, on-screen). */
+  heldNotes: ReadonlySet<number>;
 }
 
 export interface Fm1FrameEvent {
@@ -63,6 +66,7 @@ export class Fm1Host {
   private halted = false;
   private potValue = FM1_POT_REST;
   private volume = 0.9;
+  private heldNotes: ReadonlySet<number> = new Set();
 
   // Live resampling capture onto an MPC pad
   private captureNode: ScriptProcessorNode | null = null;
@@ -88,6 +92,7 @@ export class Fm1Host {
       isRecording: this.isRecording,
       recordSeconds: this.isRecording ? Math.max(0, (performance.now() - this.captureStartMs) / 1000) : 0,
       midiChannel: this.midiChannel,
+      heldNotes: this.heldNotes,
     };
   }
 
@@ -336,18 +341,42 @@ export class Fm1Host {
 
   noteOn(midi: number, velocity0to127 = 100, channel = this.midiChannel): void {
     this.sendMidiBytes(encodeMidiNoteOn(channel, midi, velocity0to127));
+    this.setHeld(midi, velocity0to127 > 0);
   }
 
   noteOff(midi: number, channel = this.midiChannel): void {
     this.sendMidiBytes(encodeMidiNoteOff(channel, midi));
+    this.setHeld(midi, false);
+  }
+
+  private setHeld(midi: number, on: boolean): void {
+    if (this.heldNotes.has(midi) === on) return;
+    const next = new Set(this.heldNotes);
+    if (on) next.add(midi);
+    else next.delete(midi);
+    this.heldNotes = next;
+    this.emitState();
   }
 
   sendCC(cc: number, value0to127: number, channel = this.midiChannel): void {
     this.sendMidiBytes(encodeMidiCC(channel, cc, value0to127));
   }
 
+  sendPitchBend(semitones: number, channel = this.midiChannel): void {
+    this.sendMidiBytes(encodeMidiPitchBend(channel, semitones));
+  }
+
+  /** Mod wheel (CC1), normalized 0..1. */
+  sendModWheel(norm: number, channel = this.midiChannel): void {
+    this.sendCC(1, Math.round(Math.max(0, Math.min(1, norm)) * 127), channel);
+  }
+
   allNotesOff(): void {
     this.sendMidiBytes(encodeMidiAllNotesOff(this.midiChannel));
+    if (this.heldNotes.size > 0) {
+      this.heldNotes = new Set();
+      this.emitState();
+    }
     // Also release virtual matrix keys in case any key stayed latched.
     for (let id = 14; id <= 40; id++) {
       this.setKey(id, false);

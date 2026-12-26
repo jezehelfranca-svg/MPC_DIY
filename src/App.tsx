@@ -48,6 +48,7 @@ import { CrteGranularScreen } from './components/CrteGranularScreen';
 import { EmulatorHubScreen } from './components/EmulatorHubScreen';
 import { EMULATOR_MENU_ITEMS, prepareTakeChannels, type EmulatorViewId } from './engine/fm1/fm1Catalog';
 import { fm1Host } from './engine/fm1/fm1Host';
+import { HeldKeyNotes, resolveEmulatorNoteTarget } from './engine/fm1/emulatorInput';
 import { dx7Host } from './engine/dx7/dx7Host';
 import { useCircleLooper } from './hooks/useCircleLooper';
 import {
@@ -8060,30 +8061,60 @@ export default function App() {
     }, 0);
   }, []);
 
+  // Emulators screen: FM-1 / DX7 take live notes from MIDI keyboards, computer keys and the on-screen keybed.
+  const sendEmulatorNote = useCallback((midiNote: number, down: boolean, velocity = 100): boolean => {
+    const target = resolveEmulatorNoteTarget(
+      activeScreenRef.current,
+      emulatorViewRef.current,
+      fm1Host.getTelemetry().status === 'running'
+    );
+    if (!target) return false;
+    const host = target === 'dx7' ? dx7Host : fm1Host;
+    if (down) host.noteOn(midiNote, velocity);
+    else host.noteOff(midiNote);
+    return true;
+  }, []);
+  const heldEmulatorKeysRef = useRef(new HeldKeyNotes());
+  // On-screen keybed: note name -> MIDI note actually sent to an emulator, so noteOff always matches
+  const keybedEmulatorNotesRef = useRef(new Map<string, number>());
+  // MIDI-keyboard notes sent to an emulator, so their note-off still reaches it after a screen change
+  const midiEmulatorNotesRef = useRef(new Set<number>());
+  // Release even if the screen changed since the press: a stuck note is worse than a redundant noteOff
+  const releaseEmulatorMidi = useCallback((midiNote: number) => {
+    fm1Host.noteOff(midiNote);
+    dx7Host.noteOff(midiNote);
+  }, []);
+  const releaseAllEmulatorNotes = useCallback(() => {
+    for (const m of heldEmulatorKeysRef.current.releaseAll()) releaseEmulatorMidi(m);
+    for (const m of keybedEmulatorNotesRef.current.values()) releaseEmulatorMidi(m);
+    keybedEmulatorNotesRef.current.clear();
+    for (const m of midiEmulatorNotesRef.current) releaseEmulatorMidi(m);
+    midiEmulatorNotesRef.current.clear();
+  }, [releaseEmulatorMidi]);
+  // Whenever the screen or emulator changes, drop every held emulator note: the target may
+  // have changed (FM-1 <-> DX7) or been lost, and the cartridge can boot after the screen opens.
+  useEffect(() => {
+    releaseAllEmulatorNotes();
+  }, [activeScreen, emulatorView, releaseAllEmulatorNotes]);
+
   const midi = useMidiInputs({
     bpm,
     onNoteOn: (noteName, velocity) => {
       ensureAudioReady();
-      if (activeScreenRef.current === 'fm1') {
-        if (emulatorViewRef.current === 'dx7') {
-          dx7Host.noteOn(noteNameToMidi(noteName), Math.round(velocity * 127));
-          return;
-        }
-        if (emulatorViewRef.current === 'fm1' && fm1Host.getTelemetry().status === 'running') {
-          fm1Host.noteOn(noteNameToMidi(noteName), Math.round(velocity * 127));
+      {
+        const m = noteNameToMidi(noteName);
+        if (sendEmulatorNote(m, true, Math.round(velocity * 127))) {
+          midiEmulatorNotesRef.current.add(m);
           return;
         }
       }
       triggerNoteOn(noteName, velocity, false, 'midi');
     },
     onNoteOff: (noteName) => {
-      if (activeScreenRef.current === 'fm1') {
-        if (emulatorViewRef.current === 'dx7') {
-          dx7Host.noteOff(noteNameToMidi(noteName));
-          return;
-        }
-        if (emulatorViewRef.current === 'fm1' && fm1Host.getTelemetry().status === 'running') {
-          fm1Host.noteOff(noteNameToMidi(noteName));
+      {
+        const m = noteNameToMidi(noteName);
+        if (midiEmulatorNotesRef.current.delete(m)) {
+          releaseEmulatorMidi(m);
           return;
         }
       }
@@ -8109,6 +8140,11 @@ export default function App() {
       handlePadFxKnobRef.current(knobIndex, normalized);
     },
     onModWheel: (norm) => {
+      if (resolveEmulatorNoteTarget(activeScreenRef.current, emulatorViewRef.current, fm1Host.getTelemetry().status === 'running') === 'fm1') {
+        fm1Host.sendModWheel(norm);
+        setModWheel(norm);
+        return;
+      }
       setModWheel(norm);
       const cutoff = Math.round(180 + norm * norm * 10500);
       setPatch((prev) => {
@@ -8118,6 +8154,11 @@ export default function App() {
       });
     },
     onPitchBend: (semitones) => {
+      if (resolveEmulatorNoteTarget(activeScreenRef.current, emulatorViewRef.current, fm1Host.getTelemetry().status === 'running') === 'fm1') {
+        fm1Host.sendPitchBend(semitones);
+        setPitchBend(semitones);
+        return;
+      }
       setPitchBend(semitones);
       mpcAudio.setPitchBend(semitones);
     },
@@ -8499,6 +8540,36 @@ export default function App() {
         return;
       }
 
+      // Emulators screen (FM-1 / DX7): computer keys always play notes, never pads
+      if (
+        resolveEmulatorNoteTarget(
+          activeScreenRef.current,
+          emulatorViewRef.current,
+          fm1Host.getTelemetry().status === 'running'
+        )
+      ) {
+        if (key === 'z') {
+          setBaseOctave((o) => Math.max(1, o - 1));
+          return;
+        }
+        if (key === 'x') {
+          setBaseOctave((o) => Math.min(5, o + 1));
+          return;
+        }
+        // Pad shortcuts that are not note keys (Q, R, C, V, 1-4...) must not hit pads here
+        if (PIANO_KEY_MAP_OFFSETS[key] === undefined && PAD_KEYBOARD_SHORTCUTS[key] !== undefined) {
+          e.preventDefault();
+          return;
+        }
+        const emuMapping = PIANO_KEY_MAP_OFFSETS[key];
+        if (emuMapping) {
+          e.preventDefault();
+          const midi = noteNameToMidi(`${emuMapping.note}${baseOctave + emuMapping.octaveAdd}`);
+          if (heldEmulatorKeysRef.current.press(key, midi)) sendEmulatorNote(midi, true, 104);
+          return;
+        }
+      }
+
       if (key === 'm') {
         e.preventDefault();
         setPerformMode((m) => (m === 'mute' ? 'drums' : 'mute'));
@@ -8541,6 +8612,12 @@ export default function App() {
         return;
       }
       const key = e.key.toLowerCase();
+      // Emulator notes release by the MIDI note stored at press time, whatever the screen/octave is now
+      const heldEmuMidi = heldEmulatorKeysRef.current.release(key);
+      if (heldEmuMidi !== null) {
+        releaseEmulatorMidi(heldEmuMidi);
+        return;
+      }
       if (keyFocus === 'pads') {
         const padIdx = PAD_KEYBOARD_SHORTCUTS[key];
         if (padIdx !== undefined) handlePadUp(padIdx);
@@ -8555,6 +8632,7 @@ export default function App() {
     // Keys released while the window is unfocused never send keyup: drop every held state
     const onBlur = () => {
       setEraseKeyHeld(false);
+      releaseAllEmulatorNotes();
       erasingPadsRef.current.clear();
       for (const id of noteRepeatTimersRef.current.values()) window.clearInterval(id);
       noteRepeatTimersRef.current.clear();
@@ -8585,6 +8663,9 @@ export default function App() {
     handleUndo,
     keyFocus,
     notify,
+    releaseAllEmulatorNotes,
+    releaseEmulatorMidi,
+    sendEmulatorNote,
     setPianoRollNotes,
     triggerNoteOff,
     triggerNoteOn,
@@ -10476,18 +10557,45 @@ export default function App() {
           onResetQuickPatches={handleResetQuickPatches}
           onPitchBendChange={(st) => {
             setPitchBend(st);
+            if (
+              resolveEmulatorNoteTarget(activeScreenRef.current, emulatorViewRef.current, fm1Host.getTelemetry().status === 'running') === 'fm1'
+            ) {
+              fm1Host.sendPitchBend(st);
+              return;
+            }
             mpcAudio.setPitchBend(st);
           }}
           onModWheelChange={(norm) => {
             setModWheel(norm);
+            if (
+              resolveEmulatorNoteTarget(activeScreenRef.current, emulatorViewRef.current, fm1Host.getTelemetry().status === 'running') === 'fm1'
+            ) {
+              fm1Host.sendModWheel(norm);
+              return;
+            }
             const cutoff = Math.round(180 + norm * norm * 10500);
             // Mod wheel is a performance controller: it moves the filter without undo steps
             const next = sanitizePatch({ ...patch, filter: { ...patch.filter, frequency: cutoff } });
             setPatch(next);
             mpcAudio.applyPatch(next);
           }}
-          onNoteOn={(n, v) => triggerNoteOn(n, v)}
-          onNoteOff={triggerNoteOff}
+          onNoteOn={(n, v) => {
+            const midi = noteNameToMidi(n);
+            if (sendEmulatorNote(midi, true, Math.round((v ?? 0.84) * 127))) {
+              keybedEmulatorNotesRef.current.set(n, midi);
+              return;
+            }
+            triggerNoteOn(n, v);
+          }}
+          onNoteOff={(n) => {
+            const midi = keybedEmulatorNotesRef.current.get(n);
+            if (midi !== undefined) {
+              keybedEmulatorNotesRef.current.delete(n);
+              releaseEmulatorMidi(midi);
+              return;
+            }
+            triggerNoteOff(n);
+          }}
         />
         </div>
       </main>
