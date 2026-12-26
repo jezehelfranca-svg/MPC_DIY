@@ -189,6 +189,18 @@ export const Dx7EmuScreen: React.FC<Dx7EmuScreenProps> = ({
     });
   }, []);
 
+  // Leaving this screen mid-take must not strand the recording (its Stop button lives here): finish it into the pad.
+  const bounceRef = useRef(onBounceToPad);
+  bounceRef.current = onBounceToPad;
+  useEffect(
+    () => () => {
+      if (!dx7Host.getTelemetry().isRecording) return;
+      const buf = dx7Host.stopRecording();
+      if (buf && buf.length > 0) bounceRef.current(buf, `DX7 ${dx7Host.getTelemetry().patchName}`.slice(0, 22));
+    },
+    []
+  );
+
   useEffect(() => {
     if (!telemetry.isRecording) {
       setRecSec(0);
@@ -229,7 +241,10 @@ export const Dx7EmuScreen: React.FC<Dx7EmuScreenProps> = ({
       return;
     }
     await dx7Host.ensureEngine();
-    dx7Host.startRecording();
+    if (!dx7Host.startRecording()) {
+      onNotify('DX7 could not start recording. Wait for the engine to load, then try again.', 'error');
+      return;
+    }
     onNotify(`Recording DX7 → Pad ${targetPadLabel}…`, 'info');
   };
 
