@@ -1,0 +1,248 @@
+/**
+ * Built-in WAM 2.0 Tape Delay effect (MIT License).
+ * Delay line with a tape-style feedback path (low-pass tone, low cut, soft saturation), wow (slow) and flutter
+ * (fast) speed modulation. Web Audio nodes only: zero external fetches and no AudioWorklet.
+ * The host's slot MIX knob is the dry/wet control; this plugin outputs the wet signal only.
+ */
+const DESCRIPTOR = {
+  identifier: 'com.mpcDiy.tapeDelay',
+  name: 'Tape Delay',
+  vendor: 'MPC Key Studio',
+  description: 'Built-in offline tape echo with wow, flutter and saturation (WAM 2.0)',
+  version: '1.0.0',
+  sdkVersion: '1.0.0',
+  keywords: ['effect', 'delay', 'tape'],
+  isInstrument: false,
+  hasAudioInput: true,
+  hasAudioOutput: true,
+  hasMidiInput: false,
+  hasMidiOutput: false,
+};
+
+const PARAM_INFO = {
+  time: { label: 'Time', type: 'float', minValue: 0.04, maxValue: 1.2, defaultValue: 0.32, units: ' s' },
+  feedback: { label: 'Feedback', type: 'float', minValue: 0, maxValue: 0.95, defaultValue: 0.45 },
+  tone: { label: 'Tone', type: 'float', minValue: 800, maxValue: 12000, defaultValue: 4500, units: ' Hz' },
+  wow: { label: 'Wow', type: 'float', minValue: 0, maxValue: 1, defaultValue: 0.3 },
+  flutter: { label: 'Flutter', type: 'float', minValue: 0, maxValue: 1, defaultValue: 0.25 },
+  saturation: { label: 'Saturation', type: 'float', minValue: 0, maxValue: 1, defaultValue: 0.35 },
+  level: { label: 'Level', type: 'float', minValue: 0, maxValue: 1.5, defaultValue: 1 },
+};
+
+/** tanh(drive * x) / drive: unity small-signal gain, so the feedback loop can never gain energy by saturating. */
+function satCurve(drive) {
+  const n = 2049;
+  const c = new Float32Array(n);
+  for (let i = 0; i < n; i++) {
+    const x = (i / (n - 1)) * 2 - 1;
+    c[i] = Math.tanh(drive * x) / drive;
+  }
+  return c;
+}
+
+function buildEngine(ctx, wire, input, out) {
+  const nodes = [];
+  const track = (n) => { nodes.push(n); return n; };
+  const gain = (v) => { const g = track(ctx.createGain()); g.gain.value = v; return g; };
+
+  const dly = track(ctx.createDelay(1.6));
+  const lp = track(ctx.createBiquadFilter());
+  lp.type = 'lowpass';
+  lp.Q.value = -3.01;
+  const hp = track(ctx.createBiquadFilter());
+  hp.type = 'highpass';
+  hp.Q.value = -3.01;
+  hp.frequency.value = 90;
+  const shaper = track(ctx.createWaveShaper());
+  const fb = gain(0.45);
+  const level = gain(1);
+
+  wire(dly);
+  dly.connect(lp);
+  lp.connect(hp);
+  hp.connect(shaper);
+  shaper.connect(fb);
+  fb.connect(dly);
+  shaper.connect(level);
+  level.connect(out);
+
+  // Speed instability: slow wow plus fast flutter, both as delay-time modulation (seconds).
+  const wowOsc = track(ctx.createOscillator());
+  wowOsc.frequency.value = 0.55;
+  const wowDepth = gain(0);
+  const flutOsc = track(ctx.createOscillator());
+  flutOsc.frequency.value = 7.3;
+  const flutDepth = gain(0);
+  wowOsc.connect(wowDepth);
+  flutOsc.connect(flutDepth);
+  wowDepth.connect(dly.delayTime);
+  flutDepth.connect(dly.delayTime);
+  wowOsc.start();
+  flutOsc.start();
+
+  const apply = (id, v) => {
+    const now = ctx.currentTime;
+    if (id === 'time') dly.delayTime.setTargetAtTime(v, now, 0.08);
+    else if (id === 'feedback') fb.gain.setTargetAtTime(Math.min(0.95, v), now, 0.03);
+    else if (id === 'tone') lp.frequency.setTargetAtTime(v, now, 0.03);
+    else if (id === 'wow') wowDepth.gain.setTargetAtTime(v * 0.003, now, 0.05);
+    else if (id === 'flutter') flutDepth.gain.setTargetAtTime(v * 0.0004, now, 0.05);
+    else if (id === 'saturation') shaper.curve = satCurve(1 + v * 5);
+    else if (id === 'level') level.gain.setTargetAtTime(v, now, 0.03);
+  };
+  return {
+    onParam: apply,
+    applyAll(p) { for (const id of Object.keys(p)) apply(id, p[id]); },
+    destroy() {
+      try { wowOsc.stop(); flutOsc.stop(); } catch {}
+      for (const n of nodes) { try { n.disconnect(); } catch {} }
+    },
+  };
+}
+
+class FxWam {
+  static isWebAudioModuleConstructor = true;
+
+  static async createInstance(groupId, audioContext, initialState) {
+    const inst = new FxWam(groupId, audioContext);
+    await inst.initialize(initialState);
+    return inst;
+  }
+
+  constructor(groupId, audioContext) {
+    this.groupId = groupId;
+    this.audioContext = audioContext;
+    this.moduleId = DESCRIPTOR.identifier;
+    this.instanceId = `${this.moduleId}-${Math.random().toString(36).slice(2, 10)}`;
+    this.isWebAudioModule = true;
+    this.descriptor = DESCRIPTOR;
+    this.params = {};
+    for (const [id, info] of Object.entries(PARAM_INFO)) this.params[id] = info.defaultValue;
+    this.guiListeners = new Set();
+    this.destroyed = false;
+  }
+
+  async initialize(initialState) {
+    const ctx = this.audioContext;
+    // `input` is the node the host connects into; its connect/disconnect are redirected to `out`,
+    // so the host sees one effect node while the graph keeps separate input and output stages.
+    const input = ctx.createGain();
+    const out = ctx.createGain();
+    const wire = input.connect.bind(input);
+    this._engine = buildEngine(ctx, wire.bind(input), input, out, this.params);
+    const self = this;
+    input.connect = (...a) => out.connect(...a);
+    input.disconnect = (...a) => { try { out.disconnect(...a); } catch {} };
+    input.moduleId = this.moduleId;
+    input.instanceId = this.instanceId;
+    input.getState = async () => ({ params: { ...self.params } });
+    input.setState = async (s) => { await self._applyState(s); };
+    input.getParameterInfo = async (...ids) => {
+      if (!ids || ids.length === 0) return { ...PARAM_INFO };
+      const o = {};
+      for (const id of ids) if (PARAM_INFO[id]) o[id] = PARAM_INFO[id];
+      return o;
+    };
+    input.getParameterValues = async (normalized = false, ...ids) => {
+      const keys = ids && ids.length > 0 ? ids : Object.keys(PARAM_INFO);
+      const o = {};
+      for (const id of keys) {
+        const info = PARAM_INFO[id];
+        if (!info) continue;
+        const val = self.params[id];
+        const norm = (val - info.minValue) / Math.max(1e-6, info.maxValue - info.minValue);
+        o[id] = { id, value: normalized ? norm : val, normalized };
+      }
+      return o;
+    };
+    input.setParameterValues = async (values) => {
+      if (!values || typeof values !== 'object') return;
+      for (const [key, entry] of Object.entries(values)) {
+        const id = entry && entry.id ? entry.id : key;
+        const info = PARAM_INFO[id];
+        if (!info || !entry || typeof entry.value !== 'number' || !Number.isFinite(entry.value)) continue;
+        const next = entry.normalized ? info.minValue + entry.value * (info.maxValue - info.minValue) : entry.value;
+        self._setParam(id, Math.max(info.minValue, Math.min(info.maxValue, next)));
+      }
+    };
+    input.scheduleEvents = () => {};
+    input.clearEvents = () => {};
+    input.destroy = () => {
+      if (self.destroyed) return;
+      self.destroyed = true;
+      try { self._engine.destroy(); } catch {}
+      try { out.disconnect(); } catch {}
+      self.guiListeners.clear();
+    };
+
+    if (initialState && typeof initialState === 'object') await this._applyState(initialState);
+    this._engine.applyAll(this.params);
+    this.audioNode = input;
+    return input;
+  }
+
+  _setParam(id, value) {
+    this.params[id] = value;
+    if (this._engine) this._engine.onParam(id, value, this.params);
+    for (const cb of this.guiListeners) cb(id, value);
+  }
+
+  async _applyState(state) {
+    const src = state && typeof state.params === 'object' ? state.params : state;
+    if (!src || typeof src !== 'object') return;
+    for (const [id, info] of Object.entries(PARAM_INFO)) {
+      const v = src[id];
+      if (typeof v === 'number' && Number.isFinite(v)) {
+        this._setParam(id, Math.max(info.minValue, Math.min(info.maxValue, v)));
+      }
+    }
+  }
+
+  async createGui() {
+    const root = document.createElement('div');
+    root.style.cssText = 'background:#111622;color:#e6ecf8;border:1px solid #2b354b;border-radius:8px;padding:12px;font-family:system-ui,sans-serif;max-width:460px;width:100%;box-sizing:border-box;';
+    const title = document.createElement('div');
+    title.textContent = DESCRIPTOR.name;
+    title.style.cssText = 'font-size:12px;font-weight:700;letter-spacing:0.06em;text-transform:uppercase;color:#fcd34d;margin-bottom:10px;';
+    root.appendChild(title);
+    const grid = document.createElement('div');
+    grid.style.cssText = 'display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px 12px;';
+    const updaters = {};
+    for (const [id, info] of Object.entries(PARAM_INFO)) {
+      const wrap = document.createElement('label');
+      wrap.style.cssText = 'display:flex;flex-direction:column;gap:3px;font-size:11px;color:#b8c3d8;';
+      const head = document.createElement('span');
+      head.style.cssText = 'display:flex;justify-content:space-between;font-family:monospace;font-size:10px;';
+      const nameEl = document.createElement('span');
+      nameEl.textContent = info.label;
+      const valEl = document.createElement('span');
+      valEl.style.color = '#fcd34d';
+      head.append(nameEl, valEl);
+      wrap.appendChild(head);
+      const fmt = (v) => (info.maxValue >= 100 ? `${Math.round(v)}${info.units || ''}` : `${v.toFixed(2)}${info.units || ''}`);
+      const input = document.createElement('input');
+      input.type = 'range';
+      input.min = String(info.minValue);
+      input.max = String(info.maxValue);
+      input.step = info.maxValue >= 100 ? '1' : '0.005';
+      input.value = String(this.params[id]);
+      input.style.cssText = 'width:100%;accent-color:#f59e0b;';
+      valEl.textContent = fmt(this.params[id]);
+      input.addEventListener('input', () => this._setParam(id, Number(input.value)));
+      updaters[id] = (v) => { input.value = String(v); valEl.textContent = fmt(v); };
+      wrap.appendChild(input);
+      grid.appendChild(wrap);
+    }
+    const listener = (id, v) => updaters[id]?.(v);
+    this.guiListeners.add(listener);
+    root._wamGuiCleanup = () => this.guiListeners.delete(listener);
+    root.appendChild(grid);
+    return root;
+  }
+
+  destroyGui(el) {
+    if (el && typeof el._wamGuiCleanup === 'function') el._wamGuiCleanup();
+  }
+}
+
+export default FxWam;

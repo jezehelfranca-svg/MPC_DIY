@@ -1,0 +1,319 @@
+/**
+ * Built-in WAM 2.0 Shimmer Reverb effect (MIT License).
+ * Stereo Schroeder/Freeverb-style reverb (4 damped comb filters + 2 allpass diffusers per side). SHIMMER feeds the
+ * tail through a +12 semitone pitch shifter (two crossfaded delay taps swept at exactly -1 s/s) back into the reverb.
+ * Web Audio nodes only: zero external fetches and no AudioWorklet, so it runs offline and in single-file builds.
+ * The host's slot MIX knob is the dry/wet control; this plugin outputs the wet signal only.
+ */
+const DESCRIPTOR = {
+  identifier: 'com.mpcDiy.shimmerReverb',
+  name: 'Shimmer Reverb',
+  vendor: 'MPC Key Studio',
+  description: 'Built-in offline stereo reverb with octave-up shimmer (WAM 2.0)',
+  version: '1.0.0',
+  sdkVersion: '1.0.0',
+  keywords: ['effect', 'reverb', 'shimmer'],
+  isInstrument: false,
+  hasAudioInput: true,
+  hasAudioOutput: true,
+  hasMidiInput: false,
+  hasMidiOutput: false,
+};
+
+const PARAM_INFO = {
+  decay: { label: 'Decay', type: 'float', minValue: 0.5, maxValue: 12, defaultValue: 4, units: ' s' },
+  shimmer: { label: 'Shimmer', type: 'float', minValue: 0, maxValue: 1, defaultValue: 0.35 },
+  damping: { label: 'Damping', type: 'float', minValue: 0, maxValue: 1, defaultValue: 0.5 },
+  predelay: { label: 'Pre-delay', type: 'float', minValue: 0, maxValue: 0.25, defaultValue: 0.02, units: ' s' },
+  lowCut: { label: 'Low Cut', type: 'float', minValue: 20, maxValue: 800, defaultValue: 120, units: ' Hz' },
+  level: { label: 'Level', type: 'float', minValue: 0, maxValue: 1.5, defaultValue: 1 },
+};
+
+const COMB_L = [0.0297, 0.0371, 0.0411, 0.0437];
+const COMB_R = [0.0310, 0.0385, 0.0425, 0.0452];
+const ALLPASS_L = [0.0050, 0.0017];
+const ALLPASS_R = [0.0053, 0.0019];
+const PITCH_WINDOW_SEC = 0.05;
+
+function buildEngine(ctx, wire, input, out, initial) {
+  const nodes = [];
+  const track = (n) => { nodes.push(n); return n; };
+  const gain = (v) => { const g = track(ctx.createGain()); g.gain.value = v; return g; };
+
+  const lowCut = track(ctx.createBiquadFilter());
+  lowCut.type = 'highpass';
+  lowCut.Q.value = -3.01;
+  const predelay = track(ctx.createDelay(0.3));
+  const mixIn = gain(1);
+  wire(lowCut);
+  lowCut.connect(predelay);
+  predelay.connect(mixIn);
+
+  const combs = [];
+  const dampers = [];
+  const merger = track(ctx.createChannelMerger(2));
+  const monoTap = gain(0.5);
+
+  const buildSide = (combTimes, apTimes, channel) => {
+    const sum = gain(0.25);
+    for (const t of combTimes) {
+      const d = track(ctx.createDelay(0.1));
+      d.delayTime.value = t;
+      const damp = track(ctx.createBiquadFilter());
+      damp.type = 'lowpass';
+      damp.Q.value = -3.01; // Q is in dB: -3 dB is Butterworth, no resonant peak, which would exceed unity gain inside the feedback loop
+      const fb = gain(0.8);
+      const cin = gain(0.2);
+      mixIn.connect(cin);
+      cin.connect(d);
+      d.connect(damp);
+      damp.connect(fb);
+      fb.connect(d);
+      d.connect(sum);
+      combs.push({ t, fb, cin });
+      dampers.push(damp);
+    }
+    let node = sum;
+    for (const t of apTimes) {
+      const g = 0.5;
+      const w = gain(1);
+      const d = track(ctx.createDelay(0.05));
+      d.delayTime.value = t;
+      const fb = gain(g);
+      const ff = gain(-g);
+      const y = gain(1);
+      node.connect(w);
+      w.connect(d);
+      d.connect(fb);
+      fb.connect(w);
+      w.connect(ff);
+      ff.connect(y);
+      d.connect(y);
+      node = y;
+    }
+    node.connect(merger, 0, channel);
+    node.connect(monoTap);
+  };
+  buildSide(COMB_L, ALLPASS_L, 0);
+  buildSide(COMB_R, ALLPASS_R, 1);
+
+  const level = gain(1);
+  merger.connect(level);
+  level.connect(out);
+
+  // +12 semitone shifter on the tail: two delay taps whose delay falls by exactly one second per second
+  // (ratio = 1 - d(delay)/dt = 2), crossfaded with sin^2 windows so the wrap-around jump is silent.
+  const N = Math.max(256, Math.round(PITCH_WINDOW_SEC * ctx.sampleRate));
+  const W = N / ctx.sampleRate;
+  const mk = (fn) => {
+    const buf = ctx.createBuffer(1, N, ctx.sampleRate);
+    const d = buf.getChannelData(0);
+    for (let i = 0; i < N; i++) d[i] = fn(i / N);
+    const s = track(ctx.createBufferSource());
+    s.buffer = buf;
+    s.loop = true;
+    return s;
+  };
+  const shiftIn = gain(1);
+  const shiftHp = track(ctx.createBiquadFilter());
+  shiftHp.type = 'highpass';
+  shiftHp.Q.value = -3.01;
+  shiftHp.frequency.value = 220;
+  const shiftLp = track(ctx.createBiquadFilter());
+  shiftLp.type = 'lowpass';
+  shiftLp.Q.value = -3.01;
+  shiftLp.frequency.value = 9000;
+  const shimmerGain = gain(0);
+  monoTap.connect(shiftIn);
+  const taps = [];
+  for (const phase of [0, 0.5]) {
+    const dly = track(ctx.createDelay(W + 0.02));
+    dly.delayTime.value = 0;
+    const win = gain(0);
+    const ramp = mk((p) => W * (1 - ((p + phase) % 1)));
+    const wnd = mk((p) => Math.pow(Math.sin(Math.PI * ((p + phase) % 1)), 2));
+    ramp.connect(dly.delayTime);
+    wnd.connect(win.gain);
+    shiftIn.connect(dly);
+    dly.connect(win);
+    win.connect(shiftHp);
+    taps.push(ramp, wnd);
+  }
+  shiftHp.connect(shiftLp);
+  shiftLp.connect(shimmerGain);
+  shimmerGain.connect(mixIn);
+  const startAt = ctx.currentTime + 0.005;
+  for (const s of taps) s.start(startAt);
+
+  const setDecay = (sec) => {
+    for (const c of combs) {
+      const g = Math.min(0.985, Math.pow(10, (-3 * c.t) / Math.max(0.1, sec)));
+      c.fb.gain.value = g;
+      c.cin.gain.value = 1 - g; // keeps each comb near unity gain so the shimmer feedback loop stays stable
+    }
+  };
+  const apply = (id, v, p) => {
+    const now = ctx.currentTime;
+    if (id === 'decay') setDecay(v);
+    else if (id === 'shimmer') shimmerGain.gain.setTargetAtTime(v * 0.5, now, 0.03);
+    else if (id === 'damping') for (const d of dampers) d.frequency.setTargetAtTime(2000 + (1 - v) * 14000, now, 0.03);
+    else if (id === 'predelay') predelay.delayTime.setTargetAtTime(v, now, 0.03);
+    else if (id === 'lowCut') lowCut.frequency.setTargetAtTime(v, now, 0.03);
+    else if (id === 'level') level.gain.setTargetAtTime(v * 2.5, now, 0.03); // makeup gain: the unity-normalised combs are quiet
+  };
+  return {
+    onParam: apply,
+    applyAll(p) { for (const id of Object.keys(p)) apply(id, p[id], p); },
+    destroy() {
+      for (const s of taps) { try { s.stop(); } catch {} }
+      for (const n of nodes) { try { n.disconnect(); } catch {} }
+    },
+  };
+}
+
+class FxWam {
+  static isWebAudioModuleConstructor = true;
+
+  static async createInstance(groupId, audioContext, initialState) {
+    const inst = new FxWam(groupId, audioContext);
+    await inst.initialize(initialState);
+    return inst;
+  }
+
+  constructor(groupId, audioContext) {
+    this.groupId = groupId;
+    this.audioContext = audioContext;
+    this.moduleId = DESCRIPTOR.identifier;
+    this.instanceId = `${this.moduleId}-${Math.random().toString(36).slice(2, 10)}`;
+    this.isWebAudioModule = true;
+    this.descriptor = DESCRIPTOR;
+    this.params = {};
+    for (const [id, info] of Object.entries(PARAM_INFO)) this.params[id] = info.defaultValue;
+    this.guiListeners = new Set();
+    this.destroyed = false;
+  }
+
+  async initialize(initialState) {
+    const ctx = this.audioContext;
+    // `input` is the node the host connects into; its connect/disconnect are redirected to `out`,
+    // so the host sees one effect node while the graph keeps separate input and output stages.
+    const input = ctx.createGain();
+    const out = ctx.createGain();
+    const wire = input.connect.bind(input);
+    this._engine = buildEngine(ctx, wire.bind(input), input, out, this.params);
+    const self = this;
+    input.connect = (...a) => out.connect(...a);
+    input.disconnect = (...a) => { try { out.disconnect(...a); } catch {} };
+    input.moduleId = this.moduleId;
+    input.instanceId = this.instanceId;
+    input.getState = async () => ({ params: { ...self.params } });
+    input.setState = async (s) => { await self._applyState(s); };
+    input.getParameterInfo = async (...ids) => {
+      if (!ids || ids.length === 0) return { ...PARAM_INFO };
+      const o = {};
+      for (const id of ids) if (PARAM_INFO[id]) o[id] = PARAM_INFO[id];
+      return o;
+    };
+    input.getParameterValues = async (normalized = false, ...ids) => {
+      const keys = ids && ids.length > 0 ? ids : Object.keys(PARAM_INFO);
+      const o = {};
+      for (const id of keys) {
+        const info = PARAM_INFO[id];
+        if (!info) continue;
+        const val = self.params[id];
+        const norm = (val - info.minValue) / Math.max(1e-6, info.maxValue - info.minValue);
+        o[id] = { id, value: normalized ? norm : val, normalized };
+      }
+      return o;
+    };
+    input.setParameterValues = async (values) => {
+      if (!values || typeof values !== 'object') return;
+      for (const [key, entry] of Object.entries(values)) {
+        const id = entry && entry.id ? entry.id : key;
+        const info = PARAM_INFO[id];
+        if (!info || !entry || typeof entry.value !== 'number' || !Number.isFinite(entry.value)) continue;
+        const next = entry.normalized ? info.minValue + entry.value * (info.maxValue - info.minValue) : entry.value;
+        self._setParam(id, Math.max(info.minValue, Math.min(info.maxValue, next)));
+      }
+    };
+    input.scheduleEvents = () => {};
+    input.clearEvents = () => {};
+    input.destroy = () => {
+      if (self.destroyed) return;
+      self.destroyed = true;
+      try { self._engine.destroy(); } catch {}
+      try { out.disconnect(); } catch {}
+      self.guiListeners.clear();
+    };
+
+    if (initialState && typeof initialState === 'object') await this._applyState(initialState);
+    this._engine.applyAll(this.params);
+    this.audioNode = input;
+    return input;
+  }
+
+  _setParam(id, value) {
+    this.params[id] = value;
+    if (this._engine) this._engine.onParam(id, value, this.params);
+    for (const cb of this.guiListeners) cb(id, value);
+  }
+
+  async _applyState(state) {
+    const src = state && typeof state.params === 'object' ? state.params : state;
+    if (!src || typeof src !== 'object') return;
+    for (const [id, info] of Object.entries(PARAM_INFO)) {
+      const v = src[id];
+      if (typeof v === 'number' && Number.isFinite(v)) {
+        this._setParam(id, Math.max(info.minValue, Math.min(info.maxValue, v)));
+      }
+    }
+  }
+
+  async createGui() {
+    const root = document.createElement('div');
+    root.style.cssText = 'background:#111622;color:#e6ecf8;border:1px solid #2b354b;border-radius:8px;padding:12px;font-family:system-ui,sans-serif;max-width:460px;width:100%;box-sizing:border-box;';
+    const title = document.createElement('div');
+    title.textContent = DESCRIPTOR.name;
+    title.style.cssText = 'font-size:12px;font-weight:700;letter-spacing:0.06em;text-transform:uppercase;color:#fcd34d;margin-bottom:10px;';
+    root.appendChild(title);
+    const grid = document.createElement('div');
+    grid.style.cssText = 'display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px 12px;';
+    const updaters = {};
+    for (const [id, info] of Object.entries(PARAM_INFO)) {
+      const wrap = document.createElement('label');
+      wrap.style.cssText = 'display:flex;flex-direction:column;gap:3px;font-size:11px;color:#b8c3d8;';
+      const head = document.createElement('span');
+      head.style.cssText = 'display:flex;justify-content:space-between;font-family:monospace;font-size:10px;';
+      const nameEl = document.createElement('span');
+      nameEl.textContent = info.label;
+      const valEl = document.createElement('span');
+      valEl.style.color = '#fcd34d';
+      head.append(nameEl, valEl);
+      wrap.appendChild(head);
+      const fmt = (v) => (info.maxValue >= 100 ? `${Math.round(v)}${info.units || ''}` : `${v.toFixed(2)}${info.units || ''}`);
+      const input = document.createElement('input');
+      input.type = 'range';
+      input.min = String(info.minValue);
+      input.max = String(info.maxValue);
+      input.step = info.maxValue >= 100 ? '1' : '0.005';
+      input.value = String(this.params[id]);
+      input.style.cssText = 'width:100%;accent-color:#f59e0b;';
+      valEl.textContent = fmt(this.params[id]);
+      input.addEventListener('input', () => this._setParam(id, Number(input.value)));
+      updaters[id] = (v) => { input.value = String(v); valEl.textContent = fmt(v); };
+      wrap.appendChild(input);
+      grid.appendChild(wrap);
+    }
+    const listener = (id, v) => updaters[id]?.(v);
+    this.guiListeners.add(listener);
+    root._wamGuiCleanup = () => this.guiListeners.delete(listener);
+    root.appendChild(grid);
+    return root;
+  }
+
+  destroyGui(el) {
+    if (el && typeof el._wamGuiCleanup === 'function') el._wamGuiCleanup();
+  }
+}
+
+export default FxWam;
