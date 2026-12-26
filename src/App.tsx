@@ -5938,6 +5938,9 @@ export default function App() {
   const applyProject = useCallback(
     (project: MpcProjectV1, audio: Record<string, DecodedAudio>) => {
       haltAllPlayback();
+      // A take still running belongs to the project being replaced: drop it so it can't land on the new project's pad.
+      fm1Host.cancelRecording();
+      dx7Host.cancelRecording();
       projectGenerationRef.current += 1;
       mpcAudio.resetPadBuffers();
       mpcAudio.clearTimelineAudioBuffers();
