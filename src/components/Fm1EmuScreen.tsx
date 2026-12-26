@@ -583,7 +583,7 @@ export const Fm1EmuScreen: React.FC<Fm1EmuScreenProps> = ({
         <div className="mt-4 flex flex-col gap-1.5">
           <div className="flex items-center justify-between px-0.5">
             <span className="font-mono text-[10px] uppercase tracking-wider text-[#7f8ba1]">
-              FM-1 Keybed (F3–G5) · Live MPK MIDI routed when tab is active
+              FM-1 Keybed (F3–G5) · Any MIDI keyboard, computer keys (A–K row, Z/X octave) and the MPC keybed play it while this tab is active
             </span>
             <button
               type="button"
@@ -598,7 +598,7 @@ export const Fm1EmuScreen: React.FC<Fm1EmuScreenProps> = ({
             <div className="relative h-24 min-w-[600px] select-none rounded-lg border border-[#1f2636] bg-[#080a10] p-1">
               <div className="grid h-full w-full grid-cols-[repeat(16,minmax(0,1fr))] gap-1">
                 {WHITE_KEYS.map((k) => {
-                  const lit = (leds[k.id] ?? 0) > 0.08;
+                  const lit = (leds[k.id] ?? 0) > 0.08 || telemetry.heldNotes.has(k.midi);
                   const down = pressedBtns.has(k.id);
                   return (
                     <button
@@ -625,7 +625,7 @@ export const Fm1EmuScreen: React.FC<Fm1EmuScreenProps> = ({
                 })}
               </div>
               {BLACK_KEYS.map((k) => {
-                const lit = (leds[k.id] ?? 0) > 0.08;
+                const lit = (leds[k.id] ?? 0) > 0.08 || telemetry.heldNotes.has(k.midi);
                 const down = pressedBtns.has(k.id);
                 const leftPct = ((k.whiteIndex + 1) / WHITE_COUNT) * 100;
                 return (
