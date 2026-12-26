@@ -30,7 +30,8 @@ export interface Dx7EmuScreenProps {
   targetPadLabel: string;
   ensureAudioReady: () => boolean;
   onNotify: (text: string, tone?: 'info' | 'success' | 'error') => void;
-  onBounceToPad: (buffer: AudioBuffer, name: string) => void;
+  /** Saves the take to the selected pad; returns the saved (trimmed) duration in seconds, or undefined when nothing was saved. */
+  onBounceToPad: (buffer: AudioBuffer, name: string) => number | undefined;
 }
 
 const WHITE_KEYS = FM1_KEYS.filter((k) => !k.isBlack);
@@ -244,8 +245,12 @@ export const Dx7EmuScreen: React.FC<Dx7EmuScreenProps> = ({
         report('The take was silent, so the pad was left unchanged. Play some notes while recording.', 'error');
         return;
       }
-      setRecResult({ tone: 'success', text: `Recorded ${buf.duration.toFixed(1)}s of DX7 → pad ${targetPadLabel}` });
-      onBounceToPad(buf, `DX7 ${telemetry.patchName}`.slice(0, 22));
+      const savedSec = onBounceToPad(buf, `DX7 ${telemetry.patchName}`.slice(0, 22));
+      setRecResult(
+        savedSec === undefined
+          ? { tone: 'error', text: 'The take was not saved to a pad.' }
+          : { tone: 'success', text: `Recorded ${savedSec.toFixed(1)}s of DX7 → pad ${targetPadLabel}` }
+      );
       return;
     }
     if (!ensureAudioReady()) {

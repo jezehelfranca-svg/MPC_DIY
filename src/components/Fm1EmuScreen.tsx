@@ -31,7 +31,8 @@ export interface Fm1EmuScreenProps {
   targetPadLabel: string;
   ensureAudioReady: () => boolean;
   onNotify: (text: string, tone?: 'info' | 'success' | 'error') => void;
-  onBounceToPad: (buffer: AudioBuffer, name: string) => void;
+  /** Saves the take to the selected pad; returns the saved (trimmed) duration in seconds, or undefined when nothing was saved. */
+  onBounceToPad: (buffer: AudioBuffer, name: string) => number | undefined;
 }
 
 const WHITE_KEYS = FM1_KEYS.filter((k) => !k.isBlack);
@@ -247,8 +248,12 @@ export const Fm1EmuScreen: React.FC<Fm1EmuScreenProps> = ({
         return;
       }
       const label = (telemetry.cartridgeName ?? 'FM-1').slice(0, 18);
-      setRecResult({ tone: 'success', text: `Recorded ${buf.duration.toFixed(1)}s of FM-1 → pad ${targetPadLabel}` });
-      onBounceToPad(buf, `FM1 ${label}`);
+      const savedSec = onBounceToPad(buf, `FM1 ${label}`);
+      setRecResult(
+        savedSec === undefined
+          ? { tone: 'error', text: 'The take was not saved to a pad.' }
+          : { tone: 'success', text: `Recorded ${savedSec.toFixed(1)}s of FM-1 → pad ${targetPadLabel}` }
+      );
       return;
     }
     if (telemetry.status !== 'running') {

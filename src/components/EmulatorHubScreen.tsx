@@ -11,7 +11,8 @@ export interface EmulatorHubScreenProps {
   targetPadLabel: string;
   ensureAudioReady: () => boolean;
   onNotify: (text: string, tone?: 'info' | 'success' | 'error') => void;
-  onBounceToPad: (buffer: AudioBuffer, name: string) => void;
+  /** Saves the take to the selected pad; returns the saved (trimmed) duration in seconds, or undefined when nothing was saved. */
+  onBounceToPad: (buffer: AudioBuffer, name: string) => number | undefined;
 }
 
 export const EmulatorHubScreen: React.FC<EmulatorHubScreenProps> = ({

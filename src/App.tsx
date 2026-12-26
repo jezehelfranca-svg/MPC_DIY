@@ -7463,14 +7463,14 @@ export default function App() {
   );
 
   const handleBounceFm1ToPad = useCallback(
-    (buffer: AudioBuffer, name: string) => {
+    (buffer: AudioBuffer, name: string): number | undefined => {
       const padId = selectedPadIdRef.current;
       const isDx7 = name.startsWith('DX7');
       const engineLabel = isDx7 ? 'DX7' : 'FM-1';
       const target = findPadById(padId);
       if (!target) {
         notify(`Select a pad first to receive the ${engineLabel} recording.`, 'info');
-        return;
+        return undefined;
       }
       if (mpcAudio.isPadLooping(padId)) {
         mpcAudio.stopLoopingPad(padId);
@@ -7516,6 +7516,7 @@ export default function App() {
       setBufferRevision((r) => r + 1);
       setProjectAudioRev((r) => r + 1);
       notify(`Recorded ${engineLabel} (${take.duration.toFixed(1)}s) to pad ${padId}.`, 'success');
+      return take.duration;
     },
     [findPadById, handleUpdatePad, notify, setLiveLoopPadState]
   );
