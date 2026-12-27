@@ -1,4 +1,5 @@
 import 'dotenv/config';
+import { installRebuild } from './scripts/rebuild/service.ts';
 import { installNexus } from './scripts/nexusBridge.ts';
 import express from 'express';
 import http from 'node:http';
@@ -121,6 +122,7 @@ function usbModeExec(mode: string): Promise<{ stdout: string; stderr: string }> 
 async function startServer() {
   const app = express();
   const httpServer = http.createServer(app);
+  installRebuild(app);
   // Large-body parsers are mounted per route and BEFORE the global parser (which skips already-parsed bodies),
   // so every other route keeps the default 1 MB cap.
   for (const largeRoute of ['/api/ai/video-to-kit', '/api/ai/mix-assist', '/api/ai/audio-to-midi']) {
@@ -595,8 +597,11 @@ async function startServer() {
     });
   }
 
-  httpServer.listen(PORT, '0.0.0.0', () => {
+  httpServer.listen(PORT, process.env.MPC_LOCAL_ONLY === '1' ? '127.0.0.1' : '0.0.0.0', () => {
     console.log(`MPC Key Studio server listening on http://localhost:${PORT}`);
+    if (process.env.MPC_OPEN_BROWSER === '1' && process.platform === 'win32' && process.env.MPC_LOCAL_ONLY === '1') {
+      execFile('explorer.exe', [`http://127.0.0.1:${PORT}/`]);
+    }
   });
 }
 

@@ -83,8 +83,17 @@ import { DEFAULT_PROGRAMS, downloadMidi, writeMidiFile } from '../engine/harmony
 import type { HarmonySendMode, SendHarmonyToSceneRequest } from '../engine/harmony/sceneBridge';
 import type { FullSongTemplateOptions } from '../engine/harmony/fullSongTemplate';
 import { SunoWavGuideDrawer } from './SunoWavGuideDrawer';
+import { CrteGranularScreen, type CrteControls, type CrtePadControls } from './CrteGranularScreen';
+import { crteSynth } from '../engine/granular/crteSynth';
+import { ProgressionStrip } from './ProgressionStrip';
 
 interface HarmonyLabScreenProps {
+  view: 'harmony' | 'crte' | null;
+  onViewChange: (view: 'harmony' | 'crte') => void;
+  stopRef: React.Ref<() => void>;
+  showPads: boolean;
+  onTogglePads: () => void;
+  crte: CrtePadControls;
   onNotify: (text: string, tone?: 'info' | 'success' | 'error') => void;
   ensureAudioReady: () => boolean | void;
   onSendToPianoRoll?: (
@@ -216,6 +225,12 @@ function initialProgression(): { items: ProgItem[]; nextId: number } {
 }
 
 export const HarmonyLabScreen: React.FC<HarmonyLabScreenProps> = ({
+  view,
+  onViewChange,
+  stopRef,
+  showPads,
+  onTogglePads,
+  crte,
   onNotify,
   ensureAudioReady,
   onSendToPianoRoll,
@@ -298,6 +313,10 @@ export const HarmonyLabScreen: React.FC<HarmonyLabScreenProps> = ({
   const [soundGroupFilter, setSoundGroupFilter] = useState<'all' | Exclude<InstrumentGroup, 'drums'>>('all');
   const [soundSearch, setSoundSearch] = useState('');
   const [playing, setPlaying] = useState(false);
+  const [useCrte, setUseCrte] = useState(view === 'crte');
+  const crteControls = useRef<CrteControls>(null);
+  const previewId = useRef(0);
+  const auditionTimer = useRef<number | null>(null);
   const [activeSlot, setActiveSlot] = useState(-1);
   // PR 07: Send to Scene controls
   const [sendMode, setSendMode] = useState<HarmonySendMode>('new');
@@ -504,7 +523,7 @@ export const HarmonyLabScreen: React.FC<HarmonyLabScreenProps> = ({
   );
 
   // ---- Scheduler sync -----------------------------------------------------
-  useEffect(() => {
+  const syncParts = useCallback((routeCrte: boolean) => {
     if (loopBeats <= 0) {
       // Empty progression: silence the loop instead of replaying stale notes.
       scheduler.setParts([], 4);
@@ -518,6 +537,7 @@ export const HarmonyLabScreen: React.FC<HarmonyLabScreenProps> = ({
     const sp: SchedulerPart[] = PART_IDS.map((id) => ({
       part: id,
       notes: notesByPart[id],
+      followNotes: id === 'chords' && routeCrte ? crteSynth.followHarmony : undefined,
       instrument: parts[id].instrument,
       ...(parts[id].wamPluginId ? { wamPluginId: parts[id].wamPluginId } : {}),
       volume: parts[id].volume,
@@ -526,29 +546,32 @@ export const HarmonyLabScreen: React.FC<HarmonyLabScreenProps> = ({
     scheduler.setParts(sp, loopBeats);
   }, [scheduler, notesByPart, parts, loopBeats]);
 
+  useEffect(() => syncParts(useCrte), [syncParts, useCrte]);
+
   useEffect(() => {
     scheduler.setBpm(bpm);
   }, [scheduler, bpm]);
 
-  useEffect(() => {
-    return () => scheduler.stop();
-  }, [scheduler]);
-
-  // Keep LoopScheduler strictly for isolated preview while main transport is stopped.
-  useEffect(() => {
-    if (projectTransportPlaying && scheduler.isPlaying()) {
-      scheduler.stop();
-      setPlaying(false);
-      setActiveSlot(-1);
-    }
-  }, [projectTransportPlaying, scheduler]);
-
   // ---- Playback -----------------------------------------------------------
-  const startPlayback = useCallback(async () => {
+  const cancelAudition = useCallback(() => {
+    if (auditionTimer.current !== null) {
+      window.clearTimeout(auditionTimer.current);
+      auditionTimer.current = null;
+      crteSynth.stopAll();
+    }
+  }, []);
+
+  const startPlayback = useCallback(async (routeCrte: boolean) => {
+    if (projectTransportPlaying) {
+      onNotify('Stop the main transport to preview the progression.', 'info');
+      return;
+    }
     if (loopBeats <= 0) {
       onNotify('Add a chord to the progression first', 'info');
       return;
     }
+    const request = ++previewId.current;
+    cancelAudition();
     ensureAudioReady();
     const ctx = mpcAudio.ctx;
     if (!ctx) {
@@ -562,27 +585,62 @@ export const HarmonyLabScreen: React.FC<HarmonyLabScreenProps> = ({
         /* ignore */
       }
     }
+    if (request !== previewId.current) return;
+    if (routeCrte) crteControls.current?.prepare();
+    else crteControls.current?.stop();
+    syncParts(routeCrte);
     scheduler.setBpm(bpm);
     scheduler.start();
     setPlaying(scheduler.isPlaying());
-  }, [ensureAudioReady, onNotify, scheduler, bpm, loopBeats]);
+  }, [ensureAudioReady, onNotify, scheduler, bpm, loopBeats, projectTransportPlaying, syncParts, cancelAudition]);
 
   const stopPlayback = useCallback(() => {
+    previewId.current++;
+    cancelAudition();
     scheduler.stop();
     setPlaying(false);
     setActiveSlot(-1);
     if (playheadRef.current) playheadRef.current.setAttribute('x1', '0%');
     if (playheadRef.current) playheadRef.current.setAttribute('x2', '0%');
-  }, [scheduler]);
+  }, [scheduler, cancelAudition]);
+
+  const stopStudio = useCallback(() => {
+    stopPlayback();
+    crteControls.current?.stop();
+  }, [stopPlayback]);
+  React.useImperativeHandle(stopRef, () => stopStudio, [stopStudio]);
+
+  useEffect(() => {
+    if (!view || projectTransportPlaying) stopStudio();
+    else if (!scheduler.isPlaying()) {
+      cancelAudition();
+      crteControls.current?.stop();
+    }
+  }, [view, projectTransportPlaying, scheduler, stopStudio, cancelAudition]);
+
+  useEffect(() => () => {
+    previewId.current++;
+    cancelAudition();
+    scheduler.stop();
+  }, [scheduler, cancelAudition]);
+
+  const routeChords = (enabled: boolean) => {
+    if (enabled === useCrte) return;
+    const resume = scheduler.isPlaying();
+    stopStudio();
+    setUseCrte(enabled);
+    if (resume) void startPlayback(enabled);
+  };
 
   const togglePlayback = useCallback(() => {
     if (scheduler.isPlaying()) stopPlayback();
-    else void startPlayback();
-  }, [scheduler, startPlayback, stopPlayback]);
+    else void startPlayback(useCrte);
+  }, [scheduler, startPlayback, stopPlayback, useCrte]);
 
   const toggleRef = useRef(togglePlayback);
   toggleRef.current = togglePlayback;
   useEffect(() => {
+    if (!view) return;
     const onKey = (e: KeyboardEvent) => {
       if (e.code !== 'Space' && e.key !== ' ') return;
       const t = e.target as HTMLElement | null;
@@ -596,7 +654,7 @@ export const HarmonyLabScreen: React.FC<HarmonyLabScreenProps> = ({
     };
     window.addEventListener('keydown', onKey, true);
     return () => window.removeEventListener('keydown', onKey, true);
-  }, []);
+  }, [view]);
 
   // Playhead + active-slot polling.
   const startsRef = useRef(starts);
@@ -636,6 +694,16 @@ export const HarmonyLabScreen: React.FC<HarmonyLabScreenProps> = ({
   // ---- Audition -----------------------------------------------------------
   const auditionMidis = useCallback(
     async (midis: number[]) => {
+      if (useCrte && !scheduler.isPlaying()) {
+        cancelAudition();
+        crteControls.current?.prepare();
+        crteSynth.setHeldNotes(midis);
+        auditionTimer.current = window.setTimeout(() => {
+          crteSynth.setHeldNotes([]);
+          auditionTimer.current = null;
+        }, 1200);
+        return;
+      }
       ensureAudioReady();
       const ctx = mpcAudio.ctx;
       const dest = mpcAudio.getSynthInput();
@@ -665,7 +733,7 @@ export const HarmonyLabScreen: React.FC<HarmonyLabScreenProps> = ({
       }
       previewChord(ctx, dest, parts.chords.instrument, midis, 1.2, 0.7);
     },
-    [ensureAudioReady, parts.chords.instrument, parts.chords.wamPluginId]
+    [ensureAudioReady, parts.chords.instrument, parts.chords.wamPluginId, useCrte, scheduler, cancelAudition]
   );
 
   const auditionChord = useCallback(
@@ -1067,6 +1135,39 @@ export const HarmonyLabScreen: React.FC<HarmonyLabScreenProps> = ({
   const noteNames = flats ? PITCH_NAMES_FLAT : PITCH_NAMES_SHARP;
 
   return (
+    <>
+      {view && (
+        <ProgressionStrip
+          view={view}
+          chordNames={chords.map((chord) => chord.symbol)}
+          beats={beats}
+          bpm={bpm}
+          keyName={`${keyName} ${SCALES[scaleId].name}`}
+          playing={playing}
+          activeSlot={activeSlot}
+          useCrte={useCrte}
+          onRoute={routeChords}
+          onTogglePlay={togglePlayback}
+          onSwitch={() => {
+            if (view === 'harmony' && !useCrte) routeChords(true);
+            onViewChange(view === 'harmony' ? 'crte' : 'harmony');
+          }}
+          showPads={showPads}
+          onTogglePads={onTogglePads}
+          chordsOn={parts.chords.on}
+          onToggleChords={() => setPart('chords', { on: !parts.chords.on })}
+        />
+      )}
+      <CrteGranularScreen
+        {...crte}
+        visible={view === 'crte'}
+        controlsRef={crteControls}
+        harmony={{ notes: chordNotes, beats: loopBeats, bpm, playing }}
+        onStopHarmony={stopPlayback}
+        onNotify={onNotify}
+        ensureAudioReady={ensureAudioReady}
+      />
+      {view === 'harmony' && (
     <div className="flex flex-col gap-3 text-[#e8ecf4]" data-testid="harmony-lab">
       {/* 1. Header bar */}
       <div className={`${panelCls} gap-3`}>
@@ -1175,17 +1276,6 @@ export const HarmonyLabScreen: React.FC<HarmonyLabScreenProps> = ({
           </label>
         </div>
         <div className="flex flex-wrap items-center gap-2">
-          <button
-            type="button"
-            data-testid="harmony-play"
-            onClick={togglePlayback}
-            aria-pressed={playing}
-            aria-label={playing ? 'Stop' : 'Play'}
-            className={`${btnCls} ${playing ? 'border-rose-500 bg-rose-500/20 text-rose-200' : 'bg-rose-500/10 border-rose-500/50'} px-3`}
-          >
-            {playing ? <Square size={13} /> : <Play size={13} />}
-            {playing ? 'Stop' : 'Play'}
-          </button>
           <button type="button" data-testid="harmony-generate" onClick={generate} className={btnCls}>
             <Dices size={13} /> Generate
           </button>
@@ -1404,7 +1494,7 @@ export const HarmonyLabScreen: React.FC<HarmonyLabScreenProps> = ({
                 Intro → Verse 1 → Pre-Chorus → Chorus → Verse 2 → Bridge → Pre-Chorus → Chorus → Outro · 56 Bars
               </span>
             </div>
-            <div className="flex flex-wrap items-center gap-2 shrink-0">
+            <div className="flex flex-wrap items-center gap-2 min-w-0">
               {onGenerateFullSongTemplate && (
                 <button
                   type="button"
@@ -2149,11 +2239,15 @@ export const HarmonyLabScreen: React.FC<HarmonyLabScreenProps> = ({
                     <select
                       className={`${selectCls} flex-1 w-full`}
                       value={
-                        id !== 'drums' && parts[id].wamPluginId
+                        id === 'chords' && useCrte ? 'crte' : id !== 'drums' && parts[id].wamPluginId
                           ? formatInstrumentPluginValue(parts[id].wamPluginId!)
                           : parts[id].instrument
                       }
                       onChange={(e) => {
+                        if (id === 'chords') {
+                          routeChords(e.target.value === 'crte');
+                          if (e.target.value === 'crte') return;
+                        }
                         const wamId = parseInstrumentPluginValue(e.target.value);
                         if (wamId) {
                           ensureAudioReady();
@@ -2174,6 +2268,7 @@ export const HarmonyLabScreen: React.FC<HarmonyLabScreenProps> = ({
                         ))
                       ) : (
                         <>
+                          {id === 'chords' && <option value="crte">CRTE · Dual Engine</option>}
                           <optgroup label="WAM Instruments">
                             {BUNDLED_INSTRUMENT_WAMS.map((w) => (
                               <option key={w.id} value={formatInstrumentPluginValue(w.id)}>
@@ -2191,7 +2286,7 @@ export const HarmonyLabScreen: React.FC<HarmonyLabScreenProps> = ({
                       )}
                     </select>
                   </label>
-                  {id !== 'drums' && parts[id].wamPluginId && onOpenWamGui && (
+                  {id !== 'drums' && !(id === 'chords' && useCrte) && parts[id].wamPluginId && onOpenWamGui && (
                     <button
                       type="button"
                       data-testid={`harmony-part-gui-${id}`}
@@ -2222,6 +2317,7 @@ export const HarmonyLabScreen: React.FC<HarmonyLabScreenProps> = ({
                       disabled={filteredMelodicInstruments.length === 0}
                       onClick={() => {
                         if (filteredMelodicInstruments.length === 0) return;
+                        if (id === 'chords') routeChords(false);
                         const pick =
                           filteredMelodicInstruments[
                             Math.floor(Math.random() * filteredMelodicInstruments.length)
@@ -2373,6 +2469,8 @@ export const HarmonyLabScreen: React.FC<HarmonyLabScreenProps> = ({
         />
       </div>
     </div>
+      )}
+    </>
   );
 };
 

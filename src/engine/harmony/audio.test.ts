@@ -313,6 +313,43 @@ test('LoopScheduler routes the drum part to the drum bus, falling back to the ma
   assert.deepEqual(routes(), [main, main]);
 });
 
+test('live chord routing follows note gates, rests, loop wrap, mute and stop without layering the built-in voice', (t) => {
+  t.mock.timers.enable({ apis: ['setInterval'] });
+  const { ctx, oscillators } = fakeContext();
+  const scheduler = new LoopScheduler(() => ctx as AudioContext, () => ctx.createGain());
+  const frames: { pitches: number[]; volume: number; cycle: number }[] = [];
+  const part: SchedulerPart = {
+    part: 'chords', instrument: 'keys', volume: 0.6, muted: false,
+    notes: [
+      { time: 0, duration: 1, midi: 60, velocity: 0.9 },
+      { time: 0, duration: 0.5, midi: 64, velocity: 0.7 },
+      { time: 2, duration: 2, midi: 67, velocity: 0.8 },
+    ],
+    followNotes: (notes, volume, cycle) => frames.push({ pitches: notes.map((note) => note.midi), volume, cycle }),
+  };
+  const advance = (seconds: number) => {
+    Object.assign(ctx, { currentTime: seconds });
+    t.mock.timers.tick(25);
+    return frames.at(-1);
+  };
+  scheduler.setBpm(60);
+  scheduler.setParts([part], 4);
+  scheduler.start();
+  assert.equal(frames.length, 0);
+  assert.deepEqual(advance(0.1), { pitches: [60, 64], volume: 0.6, cycle: 0 });
+  assert.deepEqual(advance(0.6)?.pitches, [60]);
+  assert.deepEqual(advance(1.2)?.pitches, []);
+  assert.deepEqual(advance(2.2)?.pitches, [67]);
+  assert.deepEqual(advance(4.1), { pitches: [60, 64], volume: 0.6, cycle: 1 });
+  scheduler.setParts([{ ...part, muted: true }], 4);
+  assert.deepEqual(advance(4.2), { pitches: [], volume: 0, cycle: 1 });
+  scheduler.setParts([part], 4);
+  assert.deepEqual(advance(4.3)?.pitches, [60, 64]);
+  scheduler.stop();
+  assert.deepEqual(frames.at(-1)?.pitches, []);
+  assert.equal(oscillators.length, 0);
+});
+
 test('drum tracks export with a default program', () => {
   assert.equal(DEFAULT_PROGRAMS.drums, 0);
 });

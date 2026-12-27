@@ -26,6 +26,7 @@ import {
   type PlayheadState,
 } from './playhead';
 import type { CrtePatch } from './types';
+import type { NoteEvent } from '../harmony/types';
 
 const clamp = (v: number, lo: number, hi: number): number => Math.min(hi, Math.max(lo, v));
 
@@ -110,6 +111,10 @@ export class CrteGranularSynth {
   private waves = new Map<string, PeriodicWave>();
 
   private heldNotes = new Set<number>();
+  private liveNotes = new Map<number, NoteEvent>();
+  private liveCycle = -1;
+  private liveVolume = 1;
+  private releaseTails = new Set<ActiveSynthVoice>();
   private activeSynthVoices = new Map<number, ActiveSynthVoice>();
   private activeGrainNodes = new Set<AudioBufferSourceNode>();
   private grainTimerId: number | null = null;
@@ -298,6 +303,8 @@ export class CrteGranularSynth {
     g.gain.setValueAtTime(0.55, Math.max(now + 0.02, now + dur - 0.06));
     g.gain.exponentialRampToValueAtTime(0.0001, now + dur);
     src.connect(g).connect(this.masterGain);
+    this.activeGrainNodes.add(src);
+    src.onended = () => this.activeGrainNodes.delete(src);
     src.start(now);
     src.stop(now + dur + 0.02);
   }
@@ -338,7 +345,36 @@ export class CrteGranularSynth {
     else this.stopSchedulers();
   }
 
+  public followHarmony = (notes: NoteEvent[], volume: number, cycle: number): void => {
+    if (!this.ctx || !this.masterGain) return;
+    if (volume <= 0) {
+      if (this.liveCycle >= 0) this.stopAll();
+      return;
+    }
+    if (this.liveVolume !== volume) {
+      this.liveVolume = volume;
+      this.masterGain.gain.setTargetAtTime(0.8 * volume, this.ctx.currentTime, 0.01);
+    }
+    const sounding = new Map(notes.map((note) => [note.midi, note]));
+    for (const midi of this.liveNotes.keys()) {
+      if (!sounding.has(midi)) this.noteOff(midi);
+    }
+    for (const [midi, note] of sounding) {
+      if (cycle !== this.liveCycle || this.liveNotes.get(midi)?.time !== note.time) {
+        this.noteOn(midi, note.velocity);
+      }
+    }
+    this.liveNotes = sounding;
+    this.liveCycle = cycle;
+  };
+
   public stopAll(): void {
+    this.liveNotes.clear();
+    this.liveCycle = -1;
+    this.liveVolume = 1;
+    if (this.ctx && this.masterGain) this.masterGain.gain.setTargetAtTime(0.8, this.ctx.currentTime, 0.01);
+    for (const voice of this.releaseTails) voice.env.disconnect();
+    this.releaseTails.clear();
     this.heldNotes.clear();
     this.stopSchedulers();
     for (const midi of [...this.activeSynthVoices.keys()]) {
@@ -454,6 +490,7 @@ export class CrteGranularSynth {
     if (!voice || !this.ctx) return;
     this.activeSynthVoices.delete(midi);
     voice.releasing = true;
+    this.releaseTails.add(voice);
     if (voice.releaseTimer !== null) {
       window.clearTimeout(voice.releaseTimer);
       voice.releaseTimer = null;
@@ -473,6 +510,7 @@ export class CrteGranularSynth {
       /* ignore already stopped oscillators */
     }
     voice.releaseTimer = window.setTimeout(() => {
+      this.releaseTails.delete(voice);
       try {
         voice.osc1.disconnect();
         voice.osc2.disconnect();
@@ -645,12 +683,13 @@ export class CrteGranularSynth {
   }
 
   /**
-   * Renders an evolving 2- or 4-bar dual-engine (Grains + Wave-Field Synth) texture offline
+   * Render a held chord or the exact beat length and note gates of a Harmony Lab part
    * so users can bounce CRTE output straight into an MPC pad or WAV file.
    */
   public async renderOfflineTexture(opts: {
     bpm: number;
-    bars: 2 | 4;
+    bars: number;
+    progression?: readonly NoteEvent[];
     heldMidis: readonly number[];
     sampleRate?: number;
   }): Promise<AudioBuffer | null> {
@@ -661,7 +700,12 @@ export class CrteGranularSynth {
 
     const midis = opts.heldMidis.length > 0 ? opts.heldMidis : [57, 60, 64, 67];
     const sr = opts.sampleRate ?? 44100;
-    const durationSec = clamp((opts.bars * 4 * 60) / Math.max(40, opts.bpm), 1.5, 16);
+    const secondsPerBeat = 60 / Math.max(20, opts.bpm);
+    const durationSec = opts.bars * 4 * secondsPerBeat;
+    if (durationSec <= 0 || opts.progression?.length === 0) return null;
+    const events = opts.progression ?? midis.map((midi) => ({
+      midi, time: 0, duration: opts.bars * 4, velocity: 1,
+    }));
     const totalFrames = Math.ceil(durationSec * sr);
 
     const offline = new OfflineAudioContext(2, totalFrames, sr);
@@ -685,12 +729,18 @@ export class CrteGranularSynth {
       const stepSec = 1 / density;
       const modeSizeMult = patch.mode === 'drift' ? 1.6 : patch.mode === 'chop' ? 0.72 : 1;
       const grainSec = clamp(patch.grains.size * modeSizeMult, 0.015, 0.65);
-      const polyScale = 1 / Math.sqrt(Math.max(1, midis.length));
       const revCache = new Map<string, AudioBuffer>();
       let t = 0;
       let idx = 0;
       while (t < durationSec - 0.02) {
-        const targetMidi = midis[idx % midis.length];
+        const beat = t / secondsPerBeat;
+        const sounding = events.filter((note) => note.time <= beat && beat < note.time + note.duration);
+        if (!sounding.length) {
+          t += Math.min(stepSec, 0.01);
+          continue;
+        }
+        const targetMidi = sounding[idx % sounding.length].midi;
+        const polyScale = 1 / Math.sqrt(sounding.length);
         idx++;
         const chosen =
           weights.combined.length > 0
@@ -766,12 +816,14 @@ export class CrteGranularSynth {
       }
 
       const driveCurve = makeDriveCurve(patch.synth.drive);
-      const polyScale = 1 / Math.sqrt(Math.max(1, midis.length));
-      const peak = clamp(0.28 * polyScale, 0.04, 0.32);
-      const atk = Math.min(durationSec * 0.4, clamp(patch.synth.attack, 0.005, 2));
-      const rel = Math.min(durationSec * 0.4, clamp(patch.synth.release, 0.05, 3));
-
-      for (const midi of midis) {
+      for (const { midi, time, duration, velocity } of events) {
+        const start = time * secondsPerBeat;
+        const end = Math.min(durationSec, start + duration * secondsPerBeat);
+        if (end <= start) continue;
+        const polyphony = events.filter((n) => n.time <= time && time < n.time + n.duration).length;
+        const peak = clamp(0.28 * velocity / Math.sqrt(polyphony), 0.001, 0.32);
+        const atk = Math.min((end - start) * 0.4, clamp(patch.synth.attack, 0.005, 2));
+        const rel = Math.min((end - start) * 0.4, clamp(patch.synth.release, 0.05, 3));
         const freq = midiToFreq(midi);
         const filter = offline.createBiquadFilter();
         filter.type = 'lowpass';
@@ -783,10 +835,10 @@ export class CrteGranularSynth {
         drive.oversample = '2x';
 
         const env = offline.createGain();
-        env.gain.setValueAtTime(0.0001, 0);
-        env.gain.linearRampToValueAtTime(peak, atk);
-        env.gain.setValueAtTime(peak, Math.max(atk, durationSec - rel));
-        env.gain.exponentialRampToValueAtTime(0.0001, durationSec);
+        env.gain.setValueAtTime(0.0001, start);
+        env.gain.linearRampToValueAtTime(peak, start + atk);
+        env.gain.setValueAtTime(peak, end - rel);
+        env.gain.exponentialRampToValueAtTime(0.0001, end);
 
         filter.connect(drive).connect(env).connect(synthBus);
 
@@ -815,12 +867,12 @@ export class CrteGranularSynth {
         osc2.connect(filter);
         subOsc.connect(subGain).connect(filter);
 
-        osc1.start(0);
-        osc2.start(0);
-        subOsc.start(0);
-        osc1.stop(durationSec);
-        osc2.stop(durationSec);
-        subOsc.stop(durationSec);
+        osc1.start(start);
+        osc2.start(start);
+        subOsc.start(start);
+        osc1.stop(end);
+        osc2.stop(end);
+        subOsc.stop(end);
       }
     }
 

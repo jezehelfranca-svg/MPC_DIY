@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import type { PadSourceOption as ArrangerPadSource } from './hooks/useArranger';
 import { ChevronDown, Volume2 } from 'lucide-react';
 import { TransportBar } from './components/TransportBar';
+import { RebuildSong } from './components/RebuildSong';
 import { MobileBottomDock } from './components/MobileBottomDock';
 import { MpcPadMatrix, type PadPerformMode } from './components/MpcPadMatrix';
 import {
@@ -44,7 +45,6 @@ import { downloadMidi } from './engine/harmony/midiFile';
 import { captureSnapshot, createBank, editFamily, playFamily, updateEditPattern, type PolyBank } from './engine/polyseq/bank';
 import { PianoRollScreen } from './components/PianoRollScreen';
 import { LoopCirclesScreen } from './components/LoopCirclesScreen';
-import { CrteGranularScreen } from './components/CrteGranularScreen';
 import { EmulatorHubScreen } from './components/EmulatorHubScreen';
 import { EMULATOR_MENU_ITEMS, prepareTakeChannels, type EmulatorViewId } from './engine/fm1/fm1Catalog';
 import { fm1Host } from './engine/fm1/fm1Host';
@@ -710,6 +710,15 @@ function mixCoachRecommendationValues(
 export default function App() {
   // Navigation & Audio State
   const [activeScreen, setActiveScreen] = useState<ActiveScreen>('sampler');
+  const musicView = activeScreen === 'crte' || activeScreen === 'harmony' ? activeScreen : null;
+  const [studioOpened, setStudioOpened] = useState(false);
+  const [showStudioPads, setShowStudioPads] = useState(false);
+  const [showRebuild, setShowRebuild] = useState(false);
+  const wideStudio = musicView !== null && !showStudioPads;
+  const stopStudio = useRef<(() => void) | null>(null);
+  useEffect(() => {
+    if (musicView) setStudioOpened(true);
+  }, [musicView]);
   const [emulatorView, setEmulatorView] = useState<EmulatorViewId>('fm1');
   const [emulatorMenuOpen, setEmulatorMenuOpen] = useState(false);
   const emulatorViewRef = useRef<EmulatorViewId>('fm1');
@@ -733,6 +742,19 @@ export default function App() {
     };
   }, [emulatorMenuOpen]);
   const [mobileDeck, setMobileDeck] = useState<MobileDeckTab>('pads');
+  const mobileViews = useRef<HTMLDivElement>(null);
+  const desktopViews = useRef<HTMLElement>(null);
+  useEffect(() => {
+    for (const nav of [mobileViews.current, desktopViews.current]) {
+      const active = nav?.querySelector<HTMLElement>('[aria-current="page"], [aria-selected="true"]');
+      if (!nav || !active || !nav.clientWidth) continue;
+      const item = active.getBoundingClientRect();
+      const bounds = nav.getBoundingClientRect();
+      if (item.left < bounds.left || item.right > bounds.right) {
+        nav.scrollLeft += item.left - bounds.left - (nav.clientWidth - item.width) / 2;
+      }
+    }
+  }, [activeScreen, mobileDeck]);
   const isIos = useMemo(
     () => typeof navigator !== 'undefined' && isIosDevice(navigator.userAgent, navigator.maxTouchPoints),
     [],
@@ -5721,6 +5743,7 @@ export default function App() {
   // -------------------------
   /** Stops transport, chop flip, note repeat, Lydian latch/arp, AUM and every sounding voice. */
   const haltAllPlayback = useCallback(() => {
+    stopStudio.current?.();
     if (isAudioRecordingRef.current) {
       isAudioRecordingRef.current = false;
       audioRecordingTrackIdRef.current = null;
@@ -6329,10 +6352,11 @@ export default function App() {
   }, [buildProjectState, notify, capturePluginStates]);
 
   const handleLoadProjectFile = useCallback(
-    async (file: File) => {
+    async (file: File, openTimeline = false) => {
       try {
         const parsed = parseProjectJsonString(await file.text());
         if (!parsed.ok) {
+          if (openTimeline) throw Error(parsed.error);
           notify(`Could not load ${file.name}: ${parsed.error}`, 'error');
           return;
         }
@@ -6359,6 +6383,10 @@ export default function App() {
         projectEpochRef.current += 1;
         applyProject(project, audio);
         resetHistory();
+        if (openTimeline) {
+          setActiveScreen('sequencer');
+          setSequencerSubViewRequest({view:'timeline',nonce:Date.now()});
+        }
         const warn = parsed.warnings.length;
         if (warn > 0) console.warn('[load]', parsed.warnings);
         notify(
@@ -6366,6 +6394,7 @@ export default function App() {
           warn > 0 ? 'info' : 'success'
         );
       } catch (err: any) {
+        if (openTimeline) throw err;
         notify(err?.message || `Could not load ${file.name}.`, 'error');
       }
     },
@@ -7427,8 +7456,7 @@ export default function App() {
   );
 
   const handleBounceCrteToPad = useCallback(
-    (buffer: AudioBuffer, bars: 2 | 4, label: string) => {
-      const padId = selectedPadIdRef.current;
+    (buffer: AudioBuffer, bars: number, label: string, padId: string, sourceBpm: number) => {
       const target = findPadById(padId);
       if (!target) {
         notify('Select a pad first to receive the bounced CRTE texture.', 'info');
@@ -7447,7 +7475,7 @@ export default function App() {
         hasCustomSample: true,
         startNorm: 0,
         endNorm: 1,
-        loopBpm: bpm,
+        loopBpm: sourceBpm,
         loopBars: bars,
         layers: undefined,
         layerPlayMode: undefined,
@@ -7460,7 +7488,7 @@ export default function App() {
       setProjectAudioRev((r) => r + 1);
       notify(`Bounced ${bars}-bar CRTE texture to pad ${padId}.`, 'success');
     },
-    [bpm, findPadById, handleUpdatePad, notify, setLiveLoopPadState]
+    [findPadById, handleUpdatePad, notify, setLiveLoopPadState]
   );
 
   const handleBounceFm1ToPad = useCallback(
@@ -8456,6 +8484,7 @@ export default function App() {
       // Space belongs to a focused form control (checkbox/radio/range/select/...): let it act natively
       if (e.code === 'Space') {
         const target = (e.target instanceof HTMLElement ? e.target : document.activeElement) as HTMLElement | null;
+        if (target?.closest('button') && ['harmony', 'crte'].includes(activeScreenRef.current)) return;
         if (
           target &&
           (target.tagName === 'INPUT' ||
@@ -9074,7 +9103,7 @@ export default function App() {
 
       {/* Strict 3-Zone Top Bar */}
       <header className="bg-[#0e1118] border-b border-[#222836] sticky top-0 z-40 safe-top safe-x">
-        <div className="max-w-[1440px] mx-auto px-3 sm:px-4 h-12 flex items-center justify-between gap-4 sm:gap-8">
+        <div className="max-w-[1440px] mx-auto px-3 sm:px-4 h-12 flex items-center justify-between gap-3 xl:gap-5">
           {/* Zone 1: Single-line Brand Wordmark */}
           <h1 className="font-display text-base sm:text-lg font-bold tracking-tight text-white whitespace-nowrap shrink-0">
             MPC Key Studio
@@ -9083,8 +9112,9 @@ export default function App() {
           {/* Zone 2: Clean Single-Line Navigation Links (Desktop) */}
           <div className="hidden md:flex items-center gap-4 xl:gap-5 min-w-0">
             <nav
+              ref={desktopViews}
               aria-label="Workstation Views"
-              className="flex items-center gap-4 xl:gap-5 overflow-x-auto no-scrollbar min-w-0"
+              className="flex items-center gap-3 2xl:gap-5 overflow-x-auto no-scrollbar min-w-0"
             >
               {navItems
                 .filter((item) => item.id !== 'fm1')
@@ -9100,7 +9130,7 @@ export default function App() {
                         setMobileDeck((cur) => resolveMobileDeckForScreenNavigation(cur));
                       }}
                       aria-current={active ? 'page' : undefined}
-                      className={`py-1 text-sm font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer border-b-2 ${
+                      className={`py-1 text-xs 2xl:text-sm font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer border-b-2 ${
                         active
                           ? 'text-white border-rose-500'
                           : 'text-[#8e9ab0] hover:text-white border-transparent'
@@ -9210,7 +9240,10 @@ export default function App() {
       </header>
 
       {/* Hardware Transport Strip */}
+      <RebuildSong open={showRebuild} onClose={()=>setShowRebuild(false)}
+        onOpenProject={file=>handleLoadProjectFile(file,true)}/>
       <TransportBar
+        onRebuildSong={()=>{haltAllPlayback(); setShowRebuild(true);}}
         isPlaying={isPlaying}
         isRecording={isRecording}
         isOverdub={isOverdub}
@@ -9390,6 +9423,7 @@ export default function App() {
         {/* Mobile Studio Screen Switcher (shown on < md inside Studio deck, or quick jump on mobile) */}
         <div
           role="tablist"
+          ref={mobileViews}
           aria-label="Mobile Workstation Views"
           data-testid="mobile-screen-switcher"
           className={`${mobileDeck === 'screen' ? 'flex' : 'hidden'} md:hidden items-center gap-1.5 overflow-x-auto no-scrollbar pb-0.5`}
@@ -9461,7 +9495,7 @@ export default function App() {
           {/* Left: 4x4 MPC Pad Matrix */}
           <div
             data-testid="deck-pads-panel"
-            className={`${mobileDeck === 'pads' ? 'flex' : 'hidden'} lg:flex lg:col-span-4 xl:col-span-4 flex-col min-w-0`}
+            className={`${mobileDeck === 'pads' ? 'flex' : 'hidden'} ${wideStudio ? 'lg:hidden' : 'lg:flex'} lg:col-span-4 xl:col-span-4 flex-col min-w-0`}
           >
             <MpcPadMatrix
               padFxScope={padFxScope}
@@ -9528,9 +9562,37 @@ export default function App() {
             aria-label="MPC Touchscreen Display"
             data-testid="deck-screen-panel"
             className={`${mobileDeck === 'screen' ? 'flex' : 'hidden'} lg:flex ${
-              rightSidebarTab === 'layers' ? 'lg:col-span-5 xl:col-span-5' : 'lg:col-span-6 xl:col-span-6'
+              wideStudio ? 'lg:col-span-12' : rightSidebarTab === 'layers' ? 'lg:col-span-5 xl:col-span-5' : 'lg:col-span-6 xl:col-span-6'
             } bg-[#131722] border border-[#232938] rounded-lg p-3 sm:p-4 flex-col min-w-0 overflow-x-hidden`}
           >
+            {(studioOpened || musicView) && (
+              <ErrorBoundary key={projectGenerationRef.current} variant="screen" label="Harmony Lab & CRTE">
+                <HarmonyLabScreen
+                  view={musicView}
+                  onViewChange={setActiveScreen}
+                  stopRef={stopStudio}
+                  showPads={showStudioPads}
+                  onTogglePads={() => setShowStudioPads((visible) => !visible)}
+                  crte={{
+                    bpm,
+                    targetPadLabel: selectedPadId,
+                    samplerPads: Object.values(padBanks).flat().map((p) => ({ id: p.id, name: p.name })),
+                    onBounceToPad: handleBounceCrteToPad,
+                  }}
+                  onNotify={notify}
+                  ensureAudioReady={ensureAudioReady}
+                  onSendToPianoRoll={handleSendHarmonyToPianoRoll}
+                  flowScenes={(flowArrangement?.scenes ?? []).map((s) => ({ id: s.id, name: s.name }))}
+                  onSendToScene={handleSendHarmonyToScene}
+                  onGenerateFullSongTemplate={handleGenerateFullSongTemplate}
+                  onLoadFullSongDemo={() => handleLoadFullSongDemo(true)}
+                  projectTransportPlaying={isPlaying}
+                  onOpenWamGui={(part, pluginId) =>
+                    openWamInstrumentGui(`harmony:${part}`, pluginId, `Harmony Lab · ${part}`)
+                  }
+                />
+              </ErrorBoundary>
+            )}
             <ErrorBoundary
               key={activeScreen}
               variant="screen"
@@ -10114,22 +10176,6 @@ export default function App() {
               />
             )}
 
-            {activeScreen === 'harmony' && (
-              <HarmonyLabScreen
-                onNotify={notify}
-                ensureAudioReady={ensureAudioReady}
-                onSendToPianoRoll={handleSendHarmonyToPianoRoll}
-                flowScenes={(flowArrangement?.scenes ?? []).map((s) => ({ id: s.id, name: s.name }))}
-                onSendToScene={handleSendHarmonyToScene}
-                onGenerateFullSongTemplate={handleGenerateFullSongTemplate}
-                onLoadFullSongDemo={() => handleLoadFullSongDemo(true)}
-                projectTransportPlaying={isPlaying}
-                onOpenWamGui={(part, pluginId) =>
-                  openWamInstrumentGui(`harmony:${part}`, pluginId, `Harmony Lab · ${part}`)
-                }
-              />
-            )}
-
             {activeScreen === 'loops' && (
               <LoopCirclesScreen
                 circles={circleLooper.circles}
@@ -10203,17 +10249,6 @@ export default function App() {
                 onTogglePlay={togglePolyPlay}
                 playheads={polyPlayheads}
                 targetOptions={polyTargetOptions}
-              />
-            )}
-
-            {activeScreen === 'crte' && (
-              <CrteGranularScreen
-                bpm={bpm}
-                targetPadLabel={selectedPadId}
-                samplerPads={Object.values(padBanks).flat().map((p) => ({ id: p.id, name: p.name }))}
-                ensureAudioReady={ensureAudioReady}
-                onNotify={notify}
-                onBounceToPad={handleBounceCrteToPad}
               />
             )}
 
@@ -10456,7 +10491,7 @@ export default function App() {
           {/* Right: Q-Link Encoders or Docked Pad Layers Sidebar */}
           <div
             data-testid="deck-fx-panel"
-            className={`${mobileDeck === 'fx' ? 'flex' : 'hidden'} lg:flex ${
+            className={`${mobileDeck === 'fx' ? 'flex' : 'hidden'} ${wideStudio ? 'lg:hidden' : 'lg:flex'} ${
               rightSidebarTab === 'layers' ? 'lg:col-span-3 xl:col-span-3' : 'lg:col-span-2 xl:col-span-2'
             } flex-col gap-2 min-w-0`}
           >
