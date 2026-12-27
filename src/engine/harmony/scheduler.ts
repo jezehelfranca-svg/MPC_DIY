@@ -9,6 +9,8 @@ export interface SchedulerPart {
   wamPluginId?: string;
   volume: number;
   muted: boolean;
+  /** Sustained instruments follow the sounding notes on this loop's audio clock. */
+  followNotes?: (notes: NoteEvent[], volume: number, cycle: number) => void;
 }
 
 export interface DueNote {
@@ -81,6 +83,11 @@ export class LoopScheduler {
   ) {}
 
   setParts(parts: SchedulerPart[], loopBeats: number): void {
+    for (const old of this.parts) {
+      if (old.followNotes && !parts.some((p) => p.followNotes === old.followNotes)) {
+        old.followNotes([], 0, 0);
+      }
+    }
     this.parts = parts.map((p) => ({ ...p }));
     if (loopBeats > 0) this.loopBeats = loopBeats;
     for (const p of this.parts) {
@@ -134,6 +141,7 @@ export class LoopScheduler {
     }
     this.active = [];
     this.partGains.clear();
+    for (const part of this.parts) part.followNotes?.([], 0, 0);
     this.onStopWamNotes?.();
   }
 
@@ -162,10 +170,18 @@ export class LoopScheduler {
     const dest = this.getDestination();
     if (!this.playing || !ctx || !dest) return;
     const now = ctx.currentTime;
+    const beat = this.anchorBeat + ((now - this.anchorTime) * this.bpm) / 60;
+    for (const p of this.parts) {
+      if (!p.followNotes || beat < 0) continue;
+      const position = beat % this.loopBeats;
+      const sounding = p.muted ? [] : p.notes.filter((n) => n.time <= position && position < n.time + n.duration);
+      p.followNotes(sounding, p.muted ? 0 : p.volume, Math.floor(beat / this.loopBeats));
+    }
     const horizon = this.anchorBeat + ((now + LOOKAHEAD_SEC - this.anchorTime) * this.bpm) / 60;
     if (horizon > this.scheduledUntil) {
       const secPerBeat = 60 / this.bpm;
       for (const p of this.parts) {
+        if (p.followNotes) continue;
         const due = collectDueNotes(p.notes, this.loopBeats, this.scheduledUntil, horizon);
         if (due.length === 0) continue;
         const gain = this.gainFor(ctx, dest, p);

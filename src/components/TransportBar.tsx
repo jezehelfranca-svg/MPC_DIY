@@ -18,6 +18,7 @@ import {
   Clock,
   X,
   SlidersHorizontal,
+  AudioLines,
   ChevronDown,
   ChevronUp,
   Smartphone,
@@ -103,6 +104,7 @@ interface TransportBarProps {
   saveStatus?: ProjectSaveStatus;
   onSaveProjectFile?: () => void;
   onLoadProjectFile?: (file: File) => void;
+  onRebuildSong?: () => void;
   onNewProject?: () => void;
   onOpenHelp?: () => void;
   playbackSource?: PlaybackSource;
@@ -154,6 +156,7 @@ export const TransportBar: React.FC<TransportBarProps> = ({
   saveStatus = 'local-off',
   onSaveProjectFile,
   onLoadProjectFile,
+  onRebuildSong,
   onNewProject,
   onOpenHelp,
   playbackSource = 'pattern',
@@ -454,6 +457,13 @@ export const TransportBar: React.FC<TransportBarProps> = ({
                 </span>
               </div>
               <div className="flex flex-wrap items-center gap-1.5">
+                <button
+                  type="button"
+                  onClick={onRebuildSong}
+                  className="song-launch"
+                >
+                  <AudioLines size={15}/> Rebuild song
+                </button>
                 <button
                   type="button"
                   onClick={onSaveProjectFile}
@@ -891,6 +901,13 @@ export const TransportBar: React.FC<TransportBarProps> = ({
           >
             {badge.label}
           </span>
+          <button
+            type="button"
+            onClick={onRebuildSong}
+            className="song-launch"
+          >
+            <AudioLines size={15}/> Rebuild song
+          </button>
           <button
             type="button"
             onClick={onSaveProjectFile}

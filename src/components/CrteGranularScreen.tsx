@@ -32,6 +32,7 @@ import {
   type CrteSampleNode,
 } from '../engine/granular/crteEngine';
 import { crteSynth } from '../engine/granular/crteSynth';
+import type { NoteEvent } from '../engine/harmony/types';
 import { createDefaultPatch, rollCrtePatch } from '../engine/granular/dice';
 import {
   GRAINS_BOUNDS,
@@ -51,13 +52,25 @@ export interface CrtePadSource {
   name: string;
 }
 
-export interface CrteGranularScreenProps {
+export interface CrtePadControls {
   bpm: number;
   targetPadLabel: string;
   samplerPads: CrtePadSource[];
+  onBounceToPad: (buffer: AudioBuffer, bars: number, label: string, padId: string, sourceBpm: number) => void;
+}
+
+export interface CrteControls {
+  prepare: () => void;
+  stop: () => void;
+}
+
+interface CrteGranularScreenProps extends CrtePadControls {
+  visible: boolean;
+  controlsRef: React.Ref<CrteControls>;
+  harmony: { notes: NoteEvent[]; beats: number; bpm: number; playing: boolean };
+  onStopHarmony: () => void;
   ensureAudioReady: () => boolean | void;
   onNotify: (text: string, tone?: 'info' | 'success' | 'error') => void;
-  onBounceToPad: (buffer: AudioBuffer, bars: 2 | 4, label: string) => void;
 }
 
 const WHITE_KEYS = [
@@ -130,6 +143,10 @@ function clamp01(v: number): number {
 }
 
 export const CrteGranularScreen: React.FC<CrteGranularScreenProps> = ({
+  visible,
+  controlsRef,
+  harmony,
+  onStopHarmony,
   bpm,
   targetPadLabel,
   samplerPads,
@@ -151,7 +168,8 @@ export const CrteGranularScreen: React.FC<CrteGranularScreenProps> = ({
   const [activeCellId, setActiveCellId] = useState<string | null>(null);
   const [heldMidis, setHeldMidis] = useState<number[]>([]);
   const [holdLatch, setHoldLatch] = useState(true);
-  const [bounceBars, setBounceBars] = useState<2 | 4>(2);
+  const [bounceBars, setBounceBars] = useState<2 | 4 | 'progression'>('progression');
+  const mounted = useRef(false);
   const [isBouncing, setIsBouncing] = useState(false);
   const [isImporting, setIsImporting] = useState(false);
   const [poolTab, setPoolTab] = useState<CrtePoolBucket>('tonal');
@@ -212,12 +230,15 @@ export const CrteGranularScreen: React.FC<CrteGranularScreenProps> = ({
       setCursor({ x, y });
       setActiveCellId(cellId);
     });
+    mounted.current = true;
     return () => {
+      mounted.current = false;
       crteSynth.setOnGrainSpawn(undefined);
       crteSynth.setOnPlayheadMove(undefined);
       for (const tid of flashTimersRef.current.values()) window.clearTimeout(tid);
       flashTimersRef.current.clear();
       crteSynth.stopAll();
+      crteSynth.clearBuffers();
     };
   }, []);
 
@@ -383,6 +404,7 @@ export const CrteGranularScreen: React.FC<CrteGranularScreenProps> = ({
   };
 
   const clearPool = () => {
+    onStopHarmony();
     crteSynth.stopAll();
     crteSynth.clearBuffers();
     setHeldMidis([]);
@@ -400,6 +422,8 @@ export const CrteGranularScreen: React.FC<CrteGranularScreenProps> = ({
   };
 
   const toggleKey = (midi: number) => {
+    if (harmony.playing) onStopHarmony();
+    if (bounceBars === 'progression') setBounceBars(2);
     ensureStarterBuffers();
     if (holdLatch) {
       setHeldMidis((prev) => {
@@ -420,6 +444,8 @@ export const CrteGranularScreen: React.FC<CrteGranularScreenProps> = ({
   };
 
   const applyQuickChord = (midis: number[]) => {
+    if (harmony.playing) onStopHarmony();
+    if (bounceBars === 'progression') setBounceBars(2);
     ensureStarterBuffers();
     const same =
       heldMidis.length === midis.length && midis.every((m) => heldMidis.includes(m));
@@ -433,9 +459,31 @@ export const CrteGranularScreen: React.FC<CrteGranularScreenProps> = ({
     crteSynth.setHeldNotes(midis);
   };
 
-  const stopAll = () => {
+  const stopAll = useCallback(() => {
     crteSynth.stopAll();
-    setHeldMidis([]);
+    setHeldMidis((previous) => previous.length ? [] : previous);
+  }, []);
+
+  React.useImperativeHandle(controlsRef, () => ({
+    prepare() {
+      stopAll();
+      ensureStarterBuffers();
+      setBounceBars('progression');
+    },
+    stop: stopAll,
+  }), [ensureStarterBuffers, stopAll]);
+
+  const renderSource = heldMidis.length === 0 ? 'progression' : bounceBars;
+  const renderProgression = renderSource === 'progression';
+  const renderBars = renderProgression ? harmony.beats / 4 : renderSource;
+  const renderBpm = renderProgression ? harmony.bpm : bpm;
+  const canRender = !isBouncing && tonalNodes.length > 0 &&
+    (renderProgression ? harmony.notes.length > 0 : heldMidis.length > 0);
+  const renderOptions = {
+    bpm: renderBpm,
+    bars: renderBars,
+    heldMidis,
+    progression: renderProgression ? harmony.notes : undefined,
   };
 
   const handleBounceToPad = async () => {
@@ -448,16 +496,16 @@ export const CrteGranularScreen: React.FC<CrteGranularScreenProps> = ({
     setIsBouncing(true);
     try {
       const rendered = await crteSynth.renderOfflineTexture({
-        bpm,
-        bars: bounceBars,
-        heldMidis: heldMidis.length > 0 ? heldMidis : [57, 60, 64, 67],
+        ...renderOptions,
         sampleRate: ctx.sampleRate,
       });
       if (!rendered) {
         onNotify('No tonal samples loaded to bounce.', 'error');
         return;
       }
-      onBounceToPad(rendered, bounceBars, `CRTE ${bounceBars}B`);
+      if (mounted.current) onBounceToPad(rendered, renderBars, `CRTE ${renderBars}B`, targetPadLabel, renderBpm);
+    } catch {
+      onNotify('Could not render the CRTE audio. Try a shorter progression.', 'error');
     } finally {
       setIsBouncing(false);
     }
@@ -468,9 +516,7 @@ export const CrteGranularScreen: React.FC<CrteGranularScreenProps> = ({
     setIsBouncing(true);
     try {
       const rendered = await crteSynth.renderOfflineTexture({
-        bpm,
-        bars: bounceBars,
-        heldMidis: heldMidis.length > 0 ? heldMidis : [57, 60, 64, 67],
+        ...renderOptions,
         sampleRate: 44100,
       });
       if (!rendered) {
@@ -483,12 +529,14 @@ export const CrteGranularScreen: React.FC<CrteGranularScreenProps> = ({
       const url = URL.createObjectURL(new Blob([wavBytes as BlobPart], { type: 'audio/wav' }));
       const a = document.createElement('a');
       a.href = url;
-      a.download = `crte_${patch.mode}_${Math.round(bpm)}bpm_${bounceBars}bar.wav`;
+      a.download = `crte_${patch.mode}_${Math.round(renderBpm)}bpm_${renderBars}bar.wav`;
       document.body.appendChild(a);
       a.click();
       a.remove();
       window.setTimeout(() => URL.revokeObjectURL(url), 1000);
-      onNotify(`Exported ${bounceBars}-bar CRTE dual-engine WAV.`, 'success');
+      onNotify(`Exported ${renderBars}-bar CRTE dual-engine WAV.`, 'success');
+    } catch {
+      onNotify('Could not export the CRTE WAV. Try a shorter progression.', 'error');
     } finally {
       setIsBouncing(false);
     }
@@ -544,21 +592,20 @@ export const CrteGranularScreen: React.FC<CrteGranularScreenProps> = ({
   const grainsPct = Math.round((1 - patch.blend) * 100);
   const synthPct = Math.round(patch.blend * 100);
 
+  if (!visible) return null;
+
   return (
-    <div className="flex flex-col gap-3 text-[#e8ecf4]" data-testid="crte-granular-screen">
+    <div className="crte-workspace flex flex-col gap-3 text-[#e8ecf4]" data-testid="crte-granular-screen">
       {/* Header & Workspace Switcher */}
       <div className={panelCls}>
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div className="min-w-0">
-            <h2 className="text-sm font-semibold tracking-wide flex items-center gap-2">
+            <h2 className="text-base font-semibold tracking-wide flex items-center gap-2">
               <Sparkles size={14} className="text-emerald-400" />
               <span>CRTE Granular + Wave-Field Synth</span>
-              <span className="font-mono text-[10px] font-normal text-emerald-300 border border-emerald-500/40 bg-emerald-500/10 rounded px-1.5 py-0.5">
-                Dual Engine
-              </span>
             </h2>
             <p className="text-[11px] text-[#8e9ab0] mt-0.5">
-              Drop stems or one-shots. Grains &amp; extracted 32-harmonic PeriodicWave Synth morph across the 2D sonic map.
+              Drop audio on the map. Drag circles A and B to blend sources.
             </p>
           </div>
           <div className="inline-flex rounded-md border border-[#222836] bg-[#141824] p-0.5 shrink-0">
@@ -730,9 +777,9 @@ export const CrteGranularScreen: React.FC<CrteGranularScreenProps> = ({
         />
       ) : (
         /* Main Split: 2D Sonic Similarity Map + Dual-Engine Rack */
-        <div className="grid grid-cols-1 lg:grid-cols-12 gap-3">
+        <div className="crte-layout grid gap-3">
           {/* Left 7 cols: 2D Sonic Similarity Map + Blend + Chords + Keys */}
-          <div className={`${panelCls} lg:col-span-7`}>
+          <div className={panelCls}>
             <div className="flex flex-wrap items-center justify-between gap-2 text-[11px]">
               <div className="flex items-center gap-3 font-mono text-[10px]">
                 <span className="text-emerald-300">
@@ -745,7 +792,7 @@ export const CrteGranularScreen: React.FC<CrteGranularScreenProps> = ({
                   B · {circleB.enabled ? weightResult.activeBIds.length : 'Off'}
                 </span>
               </div>
-              <div className="flex items-center gap-2 text-[10px] text-[#7b879e]">
+              <div className="flex flex-wrap items-center gap-2 text-[10px] text-[#a7b3c9]">
                 {Object.entries(CRTE_FAMILY_META)
                   .filter(([k]) => k !== 'perc')
                   .map(([key, meta]) => (
@@ -1036,41 +1083,44 @@ export const CrteGranularScreen: React.FC<CrteGranularScreenProps> = ({
                   )}
                 </div>
 
-                <div className="flex items-center gap-1.5">
-                  <div className="inline-flex rounded overflow-hidden border border-[#222836]">
-                    {([2, 4] as const).map((b) => (
+                <div className="flex flex-wrap items-center gap-2 border-t border-[#263247] w-full pt-2">
+                  <span className="text-[11px] text-slate-300">CRTE only · {renderBars} bars · {renderBpm} BPM</span>
+                  <div className="inline-flex rounded overflow-hidden border border-[#334155]" role="group" aria-label="Render source">
+                    {(['progression', 2, 4] as const).map((b) => (
                       <button
                         key={b}
                         type="button"
                         onClick={() => setBounceBars(b)}
+                        aria-pressed={renderSource === b}
+                        disabled={b !== 'progression' && heldMidis.length === 0}
                         className={`px-1.5 py-0.5 text-[10px] font-mono cursor-pointer ${
-                          bounceBars === b
+                          renderSource === b
                             ? 'bg-amber-500/25 text-amber-200'
                             : 'bg-[#141824] text-[#7b879e]'
                         }`}
                       >
-                        {b}B
+                        {b === 'progression' ? 'Progression' : `Held · ${b} bars`}
                       </button>
                     ))}
                   </div>
                   <button
                     type="button"
                     data-testid="crte-bounce-pad-btn"
-                    disabled={isBouncing || tonalNodes.length === 0}
+                    disabled={!canRender}
                     onClick={() => void handleBounceToPad()}
                     className={btnCls}
-                    title={`Render a ${bounceBars}-bar dual-engine texture onto pad ${targetPadLabel}`}
+                    title={`Replace ${targetPadLabel} with ${renderBars} bars of CRTE chords at ${renderBpm} BPM`}
                   >
                     <Plus size={12} /> Bounce → {targetPadLabel}
                   </button>
                   <button
                     type="button"
-                    disabled={isBouncing || tonalNodes.length === 0}
+                    disabled={!canRender}
                     onClick={() => void handleDownloadWav()}
                     className={btnCls}
                     title="Download rendered dual-engine texture as PCM16 WAV"
                   >
-                    <Download size={12} /> WAV
+                    <Download size={12} /> {isBouncing ? 'Rendering…' : 'WAV'}
                   </button>
                 </div>
               </div>
@@ -1130,7 +1180,7 @@ export const CrteGranularScreen: React.FC<CrteGranularScreenProps> = ({
           </div>
 
           {/* Right 5 cols: Dual-Engine Tabs (Grains / Synth) + Morph Circles + Pool Split */}
-          <div className="lg:col-span-5 flex flex-col gap-3 min-w-0">
+          <div className="flex flex-col gap-3 min-w-0">
             {/* GRAINS / SYNTH Parameter Rack with Independent Locks & Green Safe Ranges */}
             <div className={panelCls}>
               <div className="flex items-center justify-between gap-2">
