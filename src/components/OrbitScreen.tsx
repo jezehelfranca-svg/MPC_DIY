@@ -9,13 +9,14 @@ import { playOrbit } from '../engine/orbit/player';
 import { renderLoop } from '../engine/orbit/sound';
 import { ARP_PATTERNS, getArpPattern } from '../engine/harmony/arpeggiator';
 import { INSTRUMENTS, MELODIC_INSTRUMENT_GROUPS } from '../engine/harmony/instruments';
-import { buildLayers, layerMidi, layerPatterns, modalSounds, type LabSetup, type Layer, type Phrase } from '../engine/orbit/layers';
+import { buildLayers, layerMidi, layerPatterns, songPatterns, modalSounds, type LabSetup, type Layer, type Phrase } from '../engine/orbit/layers';
 import { layerPlayback, renderLayers } from '../engine/orbit/layerAudio';
 import { rebuildPhrase } from '../engine/orbit/rebuildLayers';
 import type { TimelineSession } from '../engine/timeline/model';
 import './orbit.css';
 
 export interface LayerHost {
+  openRebuild?: boolean;
   saved?: LabSetup;
   onSave: (setup: LabSetup) => void;
   session: TimelineSession | null;
@@ -140,17 +141,18 @@ function Dial({ p, wire, pick, player, move, select, cycle }: {
 }
 
 export function OrbitScreen({ patch: p, onChange, getBus, stopRef, selectedPad, pads, onBounce, notify,
-  setup, setSlots, phrase, chordNames, projectPlaying, playRef, session, onAdd }: Props) {
+  setup, setSlots, phrase, chordNames, projectPlaying, playRef, session, onAdd, openRebuild }: Props) {
   const [solo, setSolo] = useState(-1);
   const [bar, setBar] = useState(1);
-  const [mode, setMode] = useState<'lab' | 'song' | 'free'>('lab');
   const song = React.useMemo(() => rebuildPhrase(session, bar, p.bars), [session, bar, p.bars]);
+  const [mode, setMode] = useState<'lab' | 'song' | 'free'>(() =>
+    song && (openRebuild || setup.slots.some(s=>Object.hasOwn(songPatterns,s.pattern))) ? 'song' : 'lab');
   const useSong = mode === 'song' && song !== null;
   const layered = mode !== 'free';
   const current = mode === 'song' && song ? song : phrase;
   const bpm = current.bpm;
   const score = React.useMemo(() => buildLayers(p, setup, current, solo),
-    [p, setup, current.voiced, current.beats, bpm, solo]);
+    [p, setup, current.voiced, current.beats, current.lines, bpm, solo]);
   const scoreRef = useRef(score);
   scoreRef.current = score;
   const editLayer = (index: number, patch: Partial<Layer>) => {
@@ -277,6 +279,11 @@ export function OrbitScreen({ patch: p, onChange, getBus, stopRef, selectedPad, 
           <select aria-label={'Layer ' + (i+1) + ' pattern'} value={slot.pattern}
             onChange={e => editLayer(i, {pattern: e.target.value})}>
             {Object.entries(layerPatterns).map(([id, name]) => <option value={id} key={id}>{name}</option>)}
+            {(Object.keys(songPatterns) as (keyof typeof songPatterns)[]).map(id =>
+              (useSong && song?.lines?.[id] || slot.pattern===id) &&
+              <option key={id} value={id} disabled={!useSong || !song?.lines?.[id]}>
+                {songPatterns[id]}{!useSong?' · select Rebuilt song':!song?.lines?.[id]?.length?' · rest':''}
+              </option>)}
             <optgroup label="Independent arpeggio">
               {ARP_PATTERNS.map(a => <option key={a.id} value={a.id}>{a.name}</option>)}
             </optgroup>
@@ -291,6 +298,9 @@ export function OrbitScreen({ patch: p, onChange, getBus, stopRef, selectedPad, 
         <Fader label="Level" value={slot.level} set={level => editLayer(i,{level})} />
         <Fader label="Pan" min={-1} value={slot.pan} set={pan => editLayer(i,{pan})} />
       </div>)}
+      {useSong && <p>Rebuilt lead and bass follow the MIDI parts in this section. Select Orbit Pluck to play either line with the resonators.</p>}
+      {!useSong && setup.slots.some(s=>s.enabled && Object.hasOwn(songPatterns,s.pattern)) &&
+        <p role="status">Layers set to a rebuilt part are silent in Lab progression. Choose a Lab pattern or switch to Rebuilt song.</p>}
       <p>Choose Lab arpeggio on several layers to play the same notes together. Orbit rhythm follows the rotating pluckers and tunes each strike to the current chord.</p>
     </div>}
     <div className="orb-panel">

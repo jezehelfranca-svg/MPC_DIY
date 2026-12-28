@@ -96,7 +96,7 @@ test('four modal layers render a finite stereo mix distinct from the solo', asyn
 test('timed Rebuild Song chords preserve leading rests and alignment at a selected bar', () => {
   const source = song();
   const section = rebuildPhrase(source, 2, 1);
-  assert.deepEqual(section, {bpm:120, beats:[.5,1.5,2], voiced:[[],[62,65,69],[60,64,67]]});
+  assert.deepEqual(section && {bpm:section.bpm, beats:section.beats, voiced:section.voiced}, {bpm:120, beats:[.5,1.5,2], voiced:[[],[62,65,69],[60,64,67]]});
   const score = buildLayers(makeOrbit(),setup(),section!);
   assert.ok(score.tracks.every(t => t.notes.every(n => n.time >= .5)));
   assert.equal(rebuildPhrase({...source, id:'other'},1,1), null);
@@ -137,4 +137,32 @@ test('stored layer setup rejects invalid sounds and runaway settings', () => {
   assert.equal(a?.slots[0].level,1);
   assert.equal(a?.arpRate,null);
   assert.equal(a?.bpm,60);
+});
+
+test('Orbit doubles the rebuilt MIDI lines with preserved timing, velocity, rests and transposition', async () => {
+  const data: SongAnalysis = {
+    frames:SONG_RATE*5, bpm:120, confident:true, weakVoice:false, hits:[],
+    chords:[{time:0,end:4,name:'C',notes:[60,64,67],bass:36,strength:.7}],
+    transcription:{
+      lead:[{time:2.25,end:2.75,midi:76,velocity:.63,confidence:.9}],
+      bass:[{time:1.75,end:2.5,midi:40,velocity:.58,confidence:.9}],
+    },
+  };
+  const session = createSongTimeline('Layers',data,arrangeSong(data,'enhanced'),{voice:[.1],crte:[.1]},'drift',1);
+  session.tracks.find(t=>t.id==='guitar')!.muted=true;
+  const part = rebuildPhrase(session,2,1)!;
+  const settings=setup(), patch=makeOrbit();
+  patch.bars=1;
+  settings.slots[0].enabled=false;
+  Object.assign(settings.slots[1],{sound:'Bell',pattern:'songBass',octave:1});
+  Object.assign(settings.slots[2],{sound:'Orbit',pattern:'songLead'});
+  const score=buildLayers(patch,readLabSetup(settings)!,part);
+  assert.deepEqual(score.tracks[0].notes,[{midi:52,time:0,duration:1,velocity:.58}]);
+  assert.deepEqual(score.tracks[1].notes,[{midi:76,time:.5,duration:1,velocity:.63}]);
+  assert.equal(score.tracks[1].hits[0].pitch,76);
+  const pcm=await renderLayers(patch,score,()=>false,true);
+  assert.ok(pcm?.[0].some(x=>Math.abs(x)>.00001));
+  assert.equal(buildLayers(patch,settings,phrase).tracks.length,0);
+  session.clips.find(c=>c.trackId==='guitar')!.muted=true;
+  assert.equal(buildLayers(patch,settings,rebuildPhrase(session,2,1)!,2).tracks.length,0);
 });

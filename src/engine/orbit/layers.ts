@@ -44,6 +44,7 @@ export function defaultLayers(): Layer[] {
 }
 
 export const layerPatterns = { lab: 'Lab arpeggio', hold: 'Held chords', orbit: 'Orbit rhythm' };
+export const songPatterns = { songLead: 'Rebuilt lead', songBass: 'Rebuilt bass' };
 export const modalSounds: readonly string[] = ['Orbit', ...bodies];
 
 export function readLabSetup(input: unknown): LabSetup | undefined {
@@ -59,7 +60,7 @@ export function readLabSetup(input: unknown): LabSetup | undefined {
     const s = r.slots?.[i];
     if (!s) return fallback;
     return { sound: modalSounds.includes(s.sound) || isMelodicInstrument(s.sound) ? s.sound : fallback.sound,
-      pattern: choice(s.pattern, [...Object.keys(layerPatterns), ...patterns], fallback.pattern),
+      pattern: choice(s.pattern, [...Object.keys(layerPatterns), ...Object.keys(songPatterns), ...patterns], fallback.pattern),
       octave: Math.round(num(s.octave, 0, -2, 2)), level: num(s.level, fallback.level, 0, 1),
       pan: num(s.pan, 0, -1, 1), enabled: s.enabled === true };
   });
@@ -76,7 +77,10 @@ export function readLabSetup(input: unknown): LabSetup | undefined {
     swing: num(r.swing, 0, 0, .5), humanize: num(r.humanize, 0, 0, 1), seed: Math.round(num(r.seed, 1234, 0, 0xffffffff)) };
 }
 
-export type Phrase = { voiced: number[][]; beats: number[]; bpm: number };
+export type Phrase = {
+  voiced: number[][]; beats: number[]; bpm: number;
+  lines?: Partial<Record<keyof typeof songPatterns, NoteEvent[]>>;
+};
 export type LayerTrack = Layer & { index: number; notes: NoteEvent[]; hits: Strike[] };
 export type LayerScore = { beats: number; bpm: number; tracks: LayerTrack[] };
 export const soundName = (s: Layer['sound']) => isMelodicInstrument(s) ? instrumentName(s) : s;
@@ -102,7 +106,9 @@ export function buildLayers(p: OrbitPatch, setup: LabSetup, phrase: Phrase, solo
   setup.slots.forEach((layer, index) => {
     if (!layer.enabled || !layer.level || (solo >= 0 && solo !== index)) return;
     const linked = layer.pattern === 'lab';
-    const source: (NoteEvent & {hit?: Strike})[] = layer.pattern === 'orbit' ? orbit :
+    const source: (NoteEvent & {hit?: Strike})[] =
+      layer.pattern === 'songLead' || layer.pattern === 'songBass' ? phrase.lines?.[layer.pattern] ?? [] :
+      layer.pattern === 'orbit' ? orbit :
       layer.pattern === 'hold' ? voiced.flatMap((chord, i) => chord.map(midi => ({
         midi, time: i ? ends[i - 1] : 0, duration: beats[i], velocity: .7,
       }))) : generateArp(voiced, beats, getArpPattern(linked ? setup.arpPatternId : layer.pattern), {

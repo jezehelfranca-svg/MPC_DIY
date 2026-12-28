@@ -36,7 +36,7 @@ async function request(url:string,init?:RequestInit){
 }
 
 export function RebuildSong({open,onClose,onOpenProject}:{
-  open:boolean;onClose:()=>void;onOpenProject:(file:File)=>Promise<void>;
+  open:boolean;onClose:()=>void;onOpenProject:(file:File,destination:'timeline'|'orbit')=>Promise<void>;
 }){
   const dialog=useRef<HTMLDialogElement>(null);
   const player=useRef<HTMLAudioElement>(null);
@@ -122,13 +122,13 @@ export function RebuildSong({open,onClose,onOpenProject}:{
     setState(null);setId('');setFile(null);setError('');setStem('mix.wav');setPosition(0);
     resume.current={time:0,play:false};
   }
-  async function edit(){
+  async function edit(destination:'timeline'|'orbit'){
     if(!window.confirm('Open the rebuilt timeline and replace the current project? Save your current work first.'))return;
     setLoading(true);setError('');
     try{
       const r=await fetch(path('song.mpc.json'));
       if(!r.ok)throw Error('The project expired. Rebuild the song to open it again.');
-      await onOpenProject(new File([await r.blob()],filename('song.mpc.json')));
+      await onOpenProject(new File([await r.blob()],filename('song.mpc.json')),destination);
       onClose();
     }catch(e){setError((e as Error).message);}
     finally{setLoading(false);}
@@ -227,7 +227,8 @@ export function RebuildSong({open,onClose,onOpenProject}:{
       </div>
       {result.weakVoice&&<p role="alert">Little vocal was detected. Check the vocal track before saving.</p>}
       {!result.confident&&!state.options?.tempo&&<p>Tempo was uncertain. Try a manual BPM if the accompaniment drifts.</p>}
-      <button className="song-main" onClick={edit} disabled={loading}>{loading?'Opening…':'Open in Sequencer'}</button>
+      <button className="song-main" onClick={()=>edit('timeline')} disabled={loading}>{loading?'Opening…':'Open in Sequencer'}</button>
+      <button onClick={()=>edit('orbit')} disabled={loading}>Open in Harmony Lab · Orbit Pluck</button>
       <div className="flex gap-2 flex-wrap">{downloads.map(([name,label])=><a key={name} href={path(name)} download={filename(name)}><Download size={14}/>{label}</a>)}</div>
       <p>Use Play Timeline to edit the band. Import Chord MIDI in Harmony Lab to audition another sound. Save your files before clearing this session or closing the local server.</p>
       <button onClick={clear} disabled={loading}>Clear results and start over</button>

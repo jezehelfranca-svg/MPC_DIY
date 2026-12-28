@@ -42,10 +42,10 @@ R1 through R6 are implemented. R7 passed the automated checks below and a full-l
 | Verification | Result |
 | --- | --- |
 | TypeScript, production build, single-file build | Passed |
-| Application suite | 721 passed |
+| Application suite | 722 passed |
 | Offline renderer across three modes | 3 passed |
 | Python analysis and stem handling | 9 passed |
-| Browser controls and narrow layout | Passed using a simulated job result with the production UI |
+| Browser controls and narrow layout | Passed mode selection, Orbit launch, lead and bass routing and MIDI download using a simulated job status and a real rendered project |
 | Full mixed-file separation, listening comparisons and FL Studio playback | Pending on a workstation with the installed models and DAW |
 
 ~~~sh

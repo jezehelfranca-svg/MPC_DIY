@@ -9,6 +9,8 @@ Double-click **Start Song Studio.cmd** on Windows. Keep the terminal open while 
 5. Save your current work before using **Open in Sequencer**. The new project opens in **Sequencer → Timeline → Multitrack Arrangement**. Use **Play Timeline**. The step pattern is empty.
 6. Mute the CRTE audio track to compare the arrangement. The alternate pad notes are muted to prevent doubling. To edit these pitches, mute the CRTE audio and unmute the alternate pad. Harmony Lab can also import the chord MIDI as a rhythm reference.
 
+Use **Open in Harmony Lab · Orbit Pluck** on the results screen to layer the rebuilt performance. Choose **Rebuilt lead** or **Rebuilt bass** in a layer’s Pattern menu to follow the source MIDI, or choose **Lab arpeggio** to play a new pattern. See [Orbit Pluck](docs/orbit-pluck.md) for the full workflow.
+
 ## Reconstruction modes
 
 | Mode | How the band plays |

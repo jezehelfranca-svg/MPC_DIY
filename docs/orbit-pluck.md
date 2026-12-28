@@ -12,10 +12,16 @@ The Orbit rack processes the resonators. The other instruments bypass it. Stop p
 
 ## Rebuild a backing around a vocal
 
-1. In **Rebuild Song**, use **Open in Sequencer**. Keep the existing vocal on the timeline.
+1. In **Rebuild Song**, choose **Open in Harmony Lab · Orbit Pluck**. Save any current work first. This opens the rebuilt project with Instrument layers and Rebuilt song selected. The vocal stays on the timeline. You can also use **Open in Sequencer** first and then select Harmony Lab.
 2. In **Harmony Lab → Instrument layers**, select **Rebuilt song**. Set **Start bar** and choose a capture length of 1, 2, 4 or 8 bars. The song tempo and timed chords drive the layers. **Play layers** previews the backing alone.
 3. Clear Solo to include all enabled layers. Choose **Add backing track**. This adds a new stereo audio track at the selected bar. It leaves all existing clips, including the vocal, in place.
 4. In Sequencer, use **Play Timeline** and switch between the old and new backing with track mutes. Keep the same vocal level for both passes. Mute any instrumental parts the new track replaces to avoid doubling.
+
+### Play the original MIDI phrasing with Orbit
+
+Choose **Orbit Pluck** as a layer instrument. Choose **Rebuilt lead** or **Rebuilt bass** as its pattern. Set Solo to hear just that line. A second layer can copy the same performance an octave up, play a Lab arpeggio or follow Orbit rhythm. Use **Export MIDI** for the selected parts or **Add backing track** to keep the resonator sound. Clear Solo before rendering all parts.
+
+The lead uses the rebuilt guitar MIDI track. The bass uses the bass track. In Faithful and Enhanced these are estimated source lines, with chord bass where the entire bass line is missing. Reimagine uses the generated parts. Editing those MIDI notes changes the line on the next preview. Track mute lets you replace a sound without losing its notes. Muted or looped clips are skipped. A note already playing at the start of the section is retriggered there and trimmed to its remaining length. Empty sections stay silent.
 
 This option uses the sustained MIDI chords in a regular 4/4, constant-tempo Rebuild Song session. Keep the generated chord track even if muted. Looped or muted MIDI clips are skipped. Projects with tempo or time signature maps are unsupported. The feature does not run separation or transcription again. Any bleed or missing detail in an extracted vocal remains.
 
