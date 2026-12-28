@@ -25,7 +25,6 @@ const SCREEN_SHORT_LABELS: Record<string, string> = {
   pianoroll: 'Piano',
   pianoRoll: 'Piano',
   synth: 'Synth',
-  orbit: 'Orbit',
   torus: 'Torus',
   mixer: 'Mixer',
   harmony: 'Harmony',

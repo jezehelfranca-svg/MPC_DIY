@@ -83,9 +83,9 @@ export class OrbitRenderer {
   }
 
   // Render a half-open interval. Keep oscillator and insert state between blocks.
-  block(p: OrbitPatch, first: number, frames: number) {
+  block(p: OrbitPatch, first: number, frames: number, events?: Strike[]) {
     const perBeat = 60 * this.rate / this.bpm;
-    const hits = strikes(p, first / perBeat, (first + frames) / perBeat);
+    const hits = events ?? strikes(p, first / perBeat, (first + frames) / perBeat);
     const a = new Float32Array(frames), b = new Float32Array(frames);
     let next = 0;
     for (let i = 0; i < frames; i++) {
@@ -120,17 +120,20 @@ export class OrbitRenderer {
   }
 }
 
-export async function renderLoop(p: OrbitPatch, bpm: number, rate: number, cancelled: () => boolean) {
+export async function renderLoop(p: OrbitPatch, bpm: number, rate: number, cancelled: () => boolean,
+  events?: (from: number, to: number) => Strike[], preRoll = true) {
   const frames = Math.round(rate * 240 * p.bars / bpm);
   const audio = [new Float32Array(frames), new Float32Array(frames)];
   const engine = new OrbitRenderer(rate, bpm);
   // A short pre-roll of the same phrase carries ringing notes over the seam.
   const warm = Math.min(frames, rate * 4);
   let peak = 0, lastYield = performance.now();
-  for (const start of [frames - warm, 0]) {
+  for (const start of preRoll ? [frames - warm, 0] : [0]) {
     for (let i = start; i < frames; i += 4096) {
       if (cancelled()) return null;
-      const block = engine.block(p, i, Math.min(4096, frames - i));
+      const size = Math.min(4096, frames - i);
+      const perBeat = rate * 60 / bpm;
+      const block = engine.block(p, i, size, events?.(i / perBeat, (i + size) / perBeat));
       for (let c = 0; c < 2; c++) audio[c].set(block[c], i);
       if (performance.now() - lastYield > 12) {
         await new Promise(resolve => setTimeout(resolve, 0));

@@ -1,7 +1,12 @@
-import type { OrbitPatch } from './pattern.ts';
+import type { OrbitPatch, Strike } from './pattern.ts';
 import { OrbitRenderer } from './sound.ts';
 
-export function playOrbit(bus: AudioNode, patch: () => OrbitPatch, bpm: number, onError: () => void) {
+export interface LayerPlayback {
+  schedule: (output: AudioNode, origin: number, from: number, to: number) => Strike[];
+  stop: () => void;
+}
+
+export function playOrbit(bus: AudioNode, patch: () => OrbitPatch, bpm: number, onError: () => void, layers?: LayerPlayback) {
   const ctx = bus.context;
   const rate = ctx.sampleRate;
   const renderer = new OrbitRenderer(rate, bpm);
@@ -13,6 +18,7 @@ export function playOrbit(bus: AudioNode, patch: () => OrbitPatch, bpm: number, 
   function stop() {
     stopped = true;
     clearInterval(timer);
+    layers?.stop();
     output.disconnect();
     for (const source of sources) {
       source.stop();
@@ -27,7 +33,9 @@ export function playOrbit(bus: AudioNode, patch: () => OrbitPatch, bpm: number, 
       if (origin + frame / rate < ctx.currentTime) origin = ctx.currentTime + .025 - frame / rate;
       const horizon = ctx.currentTime + .11;
       while (origin + frame / rate < horizon) {
-        const samples = renderer.block(patch(), frame, 2048);
+        const perBeat = 60 * rate / bpm;
+        const events = layers?.schedule(output, origin, frame / perBeat, (frame + 2048) / perBeat);
+        const samples = renderer.block(patch(), frame, 2048, events);
         const buffer = ctx.createBuffer(2, 2048, rate);
         samples.forEach((s, i) => buffer.getChannelData(i).set(s));
         const source = ctx.createBufferSource();

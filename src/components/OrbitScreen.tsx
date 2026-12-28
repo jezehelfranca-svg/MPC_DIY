@@ -7,17 +7,35 @@ import {
 } from '../engine/orbit/pattern';
 import { playOrbit } from '../engine/orbit/player';
 import { renderLoop } from '../engine/orbit/sound';
+import { ARP_PATTERNS, getArpPattern } from '../engine/harmony/arpeggiator';
+import { INSTRUMENTS, MELODIC_INSTRUMENT_GROUPS } from '../engine/harmony/instruments';
+import { buildLayers, layerMidi, layerPatterns, modalSounds, type LabSetup, type Layer, type Phrase } from '../engine/orbit/layers';
+import { layerPlayback, renderLayers } from '../engine/orbit/layerAudio';
+import { rebuildPhrase } from '../engine/orbit/rebuildLayers';
+import type { TimelineSession } from '../engine/timeline/model';
 import './orbit.css';
 
-interface Props {
+export interface LayerHost {
+  saved?: LabSetup;
+  onSave: (setup: LabSetup) => void;
+  session: TimelineSession | null;
+  onAdd: (session: TimelineSession, bar: number, pcm: Float32Array[]) => void;
+  stopRef: React.MutableRefObject<(() => void) | null>;
+  onBounce: (audio: AudioBuffer, bars: number, label: string, pad: string, bpm: number) => void;
   patch: OrbitPatch;
   onChange: (patch: OrbitPatch) => void;
-  bpm: number;
+}
+
+interface Props extends LayerHost {
+  setup: LabSetup;
+  phrase: Phrase;
+  chordNames: string[];
+  setSlots: (slots: Layer[]) => void;
+  projectPlaying: boolean;
+  playRef: React.Ref<HTMLButtonElement>;
   getBus: () => AudioNode | null;
-  stopRef: React.MutableRefObject<(() => void) | null>;
   pads: { id: string; name: string }[];
   selectedPad: string;
-  onBounce: (audio: AudioBuffer, bars: number, label: string, pad: string, bpm: number) => void;
   notify: (message: string, tone: 'error' | 'info' | 'success') => void;
 }
 
@@ -54,7 +72,8 @@ const xy = (turn: number, radius: number) => ({
   y: 160 - Math.cos(turn * 2 * Math.PI) * radius,
 });
 
-function Dial({ p, wire, pick, player, move, select }: {
+function Dial({ p, wire, pick, player, move, select, cycle }: {
+  cycle: number;
   p: OrbitPatch; wire: number; pick: number; player: React.RefObject<ReturnType<typeof playOrbit> | null>;
   move: (i: number, position: number) => void; select: (i: number) => void;
 }) {
@@ -64,14 +83,15 @@ function Dial({ p, wire, pick, player, move, select }: {
     let raf = 0, previous = 0;
     function draw(now: number) {
       if (now - previous > 32) {
-        setBeat(player.current?.beat() ?? 0);
+        const elapsed = player.current?.beat() ?? 0;
+        setBeat(cycle > 0 ? elapsed % cycle : elapsed);
         previous = now;
       }
       raf = requestAnimationFrame(draw);
     }
     raf = requestAnimationFrame(draw);
     return () => cancelAnimationFrame(raf);
-  }, [player]);
+  }, [player, cycle]);
   return <div className="orb-dial">
     <svg viewBox="0 0 320 320" aria-label="Circular resonator. Drag a numbered string to change its timing."
       onPointerMove={e => {
@@ -119,7 +139,24 @@ function Dial({ p, wire, pick, player, move, select }: {
   </div>;
 }
 
-export function OrbitScreen({ patch: p, onChange, bpm, getBus, stopRef, selectedPad, pads, onBounce, notify }: Props) {
+export function OrbitScreen({ patch: p, onChange, getBus, stopRef, selectedPad, pads, onBounce, notify,
+  setup, setSlots, phrase, chordNames, projectPlaying, playRef, session, onAdd }: Props) {
+  const [solo, setSolo] = useState(-1);
+  const [bar, setBar] = useState(1);
+  const [mode, setMode] = useState<'lab' | 'song' | 'free'>('lab');
+  const song = React.useMemo(() => rebuildPhrase(session, bar, p.bars), [session, bar, p.bars]);
+  const useSong = mode === 'song' && song !== null;
+  const layered = mode !== 'free';
+  const current = mode === 'song' && song ? song : phrase;
+  const bpm = current.bpm;
+  const score = React.useMemo(() => buildLayers(p, setup, current, solo),
+    [p, setup, current.voiced, current.beats, bpm, solo]);
+  const scoreRef = useRef(score);
+  scoreRef.current = score;
+  const editLayer = (index: number, patch: Partial<Layer>) => {
+    if (patch.enabled === false && solo === index) setSolo(-1);
+    setSlots(setup.slots.map((s, i) => index === i ? {...s, ...patch} : s));
+  };
   const [wire, setWire] = useState(0), [pick, setPick] = useState(0), [curve, setCurve] = useState(0);
   const [running, setRunning] = useState(false), [busy, setBusy] = useState(false);
   const [pad, setPad] = useState(selectedPad), [undo, setUndo] = useState<OrbitPatch | null>(null);
@@ -140,24 +177,31 @@ export function OrbitScreen({ patch: p, onChange, bpm, getBus, stopRef, selected
       stopRef.current = null;
     };
   }, [stopRef, stop]);
-  useEffect(() => { stop(); }, [bpm, stop]);
+  useEffect(() => { stop(); }, [bpm, mode, bar, projectPlaying, stop, useSong]);
+  useEffect(() => {
+    if (mode === 'song' && !song) setMode('lab');
+  }, [mode, song]);
   useEffect(() => { setPad(selectedPad); }, [selectedPad]);
 
   function play() {
     if (player.current) return stop();
+    if (projectPlaying) return notify('Stop the timeline before previewing layers.', 'info');
+    if (layered && !score.tracks.length) return notify('No notes in this section. Check chords and layer switches.', 'info');
     const bus = getBus();
     if (!bus) return notify('Audio unavailable. Enable audio first.', 'error');
     let failed = false;
     const next = playOrbit(bus, () => latest.current, bpm, () => {
       failed = true;
       stop();
-      notify('Orbit playback stopped. Check the audio output.', 'error');
-    });
+      notify('Playback stopped. Check the audio output.', 'error');
+    }, layered ? layerPlayback(() => scoreRef.current) : undefined);
     if (!failed) { player.current = next; setRunning(true); }
   }
   const target = pads.find(item => item.id === pad);
-  async function bounce() {
-    if (!target || busy || !window.confirm('Replace ' + pad + ' · ' + target.name + ' with this ' + p.bars + '-bar loop?')) return;
+  async function bounce(toSong = false) {
+    if (busy || projectPlaying) return;
+    if (toSong && (!session || !useSong)) return;
+    if (!toSong && (!target || !window.confirm('Replace ' + pad + ' · ' + target.name + ' with this ' + p.bars + '-bar loop?'))) return;
     const bus = getBus();
     if (!bus) return notify('Enable audio before bouncing.', 'error');
     stop();
@@ -165,14 +209,15 @@ export function OrbitScreen({ patch: p, onChange, bpm, getBus, stopRef, selected
     const cancelled = () => generation.current !== job;
     setBusy(true);
     try {
-      const pcm = await renderLoop(p, bpm, 44100, cancelled);
+      const pcm = layered ? await renderLayers(p, score, cancelled, useSong) : await renderLoop(p, bpm, 44100, cancelled);
       if (cancelled()) return;
-      if (!pcm) return notify('Silent loop. Enable a string and a plucker with audible levels.', 'info');
+      if (!pcm) return notify('Silent section. Check chord timing, active layers and string levels.', 'info');
+      if (toSong && session) return onAdd(session, bar, pcm);
       const audio = bus.context.createBuffer(2, pcm[0].length, 44100);
       pcm.forEach((ch, i) => audio.getChannelData(i).set(ch));
-      onBounce(audio, p.bars, 'Orbit · ' + p.bars + ' bars', pad, bpm);
+      onBounce(audio, p.bars, (layered ? 'Layers · ' : 'Orbit · ') + p.bars + ' bars', pad, bpm);
     } catch {
-      if (!cancelled()) notify('Orbit bounce failed. Try a shorter loop.', 'error');
+      if (!cancelled()) notify('Could not render this section. Try a shorter loop.', 'error');
     } finally {
       if (!cancelled()) setBusy(false);
     }
@@ -188,8 +233,89 @@ export function OrbitScreen({ patch: p, onChange, bpm, getBus, stopRef, selected
   const isPick = ['Plucker phase', 'Attack', 'Strength'].includes(c.target);
   return <div className="orbit">
     <div className="orb-row orb-header">
-      <div><h2>Orbit Pluck</h2><p>Modal synthesizer · {bpm} BPM · 4/4</p></div>
-      <button className="orb-primary" disabled={busy} onClick={play}>{running ? 'Stop orbit' : 'Play orbit'}</button>
+      <div><h2>Instrument layers</h2><p>{bpm} BPM · {layered ? score.beats + ' beats' : 'Free tuning'}</p></div>
+      <select aria-label="Note source" value={mode} disabled={busy}
+        onChange={e => setMode(e.target.value as typeof mode)}>
+        <option value="lab">Lab progression</option>
+        {song && <option value="song">Rebuilt song</option>}
+        <option value="free">Orbit only · free tuning</option>
+      </select>
+      {useSong && session && <label>Start bar <input type="number" min={1}
+        max={Math.ceil(session.totalTicks / 1920)} value={bar} disabled={busy}
+        className="w-20 bg-slate-900 rounded p-2"
+        onChange={e => setBar(Math.max(1, Math.min(Math.ceil(session.totalTicks / 1920), Math.round(+e.target.value))))} /></label>}
+      <button ref={playRef} className="orb-primary" disabled={busy || projectPlaying} onClick={play}>
+        {running ? 'Stop' : layered ? 'Play layers' : 'Play orbit'}</button>
+    </div>
+    {layered && <div className="orb-panel">
+      <div className="orb-row">
+        <h3>{useSong ? 'Detected chords · bar ' + bar : chordNames.join('  →  ') || 'Add chords in Chords & patterns'}</h3>
+        <span>Lab arp · {getArpPattern(setup.arpPatternId).name}</span>
+      </div>
+      {useSong && <p>The vocal stays on the timeline. Detected notes · {current.voiced.map(notes =>
+        notes.length ? notes.map(noteName).join(' ') : 'rest').join(' → ')}</p>}
+      {setup.slots.map((slot, i) => <div className="orb-layer" key={i}>
+        <div className="orb-row">
+          <strong>{i + 1}</strong>
+          <button aria-label={'Enable layer ' + (i+1)} aria-pressed={slot.enabled}
+            onClick={() => editLayer(i, {enabled: !slot.enabled})}>{slot.enabled ? 'On' : 'Off'}</button>
+          <button aria-label={'Solo layer ' + (i+1)} aria-pressed={solo === i} disabled={!slot.enabled}
+            onClick={() => setSolo(solo === i ? -1 : i)}>Solo</button>
+        </div>
+        <label>Instrument
+          <select aria-label={'Layer ' + (i+1) + ' instrument'} value={slot.sound}
+            onChange={e => editLayer(i, {sound: e.target.value as Layer['sound']})}>
+            <optgroup label="Orbit resonators">
+              {modalSounds.map(name => <option key={name} value={name}>{name === 'Orbit' ? 'Orbit Pluck' : 'Orbit · ' + name}</option>)}
+            </optgroup>
+            {MELODIC_INSTRUMENT_GROUPS.map(group => <optgroup label={group.label} key={group.group}>
+              {INSTRUMENTS.filter(v => v.group === group.group).map(v => <option key={v.id} value={v.id}>{v.name}</option>)}
+            </optgroup>)}
+          </select>
+        </label>
+        <label>Pattern
+          <select aria-label={'Layer ' + (i+1) + ' pattern'} value={slot.pattern}
+            onChange={e => editLayer(i, {pattern: e.target.value})}>
+            {Object.entries(layerPatterns).map(([id, name]) => <option value={id} key={id}>{name}</option>)}
+            <optgroup label="Independent arpeggio">
+              {ARP_PATTERNS.map(a => <option key={a.id} value={a.id}>{a.name}</option>)}
+            </optgroup>
+          </select>
+        </label>
+        <label>Octave
+          <select aria-label={'Layer ' + (i+1) + ' octave'} value={slot.octave}
+            onChange={e => editLayer(i, {octave: Number(e.target.value)})}>
+            {[-2,-1,0,1,2].map(v => <option key={v} value={v}>{v > 0 ? '+' + v : v}</option>)}
+          </select>
+        </label>
+        <Fader label="Level" value={slot.level} set={level => editLayer(i,{level})} />
+        <Fader label="Pan" min={-1} value={slot.pan} set={pan => editLayer(i,{pan})} />
+      </div>)}
+      <p>Choose Lab arpeggio on several layers to play the same notes together. Orbit rhythm follows the rotating pluckers and tunes each strike to the current chord.</p>
+    </div>}
+    <div className="orb-panel">
+      <div className="orb-row"><h3>{useSong ? 'Capture from bar ' + bar : 'Capture from beat 1'}</h3>
+        <select aria-label="Capture length" value={p.bars} disabled={busy} onChange={e => onChange({...p, bars: +e.target.value})}>
+          {lengths.map(n => <option key={n} value={n}>{n} bar{n > 1 ? 's' : ''}</option>)}
+        </select>
+        <button onClick={() => {
+          const bytes = layered ? (score.tracks.length ? layerMidi(score) : null) : orbitMidi(p, bpm);
+          if (bytes) downloadMidi(bytes, (layered ? 'Layers-' : 'Orbit-') + bpm + 'bpm.mid');
+          else notify('No notes to export.', 'info');
+        }}>Export MIDI</button>
+        <select aria-label="Destination pad" value={pad} disabled={busy} onChange={e => setPad(e.target.value)}>
+          {pads.map(item => <option key={item.id} value={item.id}>{item.id} · {item.name}</option>)}
+        </select>
+        <button disabled={busy || projectPlaying || !target} onClick={() => void bounce()}>Bounce to pad</button>
+        {useSong && <button className="orb-primary" disabled={busy || projectPlaying} onClick={() => void bounce(true)}>
+          Add backing track</button>}
+      </div>
+      <p role="status">{busy ? 'Rendering…' : layered
+        ? 'MIDI exports the full phrase by layer. Audio captures the selected bars. Solo applies to both.'
+        : 'MIDI exports one track per string. Pad audio includes Orbit effects.'}</p>
+    </div>
+    <div className="orb-row orb-header">
+      <div><h2>Orbit Pluck</h2><p>Resonators and effects for Orbit layers</p></div>
       <select aria-label="Load Orbit preset" value="" onChange={e => replace(makeOrbit(presets[Number(e.target.value)]))}>
         <option value="" disabled>Load preset</option>
         {presets.map((name, i) => <option key={name} value={i}>{name}</option>)}
@@ -209,7 +335,7 @@ export function OrbitScreen({ patch: p, onChange, bpm, getBus, stopRef, selected
         <Fader label="Strength" value={k.strength} set={strength => editPick({strength})} />
         <p>Each turquoise dot strikes every active string it crosses. Select a number, then switch it on or off.</p>
       </div>
-      <Dial p={p} wire={wire} pick={pick} select={setWire} player={player} move={(i, position) => editWire({position}, i)} />
+      <Dial cycle={layered ? score.beats : 0} p={p} wire={wire} pick={pick} select={setWire} player={player} move={(i, position) => editWire({position}, i)} />
       <div className="orb-panel">
         <Slots label="String" items={p.strings} index={wire} select={setWire} toggle={() => editWire({enabled: !s.enabled})} />
         <label>Resonator <select value={s.body} onChange={e => editWire({body: e.target.value as Wire['body']})}>
@@ -261,24 +387,6 @@ export function OrbitScreen({ patch: p, onChange, bpm, getBus, stopRef, selected
           <Fader label="Mix" value={fx.mix} set={mix => onChange({...p, rack: p.rack.map((v, j) => i === j ? {...v, mix} : v)})} />
           <button aria-label={'Remove effect ' + (i + 1)} onClick={() => onChange({...p, rack: p.rack.filter((_, j) => i !== j)})}>×</button>
         </div>)}
-        <hr />
-        <div className="orb-row"><h3>Capture from beat 1</h3>
-          <select aria-label="Capture length" value={p.bars} onChange={e => onChange({...p, bars: +e.target.value})}>
-            {lengths.map(n => <option key={n} value={n}>{n} bar{n > 1 ? 's' : ''}</option>)}
-          </select>
-          <button onClick={() => {
-            const bytes = orbitMidi(p, bpm);
-            if (bytes) downloadMidi(bytes, 'Orbit-' + bpm + 'bpm-' + p.bars + 'bars.mid');
-            else notify('No strikes in this range. Check levels and capture length.', 'info');
-          }}>Export MIDI</button>
-        </div>
-        <div className="orb-row">
-          <select aria-label="Destination pad" value={pad} disabled={busy} onChange={e => setPad(e.target.value)}>
-            {pads.map(item => <option key={item.id} value={item.id}>{item.id} · {item.name}</option>)}
-          </select>
-          <button className="orb-primary" disabled={busy || !target} onClick={bounce}>{busy ? 'Rendering…' : 'Bounce to pad'}</button>
-        </div>
-        <p>Pad audio includes Orbit effects. MIDI keeps the notes and timing on separate string tracks.</p>
       </div>
     </div>
   </div>;

@@ -75,3 +75,20 @@
   .orbit button, .orbit select { min-height: 44px; }
   .orbit .orb-range input[type=range] { height: 32px; }
 }
+.orbit .orb-layer {
+  display: grid;
+  gap: 10px;
+  align-items: center;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  border-top: 1px solid #283449;
+  padding-top: 10px;
+}
+.orbit .orb-layer label { display: grid; gap: 4px; color: #abbcd4; font-size: 12px; }
+.orbit .orb-layer select { width: 100%; margin: 0; color: #edf3ff; }
+.orbit .orb-layer .orb-range { grid-template-columns: 1fr auto; }
+@container (min-width: 600px) {
+  .orbit .orb-layer { grid-template-columns: 132px minmax(0, 1fr) minmax(0, 1fr); }
+}
+@container (min-width: 970px) {
+  .orbit .orb-layer { grid-template-columns: 132px 1.6fr 1.35fr 76px 1fr 1fr; }
+}

@@ -1,5 +1,5 @@
 /** Harmony Lab: pattern-driven arpeggiator. Pure and seeded. */
-import { NoteEvent } from './types';
+import type { NoteEvent } from './types';
 import { createRng } from './random';
 
 export type ArpOrder =

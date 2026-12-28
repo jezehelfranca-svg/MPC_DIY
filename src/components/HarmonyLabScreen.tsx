@@ -87,7 +87,11 @@ import { CrteGranularScreen, type CrteControls, type CrtePadControls } from './C
 import { crteSynth } from '../engine/granular/crteSynth';
 import { ProgressionStrip } from './ProgressionStrip';
 
+import { OrbitScreen, type LayerHost } from './OrbitScreen';
+import { defaultLayers, type LabSetup } from '../engine/orbit/layers';
+
 interface HarmonyLabScreenProps {
+  layers: LayerHost;
   view: 'harmony' | 'crte' | null;
   onViewChange: (view: 'harmony' | 'crte') => void;
   stopRef: React.Ref<() => void>;
@@ -231,6 +235,7 @@ export const HarmonyLabScreen: React.FC<HarmonyLabScreenProps> = ({
   showPads,
   onTogglePads,
   crte,
+  layers,
   onNotify,
   ensureAudioReady,
   onSendToPianoRoll,
@@ -241,32 +246,41 @@ export const HarmonyLabScreen: React.FC<HarmonyLabScreenProps> = ({
   projectTransportPlaying = false,
   onOpenWamGui,
 }) => {
-  const initial = useMemo(initialProgression, []);
+  const saved = useRef(layers.saved).current;
+  const [showLayers, setShowLayers] = useState(false);
+  const [slots, setSlots] = useState(() => saved?.slots ?? defaultLayers());
+  const [saveLayers, setSaveLayers] = useState(!!saved);
+  const layerPlay = useRef<HTMLButtonElement>(null);
+  const inLayers = view === 'harmony' && showLayers;
+  const initial = useMemo(() => saved ? {
+    items: saved.progression.map((item, i) => ({...item, id: i + 1})),
+    nextId: saved.progression.length + 1,
+  } : initialProgression(), [saved]);
   const nextIdRef = useRef(initial.nextId);
   const [progression, setProgression] = useState<ProgItem[]>(initial.items);
-  const [keyRootPc, setKeyRootPc] = useState(0);
-  const [scaleId, setScaleId] = useState('minor');
+  const [keyRootPc, setKeyRootPc] = useState(saved?.keyRootPc ?? 0);
+  const [scaleId, setScaleId] = useState(saved?.scaleId ?? 'minor');
   const [styleId, setStyleId] = useState('neoSoul');
   const [fusionStyleId, setFusionStyleId] = useState('');
   const [fusionMix, setFusionMix] = useState(0.5);
-  const [extension, setExtension] = useState<ChordExtension>(getStyle('neoSoul').extension);
-  const [bpm, setBpm] = useState(90);
-  const [seed, setSeed] = useState(1234);
+  const [extension, setExtension] = useState<ChordExtension>(saved?.extension ?? getStyle('neoSoul').extension);
+  const [bpm, setBpm] = useState(saved?.bpm ?? 90);
+  const [seed, setSeed] = useState(saved?.seed ?? 1234);
   const [genLength, setGenLength] = useState<4 | 8>(4);
   const [followStyleKey, setFollowStyleKey] = useState(false);
-  const [voicingStyle, setVoicingStyle] = useState<VoicingStyle>('close');
+  const [voicingStyle, setVoicingStyle] = useState<VoicingStyle>(saved?.voicingStyle ?? 'close');
   const [chordRhythmId, setChordRhythmId] = useState<ChordRhythmId>('sustain');
-  const [centerMidi, setCenterMidi] = useState(60);
-  const [voiceLeading, setVoiceLeading] = useState(true);
-  const [arpPatternId, setArpPatternId] = useState(ARP_PATTERNS[0].id);
+  const [centerMidi, setCenterMidi] = useState(saved?.centerMidi ?? 60);
+  const [voiceLeading, setVoiceLeading] = useState(saved?.voiceLeading ?? true);
+  const [arpPatternId, setArpPatternId] = useState(saved?.arpPatternId ?? ARP_PATTERNS[0].id);
   const [arpSearch, setArpSearch] = useState('');
-  const [arpRate, setArpRate] = useState<number | null>(null);
-  const [arpGate, setArpGate] = useState<number | null>(null);
-  const [arpOctaves, setArpOctaves] = useState<number | null>(null);
-  const [arpDensity, setArpDensity] = useState(1);
-  const [arpRotate, setArpRotate] = useState(0);
-  const [swing, setSwing] = useState(0);
-  const [humanize, setHumanize] = useState(0);
+  const [arpRate, setArpRate] = useState<number | null>(saved?.arpRate ?? null);
+  const [arpGate, setArpGate] = useState<number | null>(saved?.arpGate ?? null);
+  const [arpOctaves, setArpOctaves] = useState<number | null>(saved?.arpOctaves ?? null);
+  const [arpDensity, setArpDensity] = useState(saved?.arpDensity ?? 1);
+  const [arpRotate, setArpRotate] = useState(saved?.arpRotate ?? 0);
+  const [swing, setSwing] = useState(saved?.swing ?? 0);
+  const [humanize, setHumanize] = useState(saved?.humanize ?? 0);
   const [bassStyle, setBassStyle] = useState<BassStyle>('sustain');
   const [drumStyle, setDrumStyle] = useState<DrumStyleId>('boomBap');
   const [drumPerc, setDrumPerc] = useState(true);
@@ -424,6 +438,15 @@ export const HarmonyLabScreen: React.FC<HarmonyLabScreenProps> = ({
     () => voiceProgression(chords, voicingStyle, centerMidi, voiceLeading),
     [chords, voicingStyle, centerMidi, voiceLeading]
   );
+  const setup = useMemo<LabSetup>(() => ({
+    slots, progression: progression.map(({token, beats}) => ({token, beats})),
+    keyRootPc, scaleId, extension, bpm, seed, voicingStyle, centerMidi, voiceLeading,
+    arpPatternId, arpRate, arpGate, arpOctaves, arpDensity, arpRotate, swing, humanize,
+  }), [slots, progression, keyRootPc, scaleId, extension, bpm, seed, voicingStyle, centerMidi,
+    voiceLeading, arpPatternId, arpRate, arpGate, arpOctaves, arpDensity, arpRotate, swing, humanize]);
+  useEffect(() => {
+    if (saveLayers) layers.onSave(setup);
+  }, [setup, saveLayers, layers.onSave]);
   const activeChordRhythm = useMemo(() => getChordRhythm(chordRhythmId), [chordRhythmId]);
   const activeBassStyle = useMemo(() => getBassStyle(bassStyle), [bassStyle]);
   const activeDrumStyle = useMemo(() => getDrumStyle(drumStyle), [drumStyle]);
@@ -611,12 +634,12 @@ export const HarmonyLabScreen: React.FC<HarmonyLabScreenProps> = ({
   React.useImperativeHandle(stopRef, () => stopStudio, [stopStudio]);
 
   useEffect(() => {
-    if (!view || projectTransportPlaying) stopStudio();
+    if (!view || inLayers || projectTransportPlaying) stopStudio();
     else if (!scheduler.isPlaying()) {
       cancelAudition();
       crteControls.current?.stop();
     }
-  }, [view, projectTransportPlaying, scheduler, stopStudio, cancelAudition]);
+  }, [view, inLayers, projectTransportPlaying, scheduler, stopStudio, cancelAudition]);
 
   useEffect(() => () => {
     previewId.current++;
@@ -637,8 +660,13 @@ export const HarmonyLabScreen: React.FC<HarmonyLabScreenProps> = ({
     else void startPlayback(useCrte);
   }, [scheduler, startPlayback, stopPlayback, useCrte]);
 
+  const switchPanel = (enabled: boolean) => {
+    if (enabled) setSaveLayers(true);
+    stopStudio();
+    setShowLayers(enabled);
+  };
   const toggleRef = useRef(togglePlayback);
-  toggleRef.current = togglePlayback;
+  toggleRef.current = inLayers ? () => layerPlay.current?.click() : togglePlayback;
   useEffect(() => {
     if (!view) return;
     const onKey = (e: KeyboardEvent) => {
@@ -1136,7 +1164,22 @@ export const HarmonyLabScreen: React.FC<HarmonyLabScreenProps> = ({
 
   return (
     <>
-      {view && (
+      {view === 'harmony' && (
+        <div className="flex flex-wrap gap-2 mb-3 items-center" role="group" aria-label="Harmony Lab editor">
+          <button type="button" className={btnCls + ' ' + pressedCls(!showLayers)}
+            aria-pressed={!showLayers} onClick={() => switchPanel(false)}>Chords & patterns</button>
+          <button type="button" className={btnCls + ' ' + pressedCls(showLayers)} data-testid="harmony-layers"
+            aria-pressed={showLayers} onClick={() => switchPanel(true)}><Layers size={14}/> Instrument layers</button>
+          {inLayers && <button type="button" className={btnCls + ' ml-auto'} onClick={onTogglePads}>
+            {showPads ? 'Expand' : 'Show pads'}</button>}
+        </div>
+      )}
+      {inLayers && <OrbitScreen {...layers} setup={setup} setSlots={setSlots}
+        phrase={{voiced, beats, bpm}} chordNames={chords.map(c => c.symbol)}
+        getBus={() => { ensureAudioReady(); return mpcAudio.getSynthInput(); }}
+        playRef={layerPlay} projectPlaying={projectTransportPlaying}
+        selectedPad={crte.targetPadLabel} pads={crte.samplerPads} notify={onNotify} />}
+      {view && !inLayers && (
         <ProgressionStrip
           view={view}
           chordNames={chords.map((chord) => chord.symbol)}
@@ -1150,6 +1193,7 @@ export const HarmonyLabScreen: React.FC<HarmonyLabScreenProps> = ({
           onTogglePlay={togglePlayback}
           onSwitch={() => {
             if (view === 'harmony' && !useCrte) routeChords(true);
+            setShowLayers(false);
             onViewChange(view === 'harmony' ? 'crte' : 'harmony');
           }}
           showPads={showPads}
@@ -1167,7 +1211,7 @@ export const HarmonyLabScreen: React.FC<HarmonyLabScreenProps> = ({
         onNotify={onNotify}
         ensureAudioReady={ensureAudioReady}
       />
-      {view === 'harmony' && (
+      {view === 'harmony' && !inLayers && (
     <div className="flex flex-col gap-3 text-[#e8ecf4]" data-testid="harmony-lab">
       {/* 1. Header bar */}
       <div className={`${panelCls} gap-3`}>

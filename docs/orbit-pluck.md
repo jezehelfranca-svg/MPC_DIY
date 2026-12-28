@@ -1,8 +1,27 @@
-# Orbit Pluck
+# Harmony Lab instrument layers and Orbit Pluck
 
-Open **Orbit Pluck** next to **Synth & AI** in the workstation. On a phone, open **Studio** and scroll across the view tabs. Set the project tempo and press **Play orbit**. The preview runs on its own clock at the project BPM in 4/4. The mixer’s Synth bus controls its output. Stop orbit, the main Stop button, Panic, a tempo change or leaving this screen stops the preview.
+## Build one sound from four instruments
 
-## Build a rhythm
+1. Open **Harmony Lab → Chords & patterns**. Choose the key, tempo, progression, voicing and arpeggio. For a first comparison, use D minor, sevenths, degrees 1, 6, 3, 7, four beats each, Pendulum and 100 BPM.
+2. Switch to **Instrument layers** and keep **Lab progression** selected. Each slot can use a melodic instrument, the active resonators in Orbit Pluck or one specific resonator.
+3. Use String and Bell with **Lab arpeggio**. Set Bell one octave higher and turn its level down. Both follow the same notes and timing. Use **Solo** on String, press **Play layers**, then clear Solo to hear the difference.
+4. Add Bowl with **Held chords** an octave down. Enable the fourth slot and use Plate with **Orbit rhythm**. Orbit strikes follow the dial, snap to the current chord and skip rests. For a different line choose an independent arpeggio from the Pattern menu.
+5. Balance each part with Level and Pan. Solo also applies to exports. Save the project to keep the layer choices, Lab progression, arpeggio controls and editable Orbit patch together.
+
+The Orbit rack processes the resonators. The other instruments bypass it. Stop playback before switching between the timeline and layer preview.
+
+## Rebuild a backing around a vocal
+
+1. In **Rebuild Song**, use **Open in Sequencer**. Keep the existing vocal on the timeline.
+2. In **Harmony Lab → Instrument layers**, select **Rebuilt song**. Set **Start bar** and choose a capture length of 1, 2, 4 or 8 bars. The song tempo and timed chords drive the layers. **Play layers** previews the backing alone.
+3. Clear Solo to include all enabled layers. Choose **Add backing track**. This adds a new stereo audio track at the selected bar. It leaves all existing clips, including the vocal, in place.
+4. In Sequencer, use **Play Timeline** and switch between the old and new backing with track mutes. Keep the same vocal level for both passes. Mute any instrumental parts the new track replaces to avoid doubling.
+
+This option uses the sustained MIDI chords in a regular 4/4, constant-tempo Rebuild Song session. Keep the generated chord track even if muted. Looped or muted MIDI clips are skipped. Projects with tempo or time signature maps are unsupported. The feature does not run separation or transcription again. Any bleed or missing detail in an extracted vocal remains.
+
+## Build a free Orbit rhythm
+
+Select **Orbit only · free tuning** and press **Play orbit**. This uses the Lab tempo and the individual string pitches.
 
 1. Load **First string**. One turquoise plucker circles clockwise, hitting the single gold string once per bar.
 2. Select string 2 and switch it on. Drag its gold handle to 90° for a strike on beat 2. The Position slider works when two handles overlap.
@@ -13,9 +32,7 @@ Open **Orbit Pluck** next to **Synth & AI** in the workstation. On a phone, open
 
 ## Keep the result
 
-- Save the project to retain the editable Orbit patch. Old projects open with Copper rain. New resets the patch.
-- Choose 1, 2, 4 or 8 bars. Both exports start at beat 1 regardless of preview position. If the pattern evolves over eight bars, a shorter capture repeats only the chosen section.
-- **Bounce to pad** renders a stereo 44.1 kHz loop with Orbit effects and a short pre-roll for ringing tails. Choose a destination and confirm replacement. Play the result in Sampler. The Synth bus processing is outside the render. Existing pad settings and mixer processing can color the result.
-- **Export MIDI** writes a type 1 file at 480 PPQ with one track per sounding string. Import into a DAW and choose instruments. Simultaneous unison strikes on one string merge into one note. MIDI carries note timing, pitch, estimated duration and strength. Audio timbre and effects are in the pad bounce.
+- **Bounce to pad** captures the selected bars as a stereo 44.1 kHz loop. Choose a destination and confirm replacement. The render includes the Orbit rack. The Synth bus and destination pad processing are separate. A short capture can cut off an evolving pattern.
+- **Export MIDI** writes the full layered phrase as a type 1 file at 480 PPQ, with a separate part per sounding layer. In free tuning it writes the selected bars with one part per sounding string. Assign instruments after import in your DAW. Use the audio bounce to preserve the actual timbres and effects.
 
 This is an original modal synthesizer inspired by [X3N’s Khorlo demonstration](https://youtu.be/FOyCzrpDbXg). It requires no plugin installation. The resonators and effects use their own sound design and do not load Khorlo patches.
