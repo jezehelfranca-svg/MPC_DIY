@@ -28,6 +28,8 @@ import {
   type SongBlock,
 } from './sequencerLogic';
 import { isDrumInstrument, isMelodicInstrument } from './harmony/instruments';
+import { readLabSetup, type LabSetup } from './orbit/layers';
+import { readOrbit, type OrbitPatch } from './orbit/pattern';
 import { sanitizePolyBank } from './polyseq/persist';
 import type { PolyBank } from './polyseq/bank';
 import { restoreHarmonyRouting } from './harmony/sceneBridge';
@@ -138,6 +140,8 @@ export interface MpcProjectV1 {
   pluginChains?: PluginChains;
   /** Epic 7: Poly Seq pattern families (A–Z) with snapshots. */
   polyBank?: PolyBank;
+  orbitPatch?: OrbitPatch;
+  layerSetup?: LabSetup;
   /** Saved state blobs for WAM 2.0 instrument plugins, keyed by slot target (e.g. 'seq:...:...', 'timeline:...', 'pianoroll:...'). */
   instrumentPluginStates?: Record<string, unknown>;
   /** Pad FX: the active plugin's id, bypass and parameter values (null = none loaded). */
@@ -199,6 +203,8 @@ export interface ProjectSnapshot {
   /** Plugin insert chains (master, pad, tracks): WAM / built-in slots with saved plugin state. */
   pluginChains?: PluginChains;
   polyBank?: PolyBank;
+  orbitPatch?: OrbitPatch;
+  layerSetup?: LabSetup;
   /** Saved state blobs for WAM 2.0 instrument plugins. */
   instrumentPluginStates?: Record<string, unknown>;
 }
@@ -527,6 +533,8 @@ export function serializeProject(input: ProjectSnapshot, options: SerializeOptio
     const mix = sanitizeSubmixMix(input.submixMix);
     if (mix) doc.submixMix = mix;
   }
+  if (input.layerSetup) doc.layerSetup = readLabSetup(input.layerSetup);
+  if (input.orbitPatch) doc.orbitPatch = readOrbit(input.orbitPatch);
   if (input.polyBank) {
     const polyBank = sanitizePolyBank(input.polyBank);
     if (polyBank && (polyBank.families.length > 1 || polyBank.families.some((f) => f.pattern.lanes.length > 0 || f.snapshots.length > 0))) {
@@ -1476,6 +1484,8 @@ export function deserializeProject(raw: unknown, options: DeserializeOptions = {
       ...(communityFxPlugins.length > 0 ? { communityFxPlugins } : {}),
       ...(Object.keys(pluginChains).length > 0 ? { pluginChains } : {}),
       ...(polyBank ? { polyBank } : {}),
+      ...(isObject(raw.layerSetup) ? {layerSetup: readLabSetup(raw.layerSetup)} : {}),
+      ...(isObject(raw.orbitPatch) ? { orbitPatch: readOrbit(raw.orbitPatch) } : {}),
       ...(Object.keys(instrumentPluginStates).length > 0 ? { instrumentPluginStates } : {}),
     },
   };

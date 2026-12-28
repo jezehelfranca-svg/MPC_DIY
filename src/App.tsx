@@ -2,6 +2,9 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import type { PadSourceOption as ArrangerPadSource } from './hooks/useArranger';
 import { ChevronDown, Volume2 } from 'lucide-react';
 import { TransportBar } from './components/TransportBar';
+import type { LabSetup } from './engine/orbit/layers';
+import { addLayerBacking } from './engine/orbit/rebuildLayers';
+import { makeOrbit, type OrbitPatch } from './engine/orbit/pattern';
 import { RebuildSong } from './components/RebuildSong';
 import { MobileBottomDock } from './components/MobileBottomDock';
 import { MpcPadMatrix, type PadPerformMode } from './components/MpcPadMatrix';
@@ -563,7 +566,7 @@ function isTextEntryTarget(el: Element | null): boolean {
 
 type ActiveScreen = 'sampler' | 'chop' | 'sequencer' | 'pianoroll' | 'synth' | 'torus' | 'mixer' | 'harmony' | 'loops' | 'crte' | 'polyseq' | 'fm1';
 
-/** Alt+1..9, in tab order. */
+/** Keep existing keyboard shortcuts stable as views are added. */
 const SCREEN_HOTKEY_ORDER: readonly ActiveScreen[] = [
   'sampler',
   'chop',
@@ -715,6 +718,13 @@ export default function App() {
   const [showStudioPads, setShowStudioPads] = useState(false);
   const [showRebuild, setShowRebuild] = useState(false);
   const wideStudio = musicView !== null && !showStudioPads;
+  const stopOrbit = useRef<(() => void) | null>(null);
+  const [orbitPatch, setOrbitPatch] = useState<OrbitPatch>(() => makeOrbit());
+  const [layerSetup, setLayerSetup] = useState<LabSetup>();
+  const layerSetupRef = useRef(layerSetup);
+  layerSetupRef.current = layerSetup;
+  const orbitPatchRef = useRef(orbitPatch);
+  orbitPatchRef.current = orbitPatch;
   const stopStudio = useRef<(() => void) | null>(null);
   useEffect(() => {
     if (musicView) setStudioOpened(true);
@@ -1660,6 +1670,8 @@ export default function App() {
       else delete nextChains.pad;
       pluginChainsRef.current = nextChains;
       setPluginChains(nextChains);
+      setLayerSetup(project.layerSetup);
+      setOrbitPatch(project.orbitPatch ?? makeOrbit());
       setPolyBank(project.polyBank ?? createBank(createPattern({ name: 'Poly pattern', lanes: [] })));
       instrumentPluginStatesRef.current = { ...(project.instrumentPluginStates ?? {}) };
 
@@ -4054,6 +4066,7 @@ export default function App() {
   }, [commitHistory, notify]);
 
   const stopSequencer = useCallback(() => {
+    stopOrbit.current?.();
     finalizeActiveTakeCapture();
     flowClockRef.current = null;
     if (isOverdubRecordingRef.current) handleToggleOverdubRecord();
@@ -5882,6 +5895,8 @@ export default function App() {
       submixMix: { ...submixMixRef.current },
       padFxScope: padFxScopeRef.current,
       polyBank: polyBankRef.current,
+      orbitPatch: orbitPatchRef.current,
+      layerSetup: layerSetupRef.current,
       ...(Object.keys(pluginChainsRef.current).length > 0 ? { pluginChains: { ...pluginChainsRef.current } } : {}),
       ...(Object.keys(instrumentPluginStatesRef.current).length > 0
         ? { instrumentPluginStates: { ...instrumentPluginStatesRef.current } }
@@ -6263,6 +6278,8 @@ export default function App() {
     }, AUTOSAVE_DEBOUNCE_MS);
   }, [
     buildProjectState,
+    orbitPatch,
+    layerSetup,
     polyBank,
     restoreState,
     projectName,
@@ -7455,11 +7472,11 @@ export default function App() {
     [circleLooper.circles, findPadById, handleUpdatePad, notify, setLiveLoopPadState]
   );
 
-  const handleBounceCrteToPad = useCallback(
-    (buffer: AudioBuffer, bars: number, label: string, padId: string, sourceBpm: number) => {
+  const handleBounceTextureToPad = useCallback(
+    (buffer: AudioBuffer, bars: number, label: string, padId: string, sourceBpm: number, engine = 'CRTE') => {
       const target = findPadById(padId);
       if (!target) {
-        notify('Select a pad first to receive the bounced CRTE texture.', 'info');
+        notify(`Select a pad first to receive the bounced ${engine} texture.`, 'info');
         return;
       }
       if (mpcAudio.isPadLooping(padId)) {
@@ -7469,7 +7486,7 @@ export default function App() {
       mpcAudio.setPadBuffer(padId, buffer);
       handleUpdatePad(padId, {
         name: label,
-        shortLabel: `CRTE ${bars}B`,
+        shortLabel: `${engine} ${bars}B`,
         recipeId: 'custom',
         triggerMode: 'loop',
         hasCustomSample: true,
@@ -7486,7 +7503,7 @@ export default function App() {
       });
       setBufferRevision((r) => r + 1);
       setProjectAudioRev((r) => r + 1);
-      notify(`Bounced ${bars}-bar CRTE texture to pad ${padId}.`, 'success');
+      notify(`Bounced ${bars}-bar ${engine} texture to pad ${padId}.`, 'success');
     },
     [findPadById, handleUpdatePad, notify, setLiveLoopPadState]
   );
@@ -9573,11 +9590,31 @@ export default function App() {
                   stopRef={stopStudio}
                   showPads={showStudioPads}
                   onTogglePads={() => setShowStudioPads((visible) => !visible)}
+                  layers={{
+                    patch: orbitPatch, onChange: setOrbitPatch, stopRef: stopOrbit,
+                    saved: layerSetup, onSave: setLayerSetup, session: timelineSession,
+                    onBounce: (buffer, bars, label, pad, tempo) =>
+                      handleBounceTextureToPad(buffer, bars, label, pad, tempo, 'Layers'),
+                    onAdd: (source, bar, pcm) => {
+                      if (source !== timelineSessionRef.current || isPlayingRef.current) {
+                        notify('The timeline changed or is playing. Stop and render the section again.', 'info');
+                        return;
+                      }
+                      const asset = createUniqueId('aud-layers');
+                      const next = addLayerBacking(source, bar, pcm, 44100, asset);
+                      mpcAudio.setTimelineAudioFromPcm(asset, {sampleRate: 44100, channels: pcm});
+                      timelineSessionRef.current = next;
+                      setTimelineSession(next);
+                      setProjectAudioRev(r => r + 1);
+                      commitHistory();
+                      notify('Added a separate backing track at bar ' + bar + '. The vocal track is unchanged.', 'success');
+                    },
+                  }}
                   crte={{
                     bpm,
                     targetPadLabel: selectedPadId,
                     samplerPads: Object.values(padBanks).flat().map((p) => ({ id: p.id, name: p.name })),
-                    onBounceToPad: handleBounceCrteToPad,
+                    onBounceToPad: handleBounceTextureToPad,
                   }}
                   onNotify={notify}
                   ensureAudioReady={ensureAudioReady}

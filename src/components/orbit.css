@@ -1,0 +1,94 @@
+.orbit {
+  --accent: #ffc166;
+  display: grid;
+  gap: 12px;
+  font-size: 13px;
+  color: #e3eaf5;
+  container-type: inline-size;
+}
+.orbit .orb-picks, .orbit .orb-bottom { --accent: #6ae8df; }
+.orbit h2 { font-size: 20px; font-weight: 650; letter-spacing: -.02em; }
+.orbit h3 { font-size: 14px; font-weight: 600; margin-right: auto; }
+.orbit p { color: #a5b2ca; font-size: 12px; line-height: 1.55; }
+.orbit hr { border-color: #2a364a; margin-block: 4px; }
+.orbit button, .orbit select {
+  min-height: 34px;
+  min-width: 34px;
+  max-width: 100%;
+  border: 1px solid #354057;
+  border-radius: 6px;
+  background: #1a2332;
+  padding: 5px 9px;
+  font-size: 12px;
+  cursor: pointer;
+}
+.orbit button:hover:enabled, .orbit select:hover { border-color: var(--accent); }
+.orbit button[data-on=true] { color: var(--accent); border-bottom: 2px solid var(--accent); }
+.orbit button[aria-pressed=true], .orbit .orb-primary {
+  background: var(--accent);
+  color: #101624;
+  border-color: var(--accent);
+  font-weight: 700;
+}
+.orbit :focus-visible { outline: 2px solid white; outline-offset: 2px; }
+.orbit :disabled { opacity: .5; cursor: default; }
+.orbit .orb-row, .orbit label { display: flex; align-items: center; gap: 7px; flex-wrap: wrap; }
+.orbit .orb-header > div { margin-right: auto; }
+.orbit .orb-header .orb-primary { min-width: 102px; }
+.orbit .orb-grid, .orbit .orb-bottom { display: grid; gap: 12px; grid-template-columns: minmax(0, 1fr); }
+.orbit .orb-panel, .orbit .orb-dial {
+  background: #0c111c;
+  border: 1px solid #283449;
+  border-radius: 10px;
+  padding: 14px;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+.orbit .orb-dial {
+  order: -1;
+  align-items: center;
+  justify-content: center;
+  background: radial-gradient(ellipse, #162639, #0a101a 73%);
+}
+.orbit .orb-dial svg { width: min(100%, 370px); touch-action: none; user-select: none; }
+.orbit .orb-slots { display: grid; grid-template-columns: repeat(8, minmax(0, 1fr)); gap: 4px; }
+.orbit .orb-slots button { padding-inline: 0; min-width: 0; }
+.orbit label select { margin-left: auto; }
+.orbit label.orb-range { display: grid; grid-template-columns: 1fr auto; gap: 0; }
+.orbit output { color: var(--accent); font: 12px monospace; }
+.orbit input[type=range] { grid-column: 1/-1; width: 100%; min-width: 0; height: 20px; accent-color: var(--accent); cursor: pointer; }
+.orbit .orb-curve { position: relative; display: flex; padding: 8px 0; background: #111b2a; border-radius: 6px; }
+.orbit .orb-curve svg { position: absolute; top: 16px; width: 100%; height: 80px; pointer-events: none; }
+.orbit .orb-curve input[type=range] { writing-mode: vertical-lr; direction: rtl; height: 96px; width: 12.5%; opacity: .85; }
+.orbit .orb-fx { display: grid; gap: 12px; grid-template-columns: auto 1fr auto; align-items: center; }
+@container (min-width: 620px) {
+  .orbit .orb-grid, .orbit .orb-bottom { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .orbit .orb-dial { grid-column: 1/-1; }
+}
+@container (min-width: 940px) {
+  .orbit .orb-grid { grid-template-columns: 1fr 1.18fr 1fr; }
+  .orbit .orb-dial { order: 0; grid-column: auto; }
+}
+@media (pointer: coarse) {
+  .orbit button, .orbit select { min-height: 44px; }
+  .orbit .orb-range input[type=range] { height: 32px; }
+}
+.orbit .orb-layer {
+  display: grid;
+  gap: 10px;
+  align-items: center;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  border-top: 1px solid #283449;
+  padding-top: 10px;
+}
+.orbit .orb-layer label { display: grid; gap: 4px; color: #abbcd4; font-size: 12px; }
+.orbit .orb-layer select { width: 100%; margin: 0; color: #edf3ff; }
+.orbit .orb-layer .orb-range { grid-template-columns: 1fr auto; }
+@container (min-width: 600px) {
+  .orbit .orb-layer { grid-template-columns: 132px minmax(0, 1fr) minmax(0, 1fr); }
+}
+@container (min-width: 970px) {
+  .orbit .orb-layer { grid-template-columns: 132px 1.6fr 1.35fr 76px 1fr 1fr; }
+}
