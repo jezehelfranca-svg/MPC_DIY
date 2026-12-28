@@ -49,6 +49,7 @@ import { captureSnapshot, createBank, editFamily, playFamily, updateEditPattern,
 import { PianoRollScreen } from './components/PianoRollScreen';
 import { LoopCirclesScreen } from './components/LoopCirclesScreen';
 import { EmulatorHubScreen } from './components/EmulatorHubScreen';
+import { StageRackPanel, type StageRackHandle } from './features/stageRack/StageRackPanel';
 import { EMULATOR_MENU_ITEMS, prepareTakeChannels, type EmulatorViewId } from './engine/fm1/fm1Catalog';
 import { fm1Host } from './engine/fm1/fm1Host';
 import { HeldKeyNotes, resolveEmulatorNoteTarget } from './engine/fm1/emulatorInput';
@@ -564,7 +565,7 @@ function isTextEntryTarget(el: Element | null): boolean {
   return false;
 }
 
-type ActiveScreen = 'sampler' | 'chop' | 'sequencer' | 'pianoroll' | 'synth' | 'torus' | 'mixer' | 'harmony' | 'loops' | 'crte' | 'polyseq' | 'fm1';
+type ActiveScreen = 'sampler' | 'chop' | 'sequencer' | 'pianoroll' | 'synth' | 'torus' | 'mixer' | 'harmony' | 'loops' | 'crte' | 'polyseq' | 'fm1' | 'stagerack';
 
 /** Keep existing keyboard shortcuts stable as views are added. */
 const SCREEN_HOTKEY_ORDER: readonly ActiveScreen[] = [
@@ -8137,11 +8138,34 @@ export default function App() {
     for (const m of midiEmulatorNotesRef.current) releaseEmulatorMidi(m);
     midiEmulatorNotesRef.current.clear();
   }, [releaseEmulatorMidi]);
-  // Whenever the screen or emulator changes, drop every held emulator note: the target may
-  // have changed (FM-1 <-> DX7) or been lost, and the cartridge can boot after the screen opens.
+  // Stage Rack (3-Section Live Rack): receives live notes from MIDI keyboards, computer keys, and MpcKeybed.
+  const stageRackRef = useRef<StageRackHandle | null>(null);
+  const heldStageRackKeysRef = useRef(new HeldKeyNotes());
+  const keybedStageRackNotesRef = useRef(new Map<string, number>());
+  const midiStageRackNotesRef = useRef(new Set<number>());
+  const resolveStageRackAudioTarget = useCallback(() => {
+    ensureAudioReady();
+    return {
+      ctx: mpcAudio.ctx,
+      destination: mpcAudio.getSubmixBus('sub1') ?? mpcAudio.ctx?.destination ?? null,
+    };
+  }, [ensureAudioReady]);
+  const releaseAllStageRackNotes = useCallback(() => {
+    for (const m of heldStageRackKeysRef.current.releaseAll()) stageRackRef.current?.noteOff(m);
+    for (const m of keybedStageRackNotesRef.current.values()) stageRackRef.current?.noteOff(m);
+    keybedStageRackNotesRef.current.clear();
+    for (const m of midiStageRackNotesRef.current) stageRackRef.current?.noteOff(m);
+    midiStageRackNotesRef.current.clear();
+    stageRackRef.current?.stopAll();
+  }, []);
+
+  // Whenever the screen or emulator changes, drop every held emulator or Stage Rack note.
   useEffect(() => {
     releaseAllEmulatorNotes();
-  }, [activeScreen, emulatorView, releaseAllEmulatorNotes]);
+    if (activeScreen !== 'stagerack') {
+      releaseAllStageRackNotes();
+    }
+  }, [activeScreen, emulatorView, releaseAllEmulatorNotes, releaseAllStageRackNotes]);
 
   const midi = useMidiInputs({
     bpm,
@@ -8149,6 +8173,11 @@ export default function App() {
       ensureAudioReady();
       {
         const m = noteNameToMidi(noteName);
+        if (activeScreenRef.current === 'stagerack') {
+          stageRackRef.current?.noteOn(m, velocity);
+          midiStageRackNotesRef.current.add(m);
+          return;
+        }
         if (sendEmulatorNote(m, true, Math.round(velocity * 127))) {
           midiEmulatorNotesRef.current.add(m);
           return;
@@ -8159,6 +8188,10 @@ export default function App() {
     onNoteOff: (noteName) => {
       {
         const m = noteNameToMidi(noteName);
+        if (midiStageRackNotesRef.current.delete(m)) {
+          stageRackRef.current?.noteOff(m);
+          return;
+        }
         if (midiEmulatorNotesRef.current.delete(m)) {
           releaseEmulatorMidi(m);
           return;
@@ -8186,6 +8219,11 @@ export default function App() {
       handlePadFxKnobRef.current(knobIndex, normalized);
     },
     onModWheel: (norm) => {
+      if (activeScreenRef.current === 'stagerack') {
+        stageRackRef.current?.setRotarySpeed(norm >= 0.5 ? 'fast' : 'slow');
+        setModWheel(norm);
+        return;
+      }
       if (resolveEmulatorNoteTarget(activeScreenRef.current, emulatorViewRef.current, fm1Host.getTelemetry().status === 'running') === 'fm1') {
         fm1Host.sendModWheel(norm);
         setModWheel(norm);
@@ -8587,6 +8625,31 @@ export default function App() {
         return;
       }
 
+      // Stage Rack screen: computer keys play the 3-section live rack directly
+      if (activeScreenRef.current === 'stagerack') {
+        if (key === 'z') {
+          setBaseOctave((o) => Math.max(1, o - 1));
+          return;
+        }
+        if (key === 'x') {
+          setBaseOctave((o) => Math.min(5, o + 1));
+          return;
+        }
+        if (PIANO_KEY_MAP_OFFSETS[key] === undefined && PAD_KEYBOARD_SHORTCUTS[key] !== undefined) {
+          e.preventDefault();
+          return;
+        }
+        const stageMapping = PIANO_KEY_MAP_OFFSETS[key];
+        if (stageMapping) {
+          e.preventDefault();
+          const midiNote = noteNameToMidi(`${stageMapping.note}${baseOctave + stageMapping.octaveAdd}`);
+          if (heldStageRackKeysRef.current.press(key, midiNote)) {
+            stageRackRef.current?.noteOn(midiNote, 0.85);
+          }
+          return;
+        }
+      }
+
       // Emulators screen (FM-1 / DX7): computer keys always play notes, never pads
       if (
         resolveEmulatorNoteTarget(
@@ -8659,6 +8722,11 @@ export default function App() {
         return;
       }
       const key = e.key.toLowerCase();
+      const heldStageMidi = heldStageRackKeysRef.current.release(key);
+      if (heldStageMidi !== null) {
+        stageRackRef.current?.noteOff(heldStageMidi);
+        return;
+      }
       // Emulator notes release by the MIDI note stored at press time, whatever the screen/octave is now
       const heldEmuMidi = heldEmulatorKeysRef.current.release(key);
       if (heldEmuMidi !== null) {
@@ -8680,6 +8748,7 @@ export default function App() {
     const onBlur = () => {
       setEraseKeyHeld(false);
       releaseAllEmulatorNotes();
+      releaseAllStageRackNotes();
       erasingPadsRef.current.clear();
       for (const id of noteRepeatTimersRef.current.values()) window.clearInterval(id);
       noteRepeatTimersRef.current.clear();
@@ -8711,6 +8780,7 @@ export default function App() {
     keyFocus,
     notify,
     releaseAllEmulatorNotes,
+    releaseAllStageRackNotes,
     releaseEmulatorMidi,
     sendEmulatorNote,
     setPianoRollNotes,
@@ -9091,6 +9161,7 @@ export default function App() {
     { id: 'harmony', label: 'Harmony Lab' },
     { id: 'loops', label: 'Loop Circles' },
     { id: 'crte', label: 'CRTE Granular' },
+    { id: 'stagerack', label: 'Stage Rack' },
     { id: 'polyseq', label: 'Poly Seq' },
     { id: 'fm1', label: 'Emulators' },
   ];
@@ -10300,6 +10371,13 @@ export default function App() {
               />
             )}
 
+            {activeScreen === 'stagerack' && (
+              <StageRackPanel
+                ref={stageRackRef}
+                resolveAudioTarget={resolveStageRackAudioTarget}
+              />
+            )}
+
             {activeScreen === 'mixer' && (
               <MixerScreen
                 activeBank={activeBank}
@@ -10640,6 +10718,10 @@ export default function App() {
           }}
           onModWheelChange={(norm) => {
             setModWheel(norm);
+            if (activeScreenRef.current === 'stagerack') {
+              stageRackRef.current?.setRotarySpeed(norm >= 0.5 ? 'fast' : 'slow');
+              return;
+            }
             if (
               resolveEmulatorNoteTarget(activeScreenRef.current, emulatorViewRef.current, fm1Host.getTelemetry().status === 'running') === 'fm1'
             ) {
@@ -10654,6 +10736,11 @@ export default function App() {
           }}
           onNoteOn={(n, v) => {
             const midi = noteNameToMidi(n);
+            if (activeScreenRef.current === 'stagerack') {
+              stageRackRef.current?.noteOn(midi, v ?? 0.84);
+              keybedStageRackNotesRef.current.set(n, midi);
+              return;
+            }
             if (sendEmulatorNote(midi, true, Math.round((v ?? 0.84) * 127))) {
               keybedEmulatorNotesRef.current.set(n, midi);
               return;
@@ -10661,6 +10748,12 @@ export default function App() {
             triggerNoteOn(n, v);
           }}
           onNoteOff={(n) => {
+            const stageMidi = keybedStageRackNotesRef.current.get(n);
+            if (stageMidi !== undefined) {
+              keybedStageRackNotesRef.current.delete(n);
+              stageRackRef.current?.noteOff(stageMidi);
+              return;
+            }
             const midi = keybedEmulatorNotesRef.current.get(n);
             if (midi !== undefined) {
               keybedEmulatorNotesRef.current.delete(n);

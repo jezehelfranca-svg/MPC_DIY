@@ -1,0 +1,974 @@
+Here is a complete, zero-dependency TypeScript + React + Web Audio drop-in module for MPC_DIY under src/features/stageRack/.
+It implements a Nord Stage-inspired 3-section architecture—Dual-Layer Piano/EP, Synth, and 9-Drawbar Tonewheel Organ + Rotary Speaker (Leslie)—with per-module FX routing (Compressor, Stereo Delay, and Convolver Reverb) and recallable live Programs.
+1. src/features/stageRack/types.ts
+Defines the 3-section state, per-module FX routing, and four live Stage Programs.
+export type PianoModel = 'grand' | 'upright' | 'rhodes' | 'wurli' | 'clav';
+export type SynthModel = 'warmPad' | 'strings' | 'pluck' | 'brass';
+export type RotarySpeed = 'slow' | 'fast' | 'stop';
+export type FxTarget = 'master' | 'piano' | 'synth' | 'organ';
+
+export interface PianoLayerConfig {
+  enabled: boolean;
+  model: PianoModel;
+  volume: number;    // 0..1
+  octave: number;    // -2..+2
+  brightness: number;// 0..1
+}
+
+export interface SynthSectionConfig {
+  enabled: boolean;
+  model: SynthModel;
+  volume: number;
+  octave: number;
+  cutoff: number;    // 200..12000 Hz
+  attack: number;    // 0.005..2.0 s
+  release: number;   // 0.05..3.0 s
+}
+
+export interface OrganSectionConfig {
+  enabled: boolean;
+  volume: number;
+  octave: number;
+  drawbars: number[]; // 9 drawbars, each 0..8
+  rotarySpeed: RotarySpeed;
+  rotaryDrive: number; // 0..1
+}
+
+export interface FxConfig {
+  compEnabled: boolean;
+  compTarget: FxTarget;
+  compAmount: number; // 0..1
+
+  delayEnabled: boolean;
+  delayTarget: FxTarget;
+  delayTime: number;  // 0.08..0.75 s
+  delayFeedback: number; // 0..0.7
+  delayMix: number;   // 0..1
+
+  reverbEnabled: boolean;
+  reverbTarget: FxTarget;
+  reverbSize: number; // 0.5..4.5 s
+  reverbMix: number;  // 0..1
+}
+
+export interface StageProgram {
+  name: string;
+  pianoA: PianoLayerConfig;
+  pianoB: PianoLayerConfig;
+  synth: SynthSectionConfig;
+  organ: OrganSectionConfig;
+  fx: FxConfig;
+}
+
+export const STAGE_PROGRAMS: StageProgram[] = [
+  {
+    name: 'Worship Grand + Pad',
+    pianoA: { enabled: true, model: 'grand', volume: 0.85, octave: 0, brightness: 0.72 },
+    pianoB: { enabled: true, model: 'rhodes', volume: 0.35, octave: 0, brightness: 0.5 },
+    synth: { enabled: true, model: 'warmPad', volume: 0.52, octave: 0, cutoff: 1400, attack: 0.75, release: 1.8 },
+    organ: { enabled: false, volume: 0.5, octave: 0, drawbars: [8, 8, 8, 0, 0, 0, 0, 0, 0], rotarySpeed: 'slow', rotaryDrive: 0.25 },
+    fx: {
+      compEnabled: true, compTarget: 'piano', compAmount: 0.4,
+      delayEnabled: true, delayTarget: 'piano', delayTime: 0.36, delayFeedback: 0.32, delayMix: 0.22,
+      reverbEnabled: true, reverbTarget: 'master', reverbSize: 3.2, reverbMix: 0.38,
+    },
+  },
+  {
+    name: 'Ballad EP + Delay',
+    pianoA: { enabled: true, model: 'rhodes', volume: 0.9, octave: 0, brightness: 0.65 },
+    pianoB: { enabled: false, model: 'grand', volume: 0.4, octave: 0, brightness: 0.6 },
+    synth: { enabled: true, model: 'strings', volume: 0.38, octave: 1, cutoff: 2600, attack: 0.55, release: 1.4 },
+    organ: { enabled: false, volume: 0.4, octave: 0, drawbars: [8, 6, 8, 4, 0, 0, 0, 0, 0], rotarySpeed: 'slow', rotaryDrive: 0.2 },
+    fx: {
+      compEnabled: true, compTarget: 'master', compAmount: 0.35,
+      delayEnabled: true, delayTarget: 'piano', delayTime: 0.42, delayFeedback: 0.4, delayMix: 0.32,
+      reverbEnabled: true, reverbTarget: 'master', reverbSize: 2.6, reverbMix: 0.3,
+    },
+  },
+  {
+    name: 'Gospel Organ + EP',
+    pianoA: { enabled: true, model: 'wurli', volume: 0.7, octave: 0, brightness: 0.68 },
+    pianoB: { enabled: false, model: 'clav', volume: 0.4, octave: 0, brightness: 0.7 },
+    synth: { enabled: false, model: 'brass', volume: 0.4, octave: 0, cutoff: 3200, attack: 0.04, release: 0.4 },
+    organ: { enabled: true, volume: 0.78, octave: 0, drawbars: [8, 8, 8, 6, 4, 0, 0, 0, 6], rotarySpeed: 'fast', rotaryDrive: 0.45 },
+    fx: {
+      compEnabled: true, compTarget: 'master', compAmount: 0.45,
+      delayEnabled: false, delayTarget: 'piano', delayTime: 0.28, delayFeedback: 0.25, delayMix: 0.15,
+      reverbEnabled: true, reverbTarget: 'organ', reverbSize: 2.0, reverbMix: 0.28,
+    },
+  },
+  {
+    name: 'Pluck + Upright Stack',
+    pianoA: { enabled: true, model: 'upright', volume: 0.8, octave: 0, brightness: 0.58 },
+    pianoB: { enabled: false, model: 'rhodes', volume: 0.3, octave: 0, brightness: 0.5 },
+    synth: { enabled: true, model: 'pluck', volume: 0.65, octave: 1, cutoff: 4200, attack: 0.006, release: 0.45 },
+    organ: { enabled: false, volume: 0.5, octave: 0, drawbars: [8, 0, 8, 0, 0, 0, 0, 0, 0], rotarySpeed: 'slow', rotaryDrive: 0.2 },
+    fx: {
+      compEnabled: true, compTarget: 'master', compAmount: 0.3,
+      delayEnabled: true, delayTarget: 'synth', delayTime: 0.3, delayFeedback: 0.45, delayMix: 0.35,
+      reverbEnabled: true, reverbTarget: 'master', reverbSize: 2.4, reverbMix: 0.25,
+    },
+  },
+];
+
+2. src/features/stageRack/rotarySpeaker.ts
+Web Audio Rotary Speaker (Leslie) simulator with tube overdrive, stereo amplitude modulation, subtle Doppler delay modulation, and authentic spin-up/spin-down inertia between Slow, Fast, and Stop.
+import { RotarySpeed } from './types';
+
+function makeTubeDrive(amount: number): Float32Array {
+  const n = 512;
+  const curve = new Float32Array(n);
+  const k = 1 + amount * 12;
+  for (let i = 0; i < n; i++) {
+    const x = (i * 2) / n - 1;
+    curve[i] = Math.tanh(x * k) / Math.tanh(k);
+  }
+  return curve;
+}
+
+export class RotarySpeakerNode {
+  public input: GainNode;
+  public output: GainNode;
+
+  private ctx: AudioContext;
+  private drive: WaveShaperNode;
+  private lfo: OscillatorNode;
+  private amDepthL: GainNode;
+  private amDepthR: GainNode;
+  private dopplerDepthL: GainNode;
+  private dopplerDepthR: GainNode;
+
+  constructor(ctx: AudioContext) {
+    this.ctx = ctx;
+    this.input = ctx.createGain();
+    this.output = ctx.createGain();
+
+    this.drive = ctx.createWaveShaper();
+    this.drive.curve = makeTubeDrive(0.25);
+
+    // Stereo Doppler Delays
+    const delayL = ctx.createDelay(0.05);
+    const delayR = ctx.createDelay(0.05);
+    delayL.delayTime.value = 0.008;
+    delayR.delayTime.value = 0.008;
+
+    // Stereo AM Tremolo Gains
+    const gainL = ctx.createGain();
+    const gainR = ctx.createGain();
+    gainL.gain.value = 0.78;
+    gainR.gain.value = 0.78;
+
+    const panL = ctx.createStereoPanner();
+    const panR = ctx.createStereoPanner();
+    panL.pan.value = -0.85;
+    panR.pan.value = 0.85;
+
+    // Horn LFO (opposite phase L/R for spinning stereo image)
+    this.lfo = ctx.createOscillator();
+    this.lfo.type = 'sine';
+    this.lfo.frequency.value = 0.8; // Slow default
+
+    this.amDepthL = ctx.createGain();
+    this.amDepthR = ctx.createGain();
+    this.amDepthL.gain.value = 0.22;
+    this.amDepthR.gain.value = -0.22;
+
+    this.dopplerDepthL = ctx.createGain();
+    this.dopplerDepthR = ctx.createGain();
+    this.dopplerDepthL.gain.value = 0.0018;
+    this.dopplerDepthR.gain.value = -0.0018;
+
+    this.lfo.connect(this.amDepthL).connect(gainL.gain);
+    this.lfo.connect(this.amDepthR).connect(gainR.gain);
+    this.lfo.connect(this.dopplerDepthL).connect(delayL.delayTime);
+    this.lfo.connect(this.dopplerDepthR).connect(delayR.delayTime);
+    this.lfo.start();
+
+    // Signal flow
+    this.input.connect(this.drive);
+    this.drive.connect(delayL).connect(gainL).connect(panL).connect(this.output);
+    this.drive.connect(delayR).connect(gainR).connect(panR).connect(this.output);
+  }
+
+  public setSpeed(speed: RotarySpeed) {
+    const now = this.ctx.currentTime;
+    const targetHz = speed === 'fast' ? 6.2 : speed === 'slow' ? 0.85 : 0.001;
+    // Realistic mechanical inertia (~0.6s spin-up / spin-down)
+    this.lfo.frequency.setTargetAtTime(targetHz, now, 0.55);
+  }
+
+  public setDrive(amount: number) {
+    this.drive.curve = makeTubeDrive(amount);
+  }
+
+  public dispose() {
+    try {
+      this.lfo.stop();
+    } catch {}
+    this.input.disconnect();
+    this.output.disconnect();
+  }
+}
+
+3. src/features/stageRack/stageEffects.ts
+Per-module / Master FX router for Compressor, Stereo Delay, and Algorithmic Reverb (uses a generated stereo impulse response so no external IR files are needed).
+import { FxConfig, FxTarget } from './types';
+
+function createReverbIR(ctx: AudioContext, durationSec: number): AudioBuffer {
+  const sr = ctx.sampleRate;
+  const len = Math.floor(sr * Math.max(0.4, durationSec));
+  const buf = ctx.createBuffer(2, len, sr);
+  for (let ch = 0; ch < 2; ch++) {
+    const data = buf.getChannelData(ch);
+    for (let i = 0; i < len; i++) {
+      const decay = Math.pow(1 - i / len, 2.6);
+      data[i] = (Math.random() * 2 - 1) * decay;
+    }
+  }
+  return buf;
+}
+
+export class StageEffectsRouter {
+  private ctx: AudioContext;
+  public pianoIn: GainNode;
+  public synthIn: GainNode;
+  public organIn: GainNode;
+  public output: GainNode;
+
+  private masterDry: GainNode;
+  private comp: DynamicsCompressorNode;
+  private delayL: DelayNode;
+  private delayR: DelayNode;
+  private delayFb: GainNode;
+  private delayWet: GainNode;
+  private reverb: ConvolverNode;
+  private reverbWet: GainNode;
+
+  // Send gains per source for Delay & Reverb
+  private delaySends: Record<FxTarget, GainNode>;
+  private reverbSends: Record<FxTarget, GainNode>;
+  private lastReverbSize = 0;
+
+  constructor(ctx: AudioContext, destination?: AudioNode) {
+    this.ctx = ctx;
+    this.pianoIn = ctx.createGain();
+    this.synthIn = ctx.createGain();
+    this.organIn = ctx.createGain();
+    this.masterDry = ctx.createGain();
+    this.output = ctx.createGain();
+
+    // Master Compressor
+    this.comp = ctx.createDynamicsCompressor();
+    this.comp.attack.value = 0.01;
+    this.comp.release.value = 0.16;
+
+    // Stereo Ping-Pong Style Delay
+    this.delayL = ctx.createDelay(1.0);
+    this.delayR = ctx.createDelay(1.0);
+    this.delayFb = ctx.createGain();
+    this.delayWet = ctx.createGain();
+
+    const panL = ctx.createStereoPanner();
+    const panR = ctx.createStereoPanner();
+    panL.pan.value = -0.65;
+    panR.pan.value = 0.65;
+
+    this.delayL.connect(panL).connect(this.delayWet);
+    this.delayL.connect(this.delayR).connect(panR).connect(this.delayWet);
+    this.delayR.connect(this.delayFb).connect(this.delayL);
+
+    // Reverb
+    this.reverb = ctx.createConvolver();
+    this.reverbWet = ctx.createGain();
+    this.reverb.connect(this.reverbWet);
+
+    // Base dry mix -> Master Compressor -> Out
+    this.pianoIn.connect(this.masterDry);
+    this.synthIn.connect(this.masterDry);
+    this.organIn.connect(this.masterDry);
+
+    this.masterDry.connect(this.comp).connect(this.output);
+    this.delayWet.connect(this.output);
+    this.reverbWet.connect(this.output);
+    this.output.connect(destination ?? ctx.destination);
+
+    // Per-target send matrix
+    const mkSend = (src: AudioNode, dest: AudioNode) => {
+      const g = ctx.createGain();
+      g.gain.value = 0;
+      src.connect(g).connect(dest);
+      return g;
+    };
+
+    this.delaySends = {
+      piano: mkSend(this.pianoIn, this.delayL),
+      synth: mkSend(this.synthIn, this.delayL),
+      organ: mkSend(this.organIn, this.delayL),
+      master: mkSend(this.masterDry, this.delayL),
+    };
+
+    this.reverbSends = {
+      piano: mkSend(this.pianoIn, this.reverb),
+      synth: mkSend(this.synthIn, this.reverb),
+      organ: mkSend(this.organIn, this.reverb),
+      master: mkSend(this.masterDry, this.reverb),
+    };
+  }
+
+  public update(fx: FxConfig) {
+    const now = this.ctx.currentTime;
+
+    // Compressor
+    this.comp.threshold.setTargetAtTime(fx.compEnabled ? -8 - fx.compAmount * 24 : 0, now, 0.02);
+    this.comp.ratio.setTargetAtTime(fx.compEnabled ? 2 + fx.compAmount * 6 : 1, now, 0.02);
+
+    // Delay
+    this.delayL.delayTime.setTargetAtTime(fx.delayTime, now, 0.03);
+    this.delayR.delayTime.setTargetAtTime(fx.delayTime * 0.75, now, 0.03);
+    this.delayFb.gain.setTargetAtTime(fx.delayFeedback, now, 0.02);
+    this.delayWet.gain.setTargetAtTime(fx.delayEnabled ? fx.delayMix : 0, now, 0.02);
+
+    (Object.keys(this.delaySends) as FxTarget[]).forEach((t) => {
+      this.delaySends[t].gain.setTargetAtTime(
+        fx.delayEnabled && fx.delayTarget === t ? 1 : 0,
+        now,
+        0.02
+      );
+    });
+
+    // Reverb
+    if (Math.abs(fx.reverbSize - this.lastReverbSize) > 0.25) {
+      this.reverb.buffer = createReverbIR(this.ctx, fx.reverbSize);
+      this.lastReverbSize = fx.reverbSize;
+    }
+    this.reverbWet.gain.setTargetAtTime(fx.reverbEnabled ? fx.reverbMix : 0, now, 0.02);
+
+    (Object.keys(this.reverbSends) as FxTarget[]).forEach((t) => {
+      this.reverbSends[t].gain.setTargetAtTime(
+        fx.reverbEnabled && fx.reverbTarget === t ? 1 : 0,
+        now,
+        0.02
+      );
+    });
+  }
+
+  public dispose() {
+    this.output.disconnect();
+  }
+}
+
+4. src/features/stageRack/StageRackEngine.ts
+Unified 3-section polyphonic engine: Dual-Layer Piano/EP, Synth, and 9-Drawbar Tonewheel Organ routed through the Rotary Speaker and StageEffectsRouter.
+import { RotarySpeakerNode } from './rotarySpeaker';
+import { StageEffectsRouter } from './stageEffects';
+import { PianoLayerConfig, StageProgram } from './types';
+
+function midiToFreq(midi: number): number {
+  return 440 * Math.pow(2, (midi - 69) / 12);
+}
+
+// Standard Hammond tonewheel harmonic multipliers (16', 5 1/3', 8', 4', 2 2/3', 2', 1 3/5', 1 1/3', 1')
+const DRAWBAR_HARMONICS = [1, 3, 2, 4, 6, 8, 10, 12, 16];
+
+export class StageRackEngine {
+  private ctx: AudioContext;
+  private program: StageProgram;
+  private fxRouter: StageEffectsRouter;
+  private rotary: RotarySpeakerNode;
+  private organWave: PeriodicWave;
+  private activeNotes = new Map<number, (() => void)[]>();
+
+  constructor(ctx: AudioContext, initial: StageProgram, destination?: AudioNode) {
+    this.ctx = ctx;
+    this.program = initial;
+    this.fxRouter = new StageEffectsRouter(ctx, destination);
+    this.rotary = new RotarySpeakerNode(ctx);
+    this.rotary.output.connect(this.fxRouter.organIn);
+
+    this.organWave = this.buildOrganWave(initial.organ.drawbars);
+    this.updateProgram(initial);
+  }
+
+  private buildOrganWave(drawbars: number[]): PeriodicWave {
+    const real = new Float32Array(17);
+    const imag = new Float32Array(17);
+    drawbars.forEach((level, idx) => {
+      const h = DRAWBAR_HARMONICS[idx];
+      if (h && h < imag.length) {
+        imag[h] += (level / 8) * 0.45;
+      }
+    });
+    return this.ctx.createPeriodicWave(real, imag, { disableNormalization: false });
+  }
+
+  public updateProgram(next: StageProgram) {
+    this.program = next;
+    this.organWave = this.buildOrganWave(next.organ.drawbars);
+    this.rotary.setSpeed(next.organ.rotarySpeed);
+    this.rotary.setDrive(next.organ.rotaryDrive);
+    this.fxRouter.update(next.fx);
+  }
+
+  public noteOn(midi: number, velocity = 0.85) {
+    if (this.ctx.state === 'suspended') this.ctx.resume();
+    this.noteOff(midi);
+
+    const stoppers: (() => void)[] = [];
+    const { pianoA, pianoB, synth, organ } = this.program;
+
+    if (pianoA.enabled) stoppers.push(this.spawnPianoLayer(midi, velocity, pianoA));
+    if (pianoB.enabled) stoppers.push(this.spawnPianoLayer(midi, velocity, pianoB));
+    if (synth.enabled) stoppers.push(this.spawnSynthVoice(midi, velocity));
+    if (organ.enabled) stoppers.push(this.spawnOrganVoice(midi, velocity));
+
+    this.activeNotes.set(midi, stoppers);
+  }
+
+  public noteOff(midi: number) {
+    const stoppers = this.activeNotes.get(midi);
+    if (stoppers) {
+      stoppers.forEach((fn) => fn());
+      this.activeNotes.delete(midi);
+    }
+  }
+
+  /** Synthesizes Grand, Upright, Rhodes (FM tine), Wurli, or Clavinet */
+  private spawnPianoLayer(midi: number, vel: number, cfg: PianoLayerConfig): () => void {
+    const now = this.ctx.currentTime;
+    const freq = midiToFreq(midi + cfg.octave * 12);
+
+    const carrier = this.ctx.createOscillator();
+    const mod = this.ctx.createOscillator();
+    const modGain = this.ctx.createGain();
+    const filter = this.ctx.createBiquadFilter();
+    const amp = this.ctx.createGain();
+
+    filter.type = 'lowpass';
+    const baseCut = 900 + cfg.brightness * 6500 * vel;
+    filter.frequency.setValueAtTime(baseCut, now);
+
+    if (cfg.model === 'rhodes' || cfg.model === 'wurli') {
+      // Classic FM electric piano bell/tine
+      carrier.type = 'sine';
+      mod.type = 'sine';
+      mod.frequency.setValueAtTime(freq * (cfg.model === 'rhodes' ? 7 : 4), now);
+      modGain.gain.setValueAtTime(freq * (cfg.model === 'rhodes' ? 1.4 : 2.1) * vel, now);
+      modGain.gain.exponentialRampToValueAtTime(0.01, now + 0.28);
+      mod.connect(modGain).connect(carrier.frequency);
+    } else if (cfg.model === 'clav') {
+      carrier.type = 'sawtooth';
+      filter.Q.value = 3.2;
+      filter.frequency.exponentialRampToValueAtTime(450, now + 0.25);
+    } else {
+      // Acoustic Grand / Upright approximation (warm harmonic body + hammer decay)
+      carrier.type = cfg.model === 'grand' ? 'triangle' : 'sawtooth';
+      mod.type = 'sine';
+      mod.frequency.setValueAtTime(freq * 2, now);
+      modGain.gain.setValueAtTime(freq * 0.65 * vel, now);
+      modGain.gain.exponentialRampToValueAtTime(0.01, now + 0.14);
+      mod.connect(modGain).connect(carrier.frequency);
+      filter.frequency.exponentialRampToValueAtTime(Math.max(400, baseCut * 0.35), now + 1.4);
+    }
+
+    carrier.frequency.setValueAtTime(freq, now);
+
+    const decayTime = cfg.model === 'clav' ? 0.45 : cfg.model === 'grand' ? 2.6 : 1.9;
+    amp.gain.setValueAtTime(0.0001, now);
+    amp.gain.linearRampToValueAtTime(0.28 * cfg.volume * vel, now + 0.006);
+    amp.gain.exponentialRampToValueAtTime(0.0001, now + decayTime);
+
+    carrier.connect(filter).connect(amp).connect(this.fxRouter.pianoIn);
+    carrier.start(now);
+    mod.start(now);
+
+    return () => {
+      const t = this.ctx.currentTime;
+      amp.gain.cancelScheduledValues(t);
+      amp.gain.setValueAtTime(Math.max(0.0001, amp.gain.value), t);
+      amp.gain.exponentialRampToValueAtTime(0.0001, t + 0.18);
+      carrier.stop(t + 0.2);
+      mod.stop(t + 0.2);
+    };
+  }
+
+  /** Synth Section: Warm Pad, Strings, Pluck, Brass */
+  private spawnSynthVoice(midi: number, vel: number): () => void {
+    const s = this.program.synth;
+    const now = this.ctx.currentTime;
+    const freq = midiToFreq(midi + s.octave * 12);
+
+    const osc1 = this.ctx.createOscillator();
+    const osc2 = this.ctx.createOscillator();
+    osc1.type = s.model === 'warmPad' ? 'sawtooth' : s.model === 'pluck' ? 'square' : 'sawtooth';
+    osc2.type = s.model === 'strings' ? 'sawtooth' : 'triangle';
+
+    osc1.frequency.setValueAtTime(freq, now);
+    osc2.frequency.setValueAtTime(freq, now);
+    osc1.detune.value = -9;
+    osc2.detune.value = 9;
+
+    const filter = this.ctx.createBiquadFilter();
+    filter.type = 'lowpass';
+    filter.Q.value = s.model === 'pluck' ? 3.0 : 1.2;
+    filter.frequency.setValueAtTime(s.cutoff, now);
+    if (s.model === 'pluck') {
+      filter.frequency.exponentialRampToValueAtTime(350, now + 0.3);
+    }
+
+    const amp = this.ctx.createGain();
+    amp.gain.setValueAtTime(0.0001, now);
+    amp.gain.linearRampToValueAtTime(0.22 * s.volume * vel, now + Math.max(0.005, s.attack));
+
+    osc1.connect(filter);
+    osc2.connect(filter);
+    filter.connect(amp).connect(this.fxRouter.synthIn);
+
+    osc1.start(now);
+    osc2.start(now);
+
+    return () => {
+      const t = this.ctx.currentTime;
+      const rel = Math.max(0.05, s.release);
+      amp.gain.cancelScheduledValues(t);
+      amp.gain.setValueAtTime(Math.max(0.0001, amp.gain.value), t);
+      amp.gain.exponentialRampToValueAtTime(0.0001, t + rel);
+      osc1.stop(t + rel + 0.03);
+      osc2.stop(t + rel + 0.03);
+    };
+  }
+
+  /** 9-Drawbar Tonewheel Organ routed into the Rotary Speaker */
+  private spawnOrganVoice(midi: number, vel: number): () => void {
+    const o = this.program.organ;
+    const now = this.ctx.currentTime;
+    // Sub-octave base because drawbar 16' is harmonic 1 and 8' is harmonic 2
+    const freq = midiToFreq(midi + o.octave * 12) * 0.5;
+
+    const osc = this.ctx.createOscillator();
+    osc.setPeriodicWave(this.organWave);
+    osc.frequency.setValueAtTime(freq, now);
+
+    const amp = this.ctx.createGain();
+    amp.gain.setValueAtTime(0.0001, now);
+    amp.gain.linearRampToValueAtTime(0.26 * o.volume * vel, now + 0.008);
+
+    osc.connect(amp).connect(this.rotary.input);
+    osc.start(now);
+
+    return () => {
+      const t = this.ctx.currentTime;
+      amp.gain.cancelScheduledValues(t);
+      amp.gain.setValueAtTime(Math.max(0.0001, amp.gain.value), t);
+      amp.gain.exponentialRampToValueAtTime(0.0001, t + 0.04);
+      osc.stop(t + 0.06);
+    };
+  }
+
+  public dispose() {
+    this.activeNotes.forEach((list) => list.forEach((fn) => fn()));
+    this.activeNotes.clear();
+    this.rotary.dispose();
+    this.fxRouter.dispose();
+  }
+}
+
+5. src/features/stageRack/StageRackPanel.tsx
+Nord-inspired crimson/charcoal React panel with Program buttons, 3-section controls (Piano A/B, Synth, Organ + 9 Drawbars + Rotary), Per-Layer FX Router, and chord pads.
+import React, { useEffect, useRef, useState } from 'react';
+import { StageRackEngine } from './StageRackEngine';
+import {
+  FxTarget,
+  PianoModel,
+  RotarySpeed,
+  STAGE_PROGRAMS,
+  StageProgram,
+  SynthModel,
+} from './types';
+
+interface StageRackPanelProps {
+  audioCtx?: AudioContext;
+}
+
+const STAGE_CHORDS = [
+  { label: 'Cmaj9', notes: [48, 52, 55, 59, 62] },
+  { label: 'Am11', notes: [45, 52, 55, 60, 62] },
+  { label: 'Fmaj7#11', notes: [41, 48, 52, 57, 59] },
+  { label: 'G13sus4', notes: [43, 50, 53, 57, 64] },
+];
+
+export const StageRackPanel: React.FC<StageRackPanelProps> = ({ audioCtx }) => {
+  const [prog, setProg] = useState<StageProgram>(STAGE_PROGRAMS[0]);
+  const [tab, setTab] = useState<'piano' | 'synth' | 'organ' | 'fx'>('piano');
+  const engineRef = useRef<StageRackEngine | null>(null);
+
+  useEffect(() => {
+    const ctx = audioCtx ?? new AudioContext();
+    const engine = new StageRackEngine(ctx, prog);
+    engineRef.current = engine;
+    return () => {
+      engine.dispose();
+      if (!audioCtx) ctx.close();
+    };
+  }, [audioCtx]);
+
+  useEffect(() => {
+    engineRef.current?.updateProgram(prog);
+  }, [prog]);
+
+  return (
+    <div className="bg-zinc-950 text-zinc-100 p-4 rounded-xl border-2 border-red-700/70 max-w-4xl mx-auto select-none">
+      {/* Nord-Style Header & Program Bank */}
+      <div className="flex flex-wrap items-center justify-between gap-2 pb-3 mb-3 border-b border-zinc-800">
+        <div className="flex items-center gap-2">
+          <span className="px-2 py-0.5 rounded bg-red-600 text-white font-black text-xs tracking-widest">
+            STAGE 4
+          </span>
+          <span className="text-xs text-zinc-400">3-SECTION LIVE RACK</span>
+        </div>
+        <div className="flex flex-wrap gap-1">
+          {STAGE_PROGRAMS.map((p) => (
+            <button
+              key={p.name}
+              onClick={() => setProg(p)}
+              className={`px-2.5 py-1 rounded text-xs ${
+                prog.name === p.name
+                  ? 'bg-red-600 text-white font-bold'
+                  : 'bg-zinc-900 text-zinc-400 hover:bg-zinc-800'
+              }`}
+            >
+              {p.name}
+            </button>
+          ))}
+        </div>
+      </div>
+
+      {/* Section Tabs with Active LED Indicators */}
+      <div className="grid grid-cols-4 gap-1.5 mb-3">
+        {(
+          [
+            { id: 'piano', label: 'PIANO A/B', on: prog.pianoA.enabled || prog.pianoB.enabled },
+            { id: 'synth', label: 'SYNTH', on: prog.synth.enabled },
+            { id: 'organ', label: 'ORGAN', on: prog.organ.enabled },
+            { id: 'fx', label: 'FX ROUTING', on: prog.fx.reverbEnabled || prog.fx.delayEnabled },
+          ] as const
+        ).map((t) => (
+          <button
+            key={t.id}
+            onClick={() => setTab(t.id)}
+            className={`py-2 rounded-lg text-xs font-bold flex items-center justify-center gap-1.5 ${
+              tab === t.id ? 'bg-zinc-100 text-zinc-950' : 'bg-zinc-900 text-zinc-400'
+            }`}
+          >
+            <span className={`w-2 h-2 rounded-full ${t.on ? 'bg-red-500' : 'bg-zinc-600'}`} />
+            {t.label}
+          </button>
+        ))}
+      </div>
+
+      {/* TAB 1: DUAL-LAYER PIANO / EP */}
+      {tab === 'piano' && (
+        <div className="grid grid-cols-1 md:grid-cols-2 gap-3 mb-3">
+          {(['pianoA', 'pianoB'] as const).map((layerKey, idx) => {
+            const layer = prog[layerKey];
+            return (
+              <div key={layerKey} className="bg-zinc-900/70 p-3 rounded-lg border border-zinc-800 space-y-2">
+                <div className="flex justify-between items-center">
+                  <span className="text-xs font-bold text-red-400">LAYER {idx === 0 ? 'A' : 'B'}</span>
+                  <button
+                    onClick={() =>
+                      setProg((p) => ({ ...p, [layerKey]: { ...p[layerKey], enabled: !p[layerKey].enabled } }))
+                    }
+                    className={`px-2.5 py-0.5 rounded text-xs font-bold ${
+                      layer.enabled ? 'bg-red-600 text-white' : 'bg-zinc-800 text-zinc-500'
+                    }`}
+                  >
+                    {layer.enabled ? 'ON' : 'OFF'}
+                  </button>
+                </div>
+
+                <div className="flex gap-1">
+                  {(['grand', 'upright', 'rhodes', 'wurli', 'clav'] as PianoModel[]).map((m) => (
+                    <button
+                      key={m}
+                      onClick={() =>
+                        setProg((p) => ({ ...p, [layerKey]: { ...p[layerKey], model: m } }))
+                      }
+                      className={`flex-1 py-1 rounded text-[11px] uppercase ${
+                        layer.model === m ? 'bg-red-500/20 text-red-300 border border-red-500/50' : 'bg-zinc-950 text-zinc-500'
+                      }`}
+                    >
+                      {m}
+                    </button>
+                  ))}
+                </div>
+
+                <label className="block text-xs text-zinc-400">
+                  Volume ({Math.round(layer.volume * 100)}%)
+                  <input
+                    type="range" min={0} max={1} step={0.01} value={layer.volume}
+                    onChange={(e) =>
+                      setProg((p) => ({ ...p, [layerKey]: { ...p[layerKey], volume: Number(e.target.value) } }))
+                    }
+                    className="w-full accent-red-500"
+                  />
+                </label>
+
+                <label className="block text-xs text-zinc-400">
+                  Brightness ({Math.round(layer.brightness * 100)}%)
+                  <input
+                    type="range" min={0} max={1} step={0.01} value={layer.brightness}
+                    onChange={(e) =>
+                      setProg((p) => ({ ...p, [layerKey]: { ...p[layerKey], brightness: Number(e.target.value) } }))
+                    }
+                    className="w-full accent-red-500"
+                  />
+                </label>
+              </div>
+            );
+          })}
+        </div>
+      )}
+
+      {/* TAB 2: SYNTH LAYER */}
+      {tab === 'synth' && (
+        <div className="bg-zinc-900/70 p-3 rounded-lg border border-zinc-800 space-y-3 mb-3">
+          <div className="flex justify-between items-center">
+            <div className="flex gap-1">
+              {(['warmPad', 'strings', 'pluck', 'brass'] as SynthModel[]).map((m) => (
+                <button
+                  key={m}
+                  onClick={() => setProg((p) => ({ ...p, synth: { ...p.synth, model: m } }))}
+                  className={`px-2.5 py-1 rounded text-xs uppercase ${
+                    prog.synth.model === m ? 'bg-red-600 text-white font-bold' : 'bg-zinc-950 text-zinc-400'
+                  }`}
+                >
+                  {m}
+                </button>
+              ))}
+            </div>
+            <button
+              onClick={() => setProg((p) => ({ ...p, synth: { ...p.synth, enabled: !p.synth.enabled } }))}
+              className={`px-3 py-1 rounded text-xs font-bold ${
+                prog.synth.enabled ? 'bg-red-600 text-white' : 'bg-zinc-800 text-zinc-500'
+              }`}
+            >
+              {prog.synth.enabled ? 'SYNTH ON' : 'SYNTH OFF'}
+            </button>
+          </div>
+
+          <div className="grid grid-cols-2 gap-3 text-xs text-zinc-400">
+            <label>
+              Volume ({Math.round(prog.synth.volume * 100)}%)
+              <input
+                type="range" min={0} max={1} step={0.01} value={prog.synth.volume}
+                onChange={(e) => setProg((p) => ({ ...p, synth: { ...p.synth, volume: Number(e.target.value) } }))}
+                className="w-full accent-red-500"
+              />
+            </label>
+            <label>
+              Cutoff ({Math.round(prog.synth.cutoff)} Hz)
+              <input
+                type="range" min={250} max={10000} step={20} value={prog.synth.cutoff}
+                onChange={(e) => setProg((p) => ({ ...p, synth: { ...p.synth, cutoff: Number(e.target.value) } }))}
+                className="w-full accent-red-500"
+              />
+            </label>
+            <label>
+              Attack ({prog.synth.attack.toFixed(2)}s)
+              <input
+                type="range" min={0.005} max={2} step={0.01} value={prog.synth.attack}
+                onChange={(e) => setProg((p) => ({ ...p, synth: { ...p.synth, attack: Number(e.target.value) } }))}
+                className="w-full accent-red-500"
+              />
+            </label>
+            <label>
+              Release ({prog.synth.release.toFixed(2)}s)
+              <input
+                type="range" min={0.05} max={3} step={0.02} value={prog.synth.release}
+                onChange={(e) => setProg((p) => ({ ...p, synth: { ...p.synth, release: Number(e.target.value) } }))}
+                className="w-full accent-red-500"
+              />
+            </label>
+          </div>
+        </div>
+      )}
+
+      {/* TAB 3: TONEWHEEL ORGAN + ROTARY SPEAKER */}
+      {tab === 'organ' && (
+        <div className="bg-zinc-900/70 p-3 rounded-lg border border-zinc-800 space-y-3 mb-3">
+          <div className="flex flex-wrap justify-between items-center gap-2">
+            <div className="flex items-center gap-1.5 text-xs">
+              <span className="text-zinc-400">ROTARY:</span>
+              {(['slow', 'fast', 'stop'] as RotarySpeed[]).map((spd) => (
+                <button
+                  key={spd}
+                  onClick={() => setProg((p) => ({ ...p, organ: { ...p.organ, rotarySpeed: spd } }))}
+                  className={`px-2.5 py-1 rounded uppercase ${
+                    prog.organ.rotarySpeed === spd ? 'bg-amber-500 text-zinc-950 font-bold' : 'bg-zinc-950 text-zinc-400'
+                  }`}
+                >
+                  {spd}
+                </button>
+              ))}
+            </div>
+            <button
+              onClick={() => setProg((p) => ({ ...p, organ: { ...p.organ, enabled: !p.organ.enabled } }))}
+              className={`px-3 py-1 rounded text-xs font-bold ${
+                prog.organ.enabled ? 'bg-red-600 text-white' : 'bg-zinc-800 text-zinc-500'
+              }`}
+            >
+              {prog.organ.enabled ? 'ORGAN ON' : 'ORGAN OFF'}
+            </button>
+          </div>
+
+          {/* 9 Digital Drawbars */}
+          <div className="grid grid-cols-9 gap-1.5">
+            {prog.organ.drawbars.map((val, idx) => (
+              <div key={idx} className="flex flex-col items-center bg-zinc-950 p-1.5 rounded border border-zinc-800">
+                <span className="text-[10px] text-amber-400 font-mono mb-1">{val}</span>
+                <input
+                  type="range"
+                  min={0}
+                  max={8}
+                  step={1}
+                  value={val}
+                  onChange={(e) => {
+                    const next = [...prog.organ.drawbars];
+                    next[idx] = Number(e.target.value);
+                    setProg((p) => ({ ...p, organ: { ...p.organ, drawbars: next } }));
+                  }}
+                  className="w-full accent-amber-400"
+                />
+              </div>
+            ))}
+          </div>
+
+          <div className="grid grid-cols-2 gap-3 text-xs text-zinc-400">
+            <label>
+              Organ Level ({Math.round(prog.organ.volume * 100)}%)
+              <input
+                type="range" min={0} max={1} step={0.01} value={prog.organ.volume}
+                onChange={(e) => setProg((p) => ({ ...p, organ: { ...p.organ, volume: Number(e.target.value) } }))}
+                className="w-full accent-amber-400"
+              />
+            </label>
+            <label>
+              Rotary Drive ({Math.round(prog.organ.rotaryDrive * 100)}%)
+              <input
+                type="range" min={0} max={1} step={0.01} value={prog.organ.rotaryDrive}
+                onChange={(e) => setProg((p) => ({ ...p, organ: { ...p.organ, rotaryDrive: Number(e.target.value) } }))}
+                className="w-full accent-amber-400"
+              />
+            </label>
+          </div>
+        </div>
+      )}
+
+      {/* TAB 4: PER-LAYER FX ROUTING */}
+      {tab === 'fx' && (
+        <div className="grid grid-cols-1 md:grid-cols-3 gap-3 mb-3 text-xs">
+          {/* Delay */}
+          <div className="bg-zinc-900/70 p-3 rounded-lg border border-zinc-800 space-y-2">
+            <div className="flex justify-between">
+              <span className="font-bold text-red-400">DELAY</span>
+              <button
+                onClick={() => setProg((p) => ({ ...p, fx: { ...p.fx, delayEnabled: !p.fx.delayEnabled } }))}
+                className={`px-2 py-0.5 rounded ${prog.fx.delayEnabled ? 'bg-red-600 text-white' : 'bg-zinc-800'}`}
+              >
+                {prog.fx.delayEnabled ? 'ON' : 'OFF'}
+              </button>
+            </div>
+            <select
+              value={prog.fx.delayTarget}
+              onChange={(e) => setProg((p) => ({ ...p, fx: { ...p.fx, delayTarget: e.target.value as FxTarget } }))}
+              className="w-full bg-zinc-950 border border-zinc-700 rounded p-1 text-xs uppercase"
+            >
+              <option value="master">Route: Master</option>
+              <option value="piano">Route: Piano Only</option>
+              <option value="synth">Route: Synth Only</option>
+              <option value="organ">Route: Organ Only</option>
+            </select>
+            <label className="block text-zinc-400">
+              Mix ({Math.round(prog.fx.delayMix * 100)}%)
+              <input
+                type="range" min={0} max={0.8} step={0.01} value={prog.fx.delayMix}
+                onChange={(e) => setProg((p) => ({ ...p, fx: { ...p.fx, delayMix: Number(e.target.value) } }))}
+                className="w-full accent-red-500"
+              />
+            </label>
+          </div>
+
+          {/* Reverb */}
+          <div className="bg-zinc-900/70 p-3 rounded-lg border border-zinc-800 space-y-2">
+            <div className="flex justify-between">
+              <span className="font-bold text-red-400">REVERB</span>
+              <button
+                onClick={() => setProg((p) => ({ ...p, fx: { ...p.fx, reverbEnabled: !p.fx.reverbEnabled } }))}
+                className={`px-2 py-0.5 rounded ${prog.fx.reverbEnabled ? 'bg-red-600 text-white' : 'bg-zinc-800'}`}
+              >
+                {prog.fx.reverbEnabled ? 'ON' : 'OFF'}
+              </button>
+            </div>
+            <select
+              value={prog.fx.reverbTarget}
+              onChange={(e) => setProg((p) => ({ ...p, fx: { ...p.fx, reverbTarget: e.target.value as FxTarget } }))}
+              className="w-full bg-zinc-950 border border-zinc-700 rounded p-1 text-xs uppercase"
+            >
+              <option value="master">Route: Master</option>
+              <option value="piano">Route: Piano Only</option>
+              <option value="synth">Route: Synth Only</option>
+              <option value="organ">Route: Organ Only</option>
+            </select>
+            <label className="block text-zinc-400">
+              Mix ({Math.round(prog.fx.reverbMix * 100)}%)
+              <input
+                type="range" min={0} max={0.85} step={0.01} value={prog.fx.reverbMix}
+                onChange={(e) => setProg((p) => ({ ...p, fx: { ...p.fx, reverbMix: Number(e.target.value) } }))}
+                className="w-full accent-red-500"
+              />
+            </label>
+          </div>
+
+          {/* Compressor */}
+          <div className="bg-zinc-900/70 p-3 rounded-lg border border-zinc-800 space-y-2">
+            <div className="flex justify-between">
+              <span className="font-bold text-red-400">COMP</span>
+              <button
+                onClick={() => setProg((p) => ({ ...p, fx: { ...p.fx, compEnabled: !p.fx.compEnabled } }))}
+                className={`px-2 py-0.5 rounded ${prog.fx.compEnabled ? 'bg-red-600 text-white' : 'bg-zinc-800'}`}
+              >
+                {prog.fx.compEnabled ? 'ON' : 'OFF'}
+              </button>
+            </div>
+            <label className="block text-zinc-400 pt-2">
+              Amount ({Math.round(prog.fx.compAmount * 100)}%)
+              <input
+                type="range" min={0} max={1} step={0.01} value={prog.fx.compAmount}
+                onChange={(e) => setProg((p) => ({ ...p, fx: { ...p.fx, compAmount: Number(e.target.value) } }))}
+                className="w-full accent-red-500"
+              />
+            </label>
+          </div>
+        </div>
+      )}
+
+      {/* Playable Stage Chord Pads */}
+      <div className="grid grid-cols-4 gap-2">
+        {STAGE_CHORDS.map((c) => (
+          <button
+            key={c.label}
+            onPointerDown={() => c.notes.forEach((n) => engineRef.current?.noteOn(n, 0.85))}
+            onPointerUp={() => c.notes.forEach((n) => engineRef.current?.noteOff(n))}
+            onPointerLeave={() => c.notes.forEach((n) => engineRef.current?.noteOff(n))}
+            className="py-3.5 rounded-lg bg-zinc-900 hover:bg-zinc-800 active:bg-red-600/30 border border-zinc-700 font-bold text-sm"
+          >
+            {c.label}
+          </button>
+        ))}
+      </div>
+    </div>
+  );
+};
+
+Wiring It Into MPC_DIY
+Mount <StageRackPanel audioCtx="{yourExistingAudioContext}"/> as a new tab in src/App.tsx. To play it live from your Akai MPK Mini IV, forward Web MIDI 0x90/0x80 messages to engineRef.current?.noteOn(note, velocity / 127) and noteOff(note)—and map one of your MPK pads or CC buttons to toggle organ.rotarySpeed between 'slow' and 'fast' for instant live Leslie swells.
