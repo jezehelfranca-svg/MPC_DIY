@@ -66,7 +66,7 @@ async function run(job:Job) {
     job.percent=-1;job.label=err instanceof Error?err.message:'Could not rebuild song.';
   } finally {
     job.expires=Date.now()+ttl;
-    for (const name of ['source','voice.raw']) await rm(join(job.dir,name),{force:true}).catch(()=>{});
+    for (const name of ['source','voice.raw','reference.raw']) await rm(join(job.dir,name),{force:true}).catch(()=>{});
   }
 }
 
@@ -87,9 +87,11 @@ export function installRebuild(app:express.Express){
   api.post('/',express.raw({type:'application/octet-stream',limit:'200mb'}),async(req,res)=>{
     if(!Buffer.isBuffer(req.body)||!req.body.length){res.status(400).json({error:'Choose an audio file.'});return;}
     const {title,mode,drums,tempo,blend}=req.query;
+    const reconstruction=req.query.reconstruction??'reimagine';
     const scoring=req.query.scoring??'none';
     const fm1=req.query.fm1??'off';
-    if(typeof scoring!=='string'||!['none',...Object.keys(dx7Sections),...Object.keys(ensembles)].includes(scoring)
+    if((reconstruction!=='faithful' && reconstruction!=='enhanced' && reconstruction!=='reimagine')
+      ||typeof scoring!=='string'||!['none',...Object.keys(dx7Sections),...Object.keys(ensembles)].includes(scoring)
       ||typeof fm1!=='string'||!(fm1==='off'||Object.hasOwn(fm1Roles,fm1))
       ||typeof title!=='string'||!title.trim()||typeof mode!=='string'||!['drift','swarm','walk','chop'].includes(mode)
       ||typeof blend!=='string'||!/^\d{1,3}$/.test(blend)||Number(blend)>100||
@@ -99,7 +101,7 @@ export function installRebuild(app:express.Express){
     if([...jobs.values()].some(j=>j.child||j.percent>=0&&j.percent<100)||jobs.size>=4){
       res.status(409).json({error:'A rebuild is active or the local queue is full. Finish or clear an earlier song.'});return;
     }
-    const options:RebuildOptions={title:title.trim().slice(0,72),mode:mode as RebuildOptions['mode'],drums:drums==='true',
+    const options:RebuildOptions={reconstruction,title:title.trim().slice(0,72),mode:mode as RebuildOptions['mode'],drums:drums==='true',
       tempo:tempo?Number(tempo):null,blend:Number(blend),scoring:scoring as Scoring,fm1:fm1 as Fm1Role};
     const id=randomUUID();
     const job:Job={id,dir:'',options,percent:2,label:'Preparing audio',expires:Date.now()+ttl};

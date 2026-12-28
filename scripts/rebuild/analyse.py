@@ -255,7 +255,7 @@ def harmony_map(y, bpm, phase, spec, vocal, bass_spec=None):
 def drum_hits(x):
     if x is None or np.max(abs(x)) < .003:
         return []
-    y = x.mean(0)[::2]
+    y = x[::2]
     hits = []
     for midi, bounds, gap, threshold in [(36,[36,110],.19,.24),(38,[165,2400],.17,.34),(42,[5500,9900],.1,.19)]:
         f = signal.sosfilt(signal.butter(2,bounds,btype='bandpass',fs=SR//2,output='sos'), y)
@@ -271,6 +271,36 @@ def drum_hits(x):
     return sorted(hits)
 
 
+def analyse_backing(folder, config, voice, backing, source_level, bass=None, drums=None):
+    """Write the render inputs from stereo vocals and mono instrumental buses."""
+    if not np.isfinite(voice).all():
+        raise ValueError('Vocal isolation failed. Try a different recording.')
+    voice.T.astype('<f4').tofile(folder/'voice.raw')
+    progress(49,'Measuring tempo and chord changes')
+    if np.std(backing) < max(.01*source_level, 1e-8):
+        raise ValueError('Too little backing audio to estimate the harmony.')
+    y = signal.resample_poly(backing, 1, 4)
+    bpm, phase, confident = pulse(y, config.get('tempo'))
+    clean = backing - drums if drums is not None else backing
+    bass_spec = harmonic_frames(signal.resample_poly(bass,1,4)) if bass is not None else None
+    spec = harmonic_frames(signal.resample_poly(clean,1,4))
+    sung = harmonic_frames(signal.resample_poly(voice.mean(0),1,4))
+    events = harmony_map(y,bpm,phase,spec,sung,bass_spec)
+    result = dict(bpm=bpm, frames=len(backing), confident=confident, chords=events,
+                  weakVoice=bool(np.std(voice)<.03*source_level), hits=drum_hits(drums))
+    if config.get('reconstruction') in ('faithful', 'enhanced'):
+        if __package__:
+            from .transcribe import transcribe
+        else:
+            from transcribe import transcribe
+        progress(52, 'Tracing bass and instrumental lead notes')
+        result['transcription'] = transcribe(clean, bass)
+        if config['reconstruction'] == 'enhanced':
+            backing.astype('<f4', copy=False).tofile(folder/'reference.raw')
+    (folder/'analysis.json').write_text(json.dumps(result,allow_nan=False),encoding='utf8')
+    progress(54,'Harmony mapped')
+
+
 def main():
     folder = Path(sys.argv[1])
     config = json.loads((folder/'options.json').read_text(encoding='utf8'))
@@ -278,24 +308,12 @@ def main():
     x = decode(folder/'source')
     stems = isolate(x, config['drums'])
     voice = stems.pop('vocals')
-    if not np.isfinite(voice).all():
-        raise ValueError('Vocal isolation failed. Try a different recording.')
-    voice.T.astype('<f4').tofile(folder/'voice.raw')
-    progress(49,'Measuring tempo and chord changes')
     backing = (x-voice).mean(0)
-    if np.std(backing) < .01*np.std(x):
-        raise ValueError('Too little backing audio to estimate the harmony.')
-    y = signal.resample_poly(backing, 1, 4)
-    bpm, phase, confident = pulse(y, config.get('tempo'))
-    clean = backing - stems['drums'].mean(0) if 'drums' in stems else backing
-    bass_spec = harmonic_frames(signal.resample_poly(stems['bass'].mean(0),1,4)) if 'bass' in stems else None
-    spec = harmonic_frames(signal.resample_poly(clean,1,4))
-    sung = harmonic_frames(signal.resample_poly(voice.mean(0),1,4))
-    events = harmony_map(y,bpm,phase,spec,sung,bass_spec)
-    result = dict(bpm=bpm, frames=x.shape[1], confident=confident, chords=events,
-                  weakVoice=bool(np.std(voice)<.03*np.std(x)), hits=drum_hits(stems.get('drums')))
-    (folder/'analysis.json').write_text(json.dumps(result,allow_nan=False),encoding='utf8')
-    progress(54,'Harmony mapped')
+    source_level = np.std(x)
+    del x
+    bass = stems.pop('bass').mean(0) if 'bass' in stems else None
+    drums = stems.pop('drums').mean(0) if 'drums' in stems else None
+    analyse_backing(folder, config, voice, backing, source_level, bass, drums)
 
 
 if __name__ == '__main__':

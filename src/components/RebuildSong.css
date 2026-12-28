@@ -46,3 +46,7 @@
   .song-rebuild fieldset {gap:10px}
   .song-panel {gap:9px;padding:12px}
 }
+.song-approach {display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:5px}
+.song-approach button {padding:10px 2px}
+.song-approach button[aria-pressed=true] {border-color:#5de9bf;background:#10332f;color:#74f4d2}
+.song-analysis {padding:9px 12px;border-left:2px solid #5de9bf;background:#102729;border-radius:4px}

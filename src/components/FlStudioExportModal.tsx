@@ -1,12 +1,14 @@
 import React, { useMemo, useState } from 'react';
 import { CheckCircle2, Download, FileAudio, FileCode2, FileText, Layers, X } from 'lucide-react';
 import {
+  audibleTracksFor,
   buildFlStudioManifest,
   buildFullSongMidiExport,
   computeAlignedStemTiming,
   FL_EXPORT_SAMPLE_RATE,
   renderAlignedWavStems,
 } from '../engine/export/flStudioExport';
+import { mpcAudio } from '../engine/audioEngine';
 import { downloadMidi } from '../engine/harmony/midiFile';
 import type { TimelineSession } from '../engine/timeline';
 import type { AutomationLane } from '../engine/automation';
@@ -150,6 +152,7 @@ export const FlStudioExportModal: React.FC<FlStudioExportModalProps> = ({
         automationLanes,
         masterVolume,
         patch,
+        getAudioAssetBuffer: id => mpcAudio.getTimelineAudioBuffer(id) ?? mpcAudio.exportTimelineAudioData(id),
         onProgress: (label, done, total) => setStemProgress(`${label} (${done}/${total})`),
       });
       setLastRenderedFrameCount(timing.totalFrames);
@@ -311,7 +314,7 @@ export const FlStudioExportModal: React.FC<FlStudioExportModalProps> = ({
                     <span>{renderingStems ? 'Rendering Stems…' : 'Aligned WAV Stems'}</span>
                   </div>
                   <span className="text-[11px] text-[#95a3bd]">
-                    {activeSession.tracks.filter((t) => !t.muted).length} tracks + Stereo Mix · identical frame length
+                    {audibleTracksFor(activeSession).length} tracks + Stereo Mix · identical frame length
                   </span>
                 </button>
 

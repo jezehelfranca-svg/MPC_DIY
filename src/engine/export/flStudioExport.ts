@@ -38,12 +38,21 @@ import { evaluateAutomationAtTick, type AutomationLane } from '../automation';
 import type { PerformFxValues } from '../performFx';
 import type { PadConfig } from '../sequencerLogic';
 import type { SynthPatch } from '../patchDesigner';
-import { encodeStereoPcmToWav } from '../wavExporter';
+import { encodeStereoPcmToWav, planTimelineTrackBounce } from '../wavExporter';
 import { playNote } from '../harmony/instruments';
 import type { DrumInstrumentId, InstrumentId } from '../harmony/types';
 
 export const FL_EXPORT_SAMPLE_RATE = 44100;
 export const FL_EXPORT_DEFAULT_TAIL_SEC = 1.25;
+
+export function audibleTracksFor(session: TimelineSession) {
+  const anySolo = session.tracks.some(track => track.solo);
+  return session.tracks.filter(track => !track.muted && (!anySolo || track.solo));
+}
+
+function isAudioTrack(track: TimelineTrack) {
+  return track.kind === 'audio' || track.instrument === 'audio';
+}
 
 export interface FullSongMidiExportResult {
   spec: MidiFileSpec;
@@ -110,35 +119,33 @@ export function buildFullSongMidiExport(params: {
 }): FullSongMidiExportResult {
   const { session, projectName, sourceLabel } = params;
   const ppq = TICKS_PER_QUARTER; // 480
-  const anySolo = session.tracks.some((t) => t.solo);
-
   const tracks: MidiTrackSpec[] = [];
   let totalNotes = 0;
 
-  for (const track of session.tracks) {
-    const audible = !track.muted && (!anySolo || track.solo);
+  // Even an empty MIDI track emits a program change. Audio tracks and
+  // muted alternate parts must not override an active instrument on import.
+  for (const track of audibleTracksFor(session)) {
+    if (isAudioTrack(track)) continue;
     const trackClips = session.clips.filter((c) => c.trackId === track.id && !c.muted);
     const notes: MidiTrackSpec['notes'] = [];
     const controllers: MidiControllerSpec[] = [];
     const pitchBends: MidiPitchBendSpec[] = [];
 
-    if (audible) {
-      for (const clip of trackClips) {
-        for (const n of expandClipNotesToGlobal(clip)) {
-          notes.push({
-            midi: n.midi,
-            time: n.startTick / ppq,
-            duration: n.durationTicks / ppq,
-            velocity: n.velocity,
-          });
-        }
-        for (const cc of clip.controllers ?? []) {
-          const absTick = clip.startTick + cc.tick;
-          if (cc.kind === 'cc' && typeof cc.controller === 'number') {
-            controllers.push({ tick: absTick, controller: cc.controller, value: cc.value });
-          } else if (cc.kind === 'pitchBend') {
-            pitchBends.push({ tick: absTick, value: cc.value });
-          }
+    for (const clip of trackClips) {
+      for (const n of expandClipNotesToGlobal(clip)) {
+        notes.push({
+          midi: n.midi,
+          time: n.startTick / ppq,
+          duration: n.durationTicks / ppq,
+          velocity: n.velocity,
+        });
+      }
+      for (const cc of clip.controllers ?? []) {
+        const absTick = clip.startTick + cc.tick;
+        if (cc.kind === 'cc' && typeof cc.controller === 'number') {
+          controllers.push({ tick: absTick, controller: cc.controller, value: cc.value });
+        } else if (cc.kind === 'pitchBend') {
+          pitchBends.push({ tick: absTick, value: cc.value });
         }
       }
     }
@@ -247,6 +254,8 @@ export function buildFlStudioManifest(params: {
       ? tsEvents.map((e) => `${formatTimeSignature(e)} @ Bar ${formatMeterPosition(e.tick, tsEvents).bar}`).join(' → ')
       : formatTimeSignature(tsEvents[0]);
 
+  const active = audibleTracksFor(session);
+  const midiCount = active.filter(t => !isAudioTrack(t)).length;
   const lines: string[] = [
     `MPC KEY STUDIO — FL STUDIO SESSION MANIFEST`,
     `============================================================`,
@@ -269,15 +278,16 @@ export function buildFlStudioManifest(params: {
   }
 
   lines.push(``);
-  lines.push(`TRACKS & MIDI ROUTING (${session.tracks.length} musical + 1 Conductor)`);
+  lines.push(`TRACKS & MIDI ROUTING (${midiCount} MIDI + 1 Conductor, ${active.length} audio stems)`);
   lines.push(`------------------------------------------------------------`);
   for (const t of session.tracks) {
     const clipCount = session.clips.filter((c) => c.trackId === t.id).length;
     const gainPct = Math.round(t.gain * 100);
     const panStr = t.pan === 0 ? 'C' : t.pan < 0 ? `L${Math.round(Math.abs(t.pan) * 100)}` : `R${Math.round(t.pan * 100)}`;
-    const status = [t.muted ? 'MUTED' : null, t.solo ? 'SOLO' : null].filter(Boolean).join(', ') || 'Active';
+    const status = [t.muted ? 'MUTED' : null, t.solo ? 'SOLO' : !t.muted && !active.includes(t) ? 'Excluded by solo' : null].filter(Boolean).join(', ') || 'Active';
+    const routing = isAudioTrack(t) ? 'Audio only' : `MIDI Ch ${String(t.midiChannel + 1).padEnd(2)} | Prog ${String(t.midiProgram).padEnd(3)}`;
     lines.push(
-      `  • ${t.name.padEnd(14)} | MIDI Ch ${String(t.midiChannel + 1).padEnd(2)} | Prog ${String(t.midiProgram).padEnd(3)} | Inst: ${String(t.instrument).padEnd(12)} | Gain ${gainPct}% Pan ${panStr} | Rev ${Math.round(t.reverbSend * 100)}% Dly ${Math.round(t.delaySend * 100)}% | ${clipCount} clips [${status}]`
+      `  • ${t.name.padEnd(14)} | ${routing} | Inst: ${String(t.instrument).padEnd(12)} | Gain ${gainPct}% Pan ${panStr} | Rev ${Math.round(t.reverbSend * 100)}% Dly ${Math.round(t.delaySend * 100)}% | ${clipCount} clips [${status}]`
     );
   }
 
@@ -302,7 +312,7 @@ export function buildFlStudioManifest(params: {
   lines.push(`FL STUDIO IMPORT & RECREATION NOTES`);
   lines.push(`------------------------------------------------------------`);
   lines.push(`  1. Set FL Studio project tempo to ${session.bpm} BPM before importing.`);
-  lines.push(`  2. Drag the Type 1 .mid file onto the Channel Rack or Playlist to import all ${session.tracks.length} tracks and ${session.sectionMarkers.length} section markers.`);
+  lines.push(`  2. Drag the Type 1 .mid file onto the Channel Rack or Playlist to import ${midiCount} MIDI tracks and ${session.sectionMarkers.length} section markers.`);
   lines.push(`  3. Drag all WAV stems onto Playlist bar 1 — every stem shares identical frame length (${timing.totalFrames} samples) for zero-drift phase alignment.`);
   lines.push(`  4. Recreate custom MPC Synth/Sampler timbres in FL Studio using FLEX, Sytrus, or FPC on the MIDI tracks above if replacing stems with native instruments.`);
 
@@ -332,9 +342,11 @@ export async function renderAlignedWavStems(params: {
   masterVolume: number;
   patch: SynthPatch;
   findPadById?: (padId: string) => PadConfig;
+  /** Loaded timeline audio or pending PCM when export precedes the first playback. */
+  getAudioAssetBuffer?: (id: string) => AudioBuffer | { sampleRate: number; channels: Float32Array[] } | null;
   onProgress?: (label: string, completed: number, total: number) => void;
 }): Promise<{ stems: RenderedStemItem[]; timing: AlignedStemTiming }> {
-  if (typeof window === 'undefined' || typeof OfflineAudioContext === 'undefined') {
+  if (typeof OfflineAudioContext === 'undefined') {
     throw new Error('Offline audio rendering is not supported in this browser.');
   }
 
@@ -347,8 +359,7 @@ export async function renderAlignedWavStems(params: {
     session.tempoMap
   );
   const slug = (projectName || 'mpc-session').toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '') || 'mpc-session';
-  const anySolo = session.tracks.some((t) => t.solo);
-  const audibleTracks = session.tracks.filter((t) => !t.muted && (!anySolo || t.solo));
+  const audibleTracks = audibleTracksFor(session);
 
   // Helper to render one or more tracks into an identical-length OfflineAudioContext
   const renderTrackGroup = async (
@@ -358,6 +369,7 @@ export async function renderAlignedWavStems(params: {
     stemSlug: string
   ): Promise<RenderedStemItem> => {
     const ctx = new OfflineAudioContext(2, timing.totalFrames, timing.sampleRate);
+    const buffers = new Map<string, AudioBuffer>();
     const masterGain = ctx.createGain();
     masterGain.gain.value = Math.max(0.05, Math.min(1.2, masterVolume));
     masterGain.connect(ctx.destination);
@@ -378,7 +390,7 @@ export async function renderAlignedWavStems(params: {
         const initVal = evaluateAutomationAtTick(gainLane, 0, track.gain);
         trackGain.gain.setValueAtTime(initVal, 0);
         for (const pt of gainLane.points) {
-          const tSec = ticksToSeconds(pt.tick, session.bpm);
+          const tSec = ticksToSecondsWithTempoMap(pt.tick, session.bpm, session.tempoMap);
           trackGain.gain.linearRampToValueAtTime(pt.value, tSec);
         }
       } else {
@@ -401,7 +413,41 @@ export async function renderAlignedWavStems(params: {
         sendGain.connect(delayNode);
       }
 
-      if (track.kind === 'audio' || track.instrument === 'audio') continue;
+      if (track.kind === 'audio' || track.instrument === 'audio') {
+        // Use the same takes, trims, comp regions and loop timing as a timeline bounce.
+        for (const slice of planTimelineTrackBounce(session, track.id).audioSlices) {
+          let buffer = buffers.get(slice.audioAssetId);
+          if (!buffer) {
+            const asset = params.getAudioAssetBuffer?.(slice.audioAssetId);
+            if (!asset) throw new Error(`Missing audio for ${track.name}. Reload the project before exporting.`);
+            if ('channels' in asset) {
+              buffer = ctx.createBuffer(asset.channels.length, asset.channels[0].length, asset.sampleRate);
+              asset.channels.forEach((samples, i) => buffer!.getChannelData(i).set(samples));
+            } else {
+              buffer = asset;
+            }
+            buffers.set(slice.audioAssetId, buffer);
+          }
+          const start = slice.startSec;
+          const duration = Math.min(slice.durationSec, timing.musicalDurationSec - start,
+            (buffer.duration - slice.offsetSec) / slice.playbackRate);
+          if (duration <= 0) continue;
+          const src = ctx.createBufferSource();
+          src.buffer = buffer;
+          src.playbackRate.value = slice.playbackRate;
+          const envelope = ctx.createGain();
+          const inSec = Math.min(slice.fadeInSec, duration * .45);
+          const outSec = Math.min(slice.fadeOutSec, duration * .45);
+          envelope.gain.setValueAtTime(0, start);
+          envelope.gain.linearRampToValueAtTime(slice.gain, start + inSec);
+          envelope.gain.setValueAtTime(slice.gain, start + duration - outSec);
+          envelope.gain.linearRampToValueAtTime(0, start + duration);
+          src.connect(envelope).connect(trackGain);
+          src.start(start, slice.offsetSec);
+          src.stop(start + duration);
+        }
+        continue;
+      }
       const trackClips = session.clips.filter((c) => c.trackId === track.id && !c.muted);
       const isDrum = track.kind === 'drums' || track.kind === 'pads' || track.midiChannel === 9;
       const drumInst: DrumInstrumentId =
