@@ -2,6 +2,8 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import type { PadSourceOption as ArrangerPadSource } from './hooks/useArranger';
 import { ChevronDown, Volume2 } from 'lucide-react';
 import { TransportBar } from './components/TransportBar';
+import { OrbitScreen } from './components/OrbitScreen';
+import { makeOrbit, type OrbitPatch } from './engine/orbit/pattern';
 import { RebuildSong } from './components/RebuildSong';
 import { MobileBottomDock } from './components/MobileBottomDock';
 import { MpcPadMatrix, type PadPerformMode } from './components/MpcPadMatrix';
@@ -561,9 +563,9 @@ function isTextEntryTarget(el: Element | null): boolean {
   return false;
 }
 
-type ActiveScreen = 'sampler' | 'chop' | 'sequencer' | 'pianoroll' | 'synth' | 'torus' | 'mixer' | 'harmony' | 'loops' | 'crte' | 'polyseq' | 'fm1';
+type ActiveScreen = 'sampler' | 'chop' | 'sequencer' | 'pianoroll' | 'synth' | 'torus' | 'mixer' | 'harmony' | 'loops' | 'crte' | 'polyseq' | 'fm1' | 'orbit';
 
-/** Alt+1..9, in tab order. */
+/** Keep existing keyboard shortcuts stable as views are added. */
 const SCREEN_HOTKEY_ORDER: readonly ActiveScreen[] = [
   'sampler',
   'chop',
@@ -714,7 +716,11 @@ export default function App() {
   const [studioOpened, setStudioOpened] = useState(false);
   const [showStudioPads, setShowStudioPads] = useState(false);
   const [showRebuild, setShowRebuild] = useState(false);
-  const wideStudio = musicView !== null && !showStudioPads;
+  const wideStudio = activeScreen === 'orbit' || (musicView !== null && !showStudioPads);
+  const stopOrbit = useRef<(() => void) | null>(null);
+  const [orbitPatch, setOrbitPatch] = useState<OrbitPatch>(() => makeOrbit());
+  const orbitPatchRef = useRef(orbitPatch);
+  orbitPatchRef.current = orbitPatch;
   const stopStudio = useRef<(() => void) | null>(null);
   useEffect(() => {
     if (musicView) setStudioOpened(true);
@@ -1660,6 +1666,7 @@ export default function App() {
       else delete nextChains.pad;
       pluginChainsRef.current = nextChains;
       setPluginChains(nextChains);
+      setOrbitPatch(project.orbitPatch ?? makeOrbit());
       setPolyBank(project.polyBank ?? createBank(createPattern({ name: 'Poly pattern', lanes: [] })));
       instrumentPluginStatesRef.current = { ...(project.instrumentPluginStates ?? {}) };
 
@@ -4054,6 +4061,7 @@ export default function App() {
   }, [commitHistory, notify]);
 
   const stopSequencer = useCallback(() => {
+    stopOrbit.current?.();
     finalizeActiveTakeCapture();
     flowClockRef.current = null;
     if (isOverdubRecordingRef.current) handleToggleOverdubRecord();
@@ -5882,6 +5890,7 @@ export default function App() {
       submixMix: { ...submixMixRef.current },
       padFxScope: padFxScopeRef.current,
       polyBank: polyBankRef.current,
+      orbitPatch: orbitPatchRef.current,
       ...(Object.keys(pluginChainsRef.current).length > 0 ? { pluginChains: { ...pluginChainsRef.current } } : {}),
       ...(Object.keys(instrumentPluginStatesRef.current).length > 0
         ? { instrumentPluginStates: { ...instrumentPluginStatesRef.current } }
@@ -6263,6 +6272,7 @@ export default function App() {
     }, AUTOSAVE_DEBOUNCE_MS);
   }, [
     buildProjectState,
+    orbitPatch,
     polyBank,
     restoreState,
     projectName,
@@ -7455,11 +7465,11 @@ export default function App() {
     [circleLooper.circles, findPadById, handleUpdatePad, notify, setLiveLoopPadState]
   );
 
-  const handleBounceCrteToPad = useCallback(
-    (buffer: AudioBuffer, bars: number, label: string, padId: string, sourceBpm: number) => {
+  const handleBounceTextureToPad = useCallback(
+    (buffer: AudioBuffer, bars: number, label: string, padId: string, sourceBpm: number, engine = 'CRTE') => {
       const target = findPadById(padId);
       if (!target) {
-        notify('Select a pad first to receive the bounced CRTE texture.', 'info');
+        notify(`Select a pad first to receive the bounced ${engine} texture.`, 'info');
         return;
       }
       if (mpcAudio.isPadLooping(padId)) {
@@ -7469,7 +7479,7 @@ export default function App() {
       mpcAudio.setPadBuffer(padId, buffer);
       handleUpdatePad(padId, {
         name: label,
-        shortLabel: `CRTE ${bars}B`,
+        shortLabel: `${engine} ${bars}B`,
         recipeId: 'custom',
         triggerMode: 'loop',
         hasCustomSample: true,
@@ -7486,7 +7496,7 @@ export default function App() {
       });
       setBufferRevision((r) => r + 1);
       setProjectAudioRev((r) => r + 1);
-      notify(`Bounced ${bars}-bar CRTE texture to pad ${padId}.`, 'success');
+      notify(`Bounced ${bars}-bar ${engine} texture to pad ${padId}.`, 'success');
     },
     [findPadById, handleUpdatePad, notify, setLiveLoopPadState]
   );
@@ -8484,7 +8494,7 @@ export default function App() {
       // Space belongs to a focused form control (checkbox/radio/range/select/...): let it act natively
       if (e.code === 'Space') {
         const target = (e.target instanceof HTMLElement ? e.target : document.activeElement) as HTMLElement | null;
-        if (target?.closest('button') && ['harmony', 'crte'].includes(activeScreenRef.current)) return;
+        if (target?.closest('button') && ['harmony', 'crte', 'orbit'].includes(activeScreenRef.current)) return;
         if (
           target &&
           (target.tagName === 'INPUT' ||
@@ -9069,6 +9079,7 @@ export default function App() {
     { id: 'sequencer', label: 'Sequencer' },
     { id: 'pianoroll', label: 'Piano Roll' },
     { id: 'synth', label: 'Synth & AI' },
+    { id: 'orbit', label: 'Orbit Pluck' },
     { id: 'torus', label: 'Torus Matrix' },
     { id: 'mixer', label: 'Mixer' },
     { id: 'harmony', label: 'Harmony Lab' },
@@ -9577,7 +9588,7 @@ export default function App() {
                     bpm,
                     targetPadLabel: selectedPadId,
                     samplerPads: Object.values(padBanks).flat().map((p) => ({ id: p.id, name: p.name })),
-                    onBounceToPad: handleBounceCrteToPad,
+                    onBounceToPad: handleBounceTextureToPad,
                   }}
                   onNotify={notify}
                   ensureAudioReady={ensureAudioReady}
@@ -10156,6 +10167,21 @@ export default function App() {
                 onArpOctavesChange={setArpOctaves}
                 onAuditionChord={handleAuditionChord}
                 onNotify={notify}
+              />
+            )}
+
+            {activeScreen === 'orbit' && (
+              <OrbitScreen
+                key={projectGenerationRef.current}
+                patch={orbitPatch}
+                onChange={setOrbitPatch}
+                bpm={bpm}
+                stopRef={stopOrbit}
+                getBus={() => ensureAudioReady() ? mpcAudio.getSynthInput() : null}
+                selectedPad={selectedPadId}
+                pads={Object.values(padBanks).flat().map(({ id, name }) => ({ id, name }))}
+                onBounce={(...args) => handleBounceTextureToPad(...args, 'Orbit')}
+                notify={notify}
               />
             )}
 

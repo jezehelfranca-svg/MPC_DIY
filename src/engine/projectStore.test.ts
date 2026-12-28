@@ -1,3 +1,4 @@
+import { makeOrbit } from './orbit/pattern';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
@@ -1089,3 +1090,13 @@ test('PR 3: WAM instrument plugin IDs, Piano Roll WAM target, and instrumentPlug
   assert.ok(fallback.warnings.some((w) => w.includes('pianoRollInstrumentId')));
 });
 
+
+test('Orbit patch round-trips with the project and remains optional for older documents', () => {
+  const orbitPatch = makeOrbit('Glass tide');
+  orbitPatch.picks[0].speed = -1.5;
+  orbitPatch.curves[4].target = 'Pitch';
+  orbitPatch.strings[3].position = 0.1208;
+  const result = roundTrip(serializeProject(makeSnapshot({orbitPatch})));
+  assert.deepEqual(result.project.orbitPatch, orbitPatch);
+  assert.equal(roundTrip(serializeProject(makeSnapshot())).project.orbitPatch, undefined);
+});
