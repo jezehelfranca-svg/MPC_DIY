@@ -5,11 +5,18 @@ import type { TimelineTrack, TimelineClip, TimelineSession } from '../timeline/m
 
 export const fm1Roles={chords:'Warm chords',bass:'Bass doubles',arp:'Broken chords'} as const;
 export type Fm1Role='off'|keyof typeof fm1Roles;
+export type Reconstruction = 'faithful' | 'enhanced' | 'reimagine';
+/** Absolute seconds on the recording clock. Velocity and confidence are normalized. */
+export type TranscribedNote = {
+  time: number; end: number; midi: number; velocity: number; confidence: number;
+};
 export type RebuildOptions = {
+  reconstruction?: Reconstruction;
   fm1?: Fm1Role;
   title: string; tempo: number | null; drums: boolean; mode: PlayMode; blend: number; scoring: Scoring;
 };
 export type SongAnalysis = {
+  transcription?: {bass: TranscribedNote[]; lead: TranscribedNote[]};
   frames: number; bpm: number; confident: boolean; weakVoice: boolean;
   chords: { time: number; end: number; name: string; notes: number[]; bass: number; strength: number; singing?: boolean; melody?: number }[];
   hits: [number, number, number][];
@@ -20,7 +27,63 @@ export type SongPart = {
 };
 export const SONG_RATE = 44100;
 
-export function arrangeSong(data: SongAnalysis): SongPart[] {
+const isPitch = (m:number) => Number.isInteger(m) && m>=0 && m<=127;
+const normalized = (v:number) => Number.isFinite(v) && v>=0 && v<=1;
+
+/** Both lines are monophonic. Keep expressive offsets, even for enhanced takes. */
+function sourceLine(input:TranscribedNote[]|undefined, seconds:number, enhanced:boolean) {
+  if (!Array.isArray(input)) return [];
+  const events = input.filter(n=>n && isPitch(n.midi) && normalized(n.confidence)
+    && normalized(n.velocity) && n.velocity>0 && Number.isFinite(n.time) && n.time>=0
+    && Number.isFinite(n.end) && Math.min(seconds,n.end)-n.time>=.035)
+    .sort((a,b)=>a.time-b.time || b.confidence-a.confidence);
+  const line:TranscribedNote[] = [];
+  for (const note of events) {
+    const n = {...note, end:Math.min(seconds,note.end)};
+    if (enhanced) {
+      if (n.confidence<.5 && n.end-n.time<.1) continue;
+      // A gentle knee tames isolated peaks without raising the noise floor.
+      if (n.velocity>.75) n.velocity=.75+.6*(n.velocity-.75);
+    }
+    const prev = line.at(-1);
+    if (prev) {
+      if (n.midi===prev.midi && (n.time<prev.end ||
+          (enhanced && n.time-prev.end<=.025 && Math.min(n.confidence,prev.confidence)<.5))) {
+        prev.end=Math.max(prev.end,n.end);
+        continue;
+      }
+      if (n.time-prev.time<.035) {
+        if (n.confidence<=prev.confidence) continue;
+        line.pop();
+      } else prev.end=Math.min(prev.end,n.time);
+    }
+    line.push(n);
+  }
+  return line;
+}
+
+/** The timeline and MIDI writer round onset and duration independently at 480 PPQ.
+ * Release the previous note before a reattack, including fast repeated hats. */
+function releaseBeforeRetrigger(part:SongPart) {
+  const previous=new Map<number,NoteEvent>();
+  part.notes=part.notes.sort((a,b)=>a.time-b.time).filter(n=>{
+    const prev=previous.get(n.midi);
+    if (prev) {
+      const gap=Math.round(n.time*480)-Math.round(prev.time*480);
+      if (gap===0) {
+        prev.velocity=Math.max(prev.velocity,n.velocity);
+        return false;
+      }
+      if (Math.round(prev.duration*480)>gap) prev.duration=Math.min(n.time-prev.time,gap/480);
+    }
+    previous.set(n.midi,n);
+    return true;
+  });
+}
+
+export function arrangeSong(data: SongAnalysis, reconstruction:Reconstruction='reimagine'): SongPart[] {
+  if (!Number.isFinite(data.bpm) || data.bpm<40 || data.bpm>240 || !Number.isSafeInteger(data.frames) || data.frames<=0)
+    throw new RangeError('Invalid song tempo or frame count.');
   const beat = 60/data.bpm;
   const seconds = data.frames/SONG_RATE;
   const part = (id:string, name:string, kind:SongPart['kind'], instrument:InstrumentId,
@@ -31,28 +94,50 @@ export function arrangeSong(data: SongAnalysis): SongPart[] {
   const bass = part('bass','Sub bass','bass','subBass',2,33,.48,0);
   const drums = part('drums','Brush kit','drums','kitJazzBrush',9,0,1.05,0);
   const pad = part('pad','CRTE notes · alternate pad','chords','pad',3,48,.34,.08);
+  const source = reconstruction!=='reimagine';
   function add(p:SongPart, time:number, midi:number, length:number, velocity:number) {
     const duration = Math.min(length, seconds-time);
-    if (duration >= .035) p.notes.push({time:time/beat, duration:duration/beat, midi, velocity});
+    if (duration>=.035 && Number.isFinite(time) && time>=0 && isPitch(midi) && normalized(velocity) && velocity>0)
+      p.notes.push({time:time/beat, duration:duration/beat, midi, velocity});
   }
+  if (source) {
+    const enhanced = reconstruction==='enhanced';
+    for (const n of sourceLine(data.transcription?.bass,seconds,enhanced))
+      add(bass,n.time,n.midi,n.end-n.time,n.velocity);
+    for (const n of sourceLine(data.transcription?.lead,seconds,enhanced))
+      add(guitar,n.time,n.midi,n.end-n.time,n.velocity);
+    guitar.name='Detected lead · Nylon guitar';
+    bass.name=bass.notes.length?'Detected bass':'Chord bass · fallback';
+  }
+  // Fall back for a whole missing line only. A rest within a detected bass part stays empty.
+  const useChordBass = source && !bass.notes.length;
   // Common tones can sustain across multiple beats. Never bridge a detected rest.
   const spans: SongAnalysis['chords'] = [];
   for (const c of data.chords) {
-    if(!c.singing && c.melody!=null && !c.notes.includes(c.melody))
+    if (!c || !Number.isFinite(c.time) || c.time<0 || !Number.isFinite(c.end)
+        || c.end<=c.time || !normalized(c.strength) || !Array.isArray(c.notes)
+        || c.notes.length!==3 || !c.notes.every(isPitch) || new Set(c.notes).size!==3) continue;
+    if(!source && !c.singing && c.melody!=null && !c.notes.includes(c.melody))
       add(keys,c.time,c.melody,(c.end-c.time)*.92,.28+.32*c.strength);
     const prev = spans.at(-1);
-    if (prev && prev.name===c.name && Math.abs(prev.end-c.time)<.005 && c.end-prev.time<=beat*4+.12) {
+    if (prev && prev.name===c.name && Math.abs(prev.end-c.time)<.005 && c.end-prev.time<=beat*4+.12
+        && (!source || (c.bass===prev.bass && c.notes.every((m,j)=>m===prev.notes[j])))) {
       prev.end = c.end;
       prev.singing ||= c.singing;
       prev.strength = .6*prev.strength+.4*c.strength;
     } else spans.push({...c});
   }
   spans.forEach(({time,end,notes,bass:low,strength,singing},i)=>{
-    const length = end-time, v = .27+.46*strength;
+    const length = Math.min(end,seconds)-time, v = .27+.46*strength;
     const [a,b,c] = notes;
     for (const [j,m] of notes.entries()) {
       add(pad,time,m,length,v*(j===1?.91:1));
-      add(keys,time+.012*j,m,Math.min(beat*1.65,length*.86),v*(j===2?.93:.78));
+      if (source) add(keys,time,m,length,v*.78);
+      else add(keys,time+.012*j,m,Math.min(beat*1.65,length*.86),v*(j===2?.93:.78));
+    }
+    if (source) {
+      if (useChordBass) add(bass,time,low,length,v*.95);
+      return;
     }
     add(bass,time+.007,low,Math.min(length*.88,beat*2.55),v*.95);
     if (length>beat*2.65) add(bass,time+2.65*beat,low+12,Math.min(length-2.65*beat,beat*.65),v*.6);
@@ -63,9 +148,15 @@ export function arrangeSong(data: SongAnalysis): SongPart[] {
       else if(!singing||step===4) add(keys,pos+.006,step===4?b:c,Math.min(end-pos-.006,.87*beat),v*.72);
     }
   });
-  for (const [t,m,level] of data.hits) add(drums,t,m,.13,(.28+.57*level)*(m===42?.65:1));
-  keys.notes.sort((a,b)=>a.time-b.time);
-  return [keys,guitar,bass,drums,pad].filter(p=>p.notes.length);
+  for (const hit of data.hits) {
+    if (!Array.isArray(hit) || !normalized(hit[2])) continue;
+    const [t,m,level] = hit;
+    add(drums,t,m,.13,(.28+.57*level)*(m===42?.65:1));
+  }
+  const parts=[keys,guitar,bass,drums,pad].filter(p=>p.notes.length);
+  if (source) parts.forEach(releaseBeforeRetrigger);
+  else keys.notes.sort((a,b)=>a.time-b.time);
+  return parts;
 }
 
 export function fm1Part(role:Fm1Role='off',parts:SongPart[]):SongPart|undefined {

@@ -25,7 +25,22 @@ export function rebuildPhrase(session: TimelineSession | null, bar: number, bars
     voiced.push([...new Set(notes.filter(n => n.a <= start && n.b > start).map(n => n.midi))].sort((a,b) => a-b));
     beats.push((end - start) / TICKS_PER_QUARTER);
   });
-  return {voiced, beats, bpm:session.bpm};
+  // Track mute controls the mix. Clip mute removes material from the source line.
+  const lines: NonNullable<Phrase['lines']> = {};
+  for (const [trackId, pattern] of [['guitar','songLead'],['bass','songBass']] as const) {
+    if (!session.tracks.some(t => t.id===trackId)) continue;
+    lines[pattern] = session.clips.flatMap(c => {
+      if (c.trackId!==trackId || c.muted || c.clipType!=='midi' || c.loop) return [];
+      return c.notes.flatMap(n => {
+        const onset = c.startTick + n.startTick - c.sourceOffsetTicks;
+        const a = Math.max(first, c.startTick, onset);
+        const b = Math.min(last, session.totalTicks, c.startTick+c.lengthTicks, onset+n.durationTicks);
+        return b > a ? [{ midi:n.midi, velocity:n.velocity, time:(a-first)/TICKS_PER_QUARTER,
+          duration:(b-a)/TICKS_PER_QUARTER }] : [];
+      });
+    }).sort((a,b)=>a.time-b.time);
+  }
+  return {voiced, beats, bpm:session.bpm, lines};
 }
 
 export function addLayerBacking(session: TimelineSession, bar: number, channels: Float32Array[], rate: number, audioAssetId: string) {

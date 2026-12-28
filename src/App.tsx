@@ -976,6 +976,7 @@ export default function App() {
   const [isBouncingSynthToPads, setIsBouncingSynthToPads] = useState(false);
   // Bumped whenever the whole project is replaced, so an in-flight render never writes into the new one
   const projectGenerationRef = useRef(0);
+  const orbitLaunchGeneration = useRef(-1);
 
   // Refs for accurate timer loops without stale closures
   const padBanksRef = useRef(padBanks);
@@ -6370,11 +6371,11 @@ export default function App() {
   }, [buildProjectState, notify, capturePluginStates]);
 
   const handleLoadProjectFile = useCallback(
-    async (file: File, openTimeline = false) => {
+    async (file: File, destination?: 'timeline' | 'orbit') => {
       try {
         const parsed = parseProjectJsonString(await file.text());
         if (!parsed.ok) {
-          if (openTimeline) throw Error(parsed.error);
+          if (destination) throw Error(parsed.error);
           notify(`Could not load ${file.name}: ${parsed.error}`, 'error');
           return;
         }
@@ -6401,7 +6402,11 @@ export default function App() {
         projectEpochRef.current += 1;
         applyProject(project, audio);
         resetHistory();
-        if (openTimeline) {
+        if (destination === 'orbit') {
+          orbitLaunchGeneration.current = projectGenerationRef.current;
+          setActiveScreen('harmony');
+          setMobileDeck('screen');
+        } else if (destination === 'timeline') {
           setActiveScreen('sequencer');
           setSequencerSubViewRequest({view:'timeline',nonce:Date.now()});
         }
@@ -6412,7 +6417,7 @@ export default function App() {
           warn > 0 ? 'info' : 'success'
         );
       } catch (err: any) {
-        if (openTimeline) throw err;
+        if (destination) throw err;
         notify(err?.message || `Could not load ${file.name}.`, 'error');
       }
     },
@@ -9329,7 +9334,7 @@ export default function App() {
 
       {/* Hardware Transport Strip */}
       <RebuildSong open={showRebuild} onClose={()=>setShowRebuild(false)}
-        onOpenProject={file=>handleLoadProjectFile(file,true)}/>
+        onOpenProject={handleLoadProjectFile}/>
       <TransportBar
         onRebuildSong={()=>{haltAllPlayback(); setShowRebuild(true);}}
         isPlaying={isPlaying}
@@ -9662,6 +9667,7 @@ export default function App() {
                   showPads={showStudioPads}
                   onTogglePads={() => setShowStudioPads((visible) => !visible)}
                   layers={{
+                    openRebuild: orbitLaunchGeneration.current === projectGenerationRef.current,
                     patch: orbitPatch, onChange: setOrbitPatch, stopRef: stopOrbit,
                     saved: layerSetup, onSave: setLayerSetup, session: timelineSession,
                     onBounce: (buffer, bars, label, pad, tempo) =>

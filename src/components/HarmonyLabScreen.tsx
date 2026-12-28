@@ -247,9 +247,9 @@ export const HarmonyLabScreen: React.FC<HarmonyLabScreenProps> = ({
   onOpenWamGui,
 }) => {
   const saved = useRef(layers.saved).current;
-  const [showLayers, setShowLayers] = useState(false);
+  const [showLayers, setShowLayers] = useState(!!layers.openRebuild);
   const [slots, setSlots] = useState(() => saved?.slots ?? defaultLayers());
-  const [saveLayers, setSaveLayers] = useState(!!saved);
+  const [saveLayers, setSaveLayers] = useState(!!saved || !!layers.openRebuild);
   const layerPlay = useRef<HTMLButtonElement>(null);
   const inLayers = view === 'harmony' && showLayers;
   const initial = useMemo(() => saved ? {

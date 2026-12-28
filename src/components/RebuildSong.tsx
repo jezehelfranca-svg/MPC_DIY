@@ -1,12 +1,23 @@
 import React, { useEffect, useRef, useState } from 'react';
 import './RebuildSong.css';
 import { dx7Sections, ensembles, type Scoring } from '../engine/harmony/orchestra';
-import { fm1Roles, type Fm1Role, type SongAnalysis } from '../engine/harmony/rebuild';
+import { fm1Roles, type Fm1Role, type SongAnalysis, type Reconstruction } from '../engine/harmony/rebuild';
 import { AudioLines, CircleCheck, Download, FileAudio2, Layers3, LockKeyhole, Upload, X } from 'lucide-react';
+
+import type { RevisionReport } from '../engine/harmony/revision';
+
+const approaches = {
+  faithful: ['Faithful','Follow detected bass, lead and drum timing with sustained chords. Skip generated fills.'],
+  enhanced: ['Enhanced','Clean up short, uncertain notes and test a second performance against the original backing’s dynamics. This takes longer.'],
+  reimagine: ['Reimagine','Write new guitar and keyboard patterns around the detected chords and groove.'],
+} satisfies Record<Reconstruction, [string,string]>;
 
 interface Status {
   percent:number; label:string;
   result?:{bpm:number;duration:number;confident:boolean;weakVoice:boolean;chords:string[];changes:number;notes:number;dx7Name?:string;voices?:string[];fm1Name?:string;
+    reconstruction?:Reconstruction;
+    transcription?:{bass:number;lead:number;drums:number;chordBass:boolean};
+    revision?:RevisionReport;
     map?:Pick<SongAnalysis['chords'][number],'time'|'end'|'name'|'notes'|'bass'>[]};
   options?:{title:string;mode:string;blend:number;tempo:number|null};
 }
@@ -25,7 +36,7 @@ async function request(url:string,init?:RequestInit){
 }
 
 export function RebuildSong({open,onClose,onOpenProject}:{
-  open:boolean;onClose:()=>void;onOpenProject:(file:File)=>Promise<void>;
+  open:boolean;onClose:()=>void;onOpenProject:(file:File,destination:'timeline'|'orbit')=>Promise<void>;
 }){
   const dialog=useRef<HTMLDialogElement>(null);
   const player=useRef<HTMLAudioElement>(null);
@@ -34,6 +45,7 @@ export function RebuildSong({open,onClose,onOpenProject}:{
   const [id,setId]=useState(()=>sessionStorage.getItem(storage)||'');
   const [state,setState]=useState<Status|null>(null);
   const [error,setError]=useState('');
+  const [reconstruction,setReconstruction]=useState<Reconstruction>('reimagine');
   const [mode,setMode]=useState('drift');
   const [scoring,setScoring]=useState<Scoring>('symphonic');
   const [fm1,setFm1]=useState<Fm1Role>('off');
@@ -53,6 +65,8 @@ export function RebuildSong({open,onClose,onOpenProject}:{
   const upload=useRef<AbortController|null>(null);
   const resume=useRef({time:0,play:false});
   const result=state?.result;
+  const counts=result?.transcription;
+  const revision=result?.revision;
   const current=result?.map?.find(c=>position>=c.time&&position<c.end);
   const outputs=[...baseOutputs], downloads=[...baseDownloads];
   if(original)outputs.splice(1,0,['original','Original']);
@@ -92,7 +106,7 @@ export function RebuildSong({open,onClose,onOpenProject}:{
     if(!file||loading)return;
     setLoading(true);setError('');
     const controller=new AbortController();upload.current=controller;
-    const params=new URLSearchParams({title:file.name.replace(/\.[^.]+$/,'').slice(0,72)||'Song',mode,scoring,fm1,blend:String(blend),tempo,drums:String(drums)});
+    const params=new URLSearchParams({title:file.name.replace(/\.[^.]+$/,'').slice(0,72)||'Song',reconstruction,mode,scoring,fm1,blend:String(blend),tempo,drums:String(drums)});
     try{
       const data=await request(base+'?'+params,{method:'POST',body:file,signal:controller.signal,
         headers:{...headers,'Content-Type':'application/octet-stream'}});
@@ -108,13 +122,13 @@ export function RebuildSong({open,onClose,onOpenProject}:{
     setState(null);setId('');setFile(null);setError('');setStem('mix.wav');setPosition(0);
     resume.current={time:0,play:false};
   }
-  async function edit(){
+  async function edit(destination:'timeline'|'orbit'){
     if(!window.confirm('Open the rebuilt timeline and replace the current project? Save your current work first.'))return;
     setLoading(true);setError('');
     try{
       const r=await fetch(path('song.mpc.json'));
       if(!r.ok)throw Error('The project expired. Rebuild the song to open it again.');
-      await onOpenProject(new File([await r.blob()],filename('song.mpc.json')));
+      await onOpenProject(new File([await r.blob()],filename('song.mpc.json')),destination);
       onClose();
     }catch(e){setError((e as Error).message);}
     finally{setLoading(false);}
@@ -140,6 +154,15 @@ export function RebuildSong({open,onClose,onOpenProject}:{
           <strong className="max-w-full truncate">{file?.name||'Choose or drop a song'}</strong>
           <span>{file?`${(file.size/1048576).toFixed(1)} MB · Choose another file`:'WAV, MP3, M4A, FLAC and more · 3 seconds to 10 minutes · 200 MB'}</span>
         </label>
+        <div>
+          <div className="song-approach" role="group" aria-label="Reconstruction mode">
+            {(Object.keys(approaches) as Reconstruction[]).map(key=>
+              <button key={key} type="button" aria-pressed={reconstruction===key}
+                onClick={()=>setReconstruction(key)}>{approaches[key][0]}</button>)}
+          </div>
+          <p className="mt-2" aria-live="polite">{approaches[reconstruction][1]}</p>
+          {reconstruction!=='reimagine'&&<p>Estimates one bass line and one upper line. Switch DX7 and FM-1 off for a smaller band.</p>}
+        </div>
         <div>
           <label>DX7 emulator · orchestral layer
             <select value={scoring} onChange={e=>setScoring(e.target.value as Scoring)}>
@@ -178,7 +201,14 @@ export function RebuildSong({open,onClose,onOpenProject}:{
     </> : result ? <>
       <div className="song-panel">
         <h3 className="flex gap-2 items-center"><CircleCheck className="text-emerald-300 shrink-0" size={17}/><span className="truncate">{state.options?.title}</span></h3>
-        <p>{result.bpm} BPM · {result.changes} chord changes · {result.notes.toLocaleString()} notes · CRTE {state.options?.mode}</p>
+        <p><strong>{approaches[result.reconstruction??'reimagine'][0]}</strong> · {result.bpm} BPM · {result.changes} chord changes · {result.notes.toLocaleString()} notes · CRTE {state.options?.mode}</p>
+        {counts&&<div className="song-analysis">
+          <p>{counts.bass} bass notes{counts.chordBass?' (from chords)':''} · {counts.lead} lead notes · {counts.drums} drum hits</p>
+          {!counts.lead&&<p>No clear lead detected. No lead part was added.</p>}
+          {revision&&<p>{revision.accepted
+            ? 'Adjusted '+revision.changedNotes+' MIDI velocities.'
+            : 'Kept the first performance.'} Dry band dynamics error {revision.before.toFixed(3)} → {revision.after.toFixed(3)} (lower is closer).</p>}
+        </div>}
         {result.dx7Name&&<p><strong>DX7 {result.dx7Name}</strong> · {result.voices?.join(' · ')}</p>}
         {result.fm1Name&&<p><strong>{result.fm1Name}</strong> · PROBLEM 6</p>}
         {result.map?<div className="flex flex-wrap gap-2 items-center">
@@ -197,7 +227,8 @@ export function RebuildSong({open,onClose,onOpenProject}:{
       </div>
       {result.weakVoice&&<p role="alert">Little vocal was detected. Check the vocal track before saving.</p>}
       {!result.confident&&!state.options?.tempo&&<p>Tempo was uncertain. Try a manual BPM if the accompaniment drifts.</p>}
-      <button className="song-main" onClick={edit} disabled={loading}>{loading?'Opening…':'Open in Sequencer'}</button>
+      <button className="song-main" onClick={()=>edit('timeline')} disabled={loading}>{loading?'Opening…':'Open in Sequencer'}</button>
+      <button onClick={()=>edit('orbit')} disabled={loading}>Open in Harmony Lab · Orbit Pluck</button>
       <div className="flex gap-2 flex-wrap">{downloads.map(([name,label])=><a key={name} href={path(name)} download={filename(name)}><Download size={14}/>{label}</a>)}</div>
       <p>Use Play Timeline to edit the band. Import Chord MIDI in Harmony Lab to audition another sound. Save your files before clearing this session or closing the local server.</p>
       <button onClick={clear} disabled={loading}>Clear results and start over</button>

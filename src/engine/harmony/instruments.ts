@@ -324,12 +324,12 @@ function startVoice(
 const noiseBuffers = new WeakMap<BaseAudioContext, AudioBuffer>();
 
 /** One second of white noise, shared by every drum hit on a context. */
-function noiseBuffer(ctx: BaseAudioContext): AudioBuffer {
+export function noiseBuffer(ctx: BaseAudioContext, random = Math.random): AudioBuffer {
   let buffer = noiseBuffers.get(ctx);
   if (!buffer) {
     buffer = ctx.createBuffer(1, Math.ceil(ctx.sampleRate), ctx.sampleRate);
     const data = buffer.getChannelData(0);
-    for (let i = 0; i < data.length; i++) data[i] = Math.random() * 2 - 1;
+    for (let i = 0; i < data.length; i++) data[i] = random() * 2 - 1;
     noiseBuffers.set(ctx, buffer);
   }
   return buffer;

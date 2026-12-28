@@ -2,7 +2,9 @@ import { readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { OfflineAudioContext as NodeContext } from 'node-web-audio-api';
 import { arrangeSong, createSongTimeline, SONG_RATE as sr, type SongAnalysis, type RebuildOptions } from '../../src/engine/harmony/rebuild';
-import { playNote } from '../../src/engine/harmony/instruments';
+import { reviseBacking, type RevisionReport } from '../../src/engine/harmony/revision';
+import { createRng } from '../../src/engine/harmony/random';
+import { noiseBuffer, playNote } from '../../src/engine/harmony/instruments';
 import { writeMidiFile } from '../../src/engine/harmony/midiFile';
 import { dx7Sections, ensembles, orchestraParts } from '../../src/engine/harmony/orchestra';
 import { renderOrchestra } from './dx7';
@@ -19,9 +21,11 @@ const data:SongAnalysis=JSON.parse(readFileSync(file('analysis.json'),'utf8'));
 const options:RebuildOptions=JSON.parse(readFileSync(file('options.json'),'utf8'));
 const {frames,bpm}=data;
 const duration=frames/sr;
-const parts=arrangeSong(data);
+const reconstruction=options.reconstruction??'reimagine';
+let parts=arrangeSong(data,reconstruction);
+if (!parts.some(p=>p.id==='pad')) throw Error('No playable harmony found.');
 const orchestra=orchestraParts(options.scoring??'none',parts,data);
-const fmPart=fm1Part(options.fm1,parts);
+
 const selection={...dx7Sections,...ensembles};
 const dx7Name=options.scoring&&options.scoring!=='none'?selection[options.scoring].name:undefined;
 if(orchestra.length){
@@ -32,10 +36,11 @@ if(orchestra.length){
   }
 }
 const pad=parts.find(p=>p.id==='pad')!;
-const band=parts.filter(p=>p!==pad);
+let revision:RevisionReport|undefined;
+let backing:Float32Array[];
 const progress=(percent:number,label:string)=>console.log(JSON.stringify({percent,label}));
 const stereo=()=>[new Float32Array(frames),new Float32Array(frames)];
-const backing=stereo(), texture=stereo();
+const texture=stereo();
 const beat=60/bpm;
 function accumulate(target:Float32Array[], buffer:AudioBuffer, offset:number) {
   for(let channel=0;channel<2;channel++) {
@@ -44,7 +49,11 @@ function accumulate(target:Float32Array[], buffer:AudioBuffer, offset:number) {
   }
 }
 
-async function render() {
+let pass=0;
+async function render(band:typeof parts) {
+  const output=stereo();
+  const first=++pass===1;
+  const span=(options.fm1 && options.fm1!=='off'?13:36)/(reconstruction==='enhanced'?2:1);
   const crte=new CrteGranularSynth();
   const pool=buildStarterGranularPool(sr).filter(s=>['starter-warm-pad','starter-rhodes'].includes(s.id));
   const nodes=layoutSonicMap(pool.map(s=>analyzeGranularSample(s.samples,s.sampleRate,s.id,s.name)));
@@ -64,12 +73,12 @@ async function render() {
   crte.setCursor(warm.x,warm.y);
   // Partition by note onset, then overlap-add full releases. Even long songs stay bounded.
   for(let t=0;t<duration;t+=8){
-    progress(55+Math.floor((fmPart?13:36)*t/duration),'Rendering Harmony Lab and CRTE');
+    progress(55+Math.floor(span*((pass-1)+t/duration)),first?'Rendering Harmony Lab and CRTE':'Checking revised MIDI dynamics');
     const offset=Math.max(0,t-.25);
     const local=(p:typeof pad)=>p.notes.filter(n=>n.time*beat>=t && n.time*beat<t+8)
       .map(n=>({...n,time:n.time-offset/beat}));
     const notes=local(pad);
-    if(notes.length) {
+    if(first && notes.length) {
       const seconds=Math.max(...notes.map(n=>(n.time+n.duration)*beat))+.6;
       const sound=await crte.renderOfflineTexture({bpm,bars:seconds/(4*beat),progression:notes,heldMidis:[],sampleRate:sr});
       if(!sound) throw Error('CRTE could not render this progression');
@@ -79,6 +88,9 @@ async function render() {
     if(!scheduled.length) continue;
     const end=Math.max(...scheduled.flatMap(g=>g.notes.map(n=>(n.time+n.duration)*beat)))+3;
     const room=new OfflineAudioContext(2,Math.ceil(sr*end),sr);
+    // Use the same brush noise in both passes so only the velocities change.
+    if (reconstruction==='enhanced' && scheduled.some(({p})=>p.kind==='drums'))
+      noiseBuffer(room,createRng(404+t));
     for(const {p,notes} of scheduled) {
       const gain=room.createGain(),pan=room.createStereoPanner();
       gain.gain.value=p.gain;
@@ -86,8 +98,23 @@ async function render() {
       gain.connect(pan).connect(room.destination);
       for(const n of notes) playNote(room,gain,p.instrument,n.midi,n.time*beat,n.duration*beat,n.velocity);
     }
-    accumulate(backing,await room.startRendering(),offset*sr);
+    accumulate(output,await room.startRendering(),offset*sr);
   }
+  return output;
+}
+
+async function buildBand() {
+  if (reconstruction!=='enhanced') {
+    backing=await render(parts.filter(p=>p!==pad));
+    return;
+  }
+  const raw=readFileSync(file('reference.raw'));
+  if(raw.byteLength!==frames*4) throw Error('Backing reference length mismatch');
+  const reference=new Float32Array(raw.buffer,raw.byteOffset,frames);
+  const chosen=await reviseBacking(reference,parts,bpm,render,sr);
+  parts=chosen.parts;
+  backing=chosen.audio;
+  revision=chosen.report;
 }
 
 function asset(samples:Float32Array[]) {
@@ -106,6 +133,7 @@ function level(samples:Float32Array[]) {
   return Math.sqrt(energy/(frames*2));
 }
 async function finish(){
+  const fmPart=fm1Part(options.fm1,parts);
   const fm1=fmPart?await renderFm1(fmPart,bpm,frames,f=>progress(68+Math.floor(22*f),'Playing FM-1 · PROBLEM 6')):undefined;
   let dx7:Float32Array[]|undefined;
   if(orchestra.length){
@@ -160,15 +188,21 @@ async function finish(){
     mixer:{drumVolume:1,synthVolume:1,masterVolume:.84,drumMuted:false,synthMuted:false},
     audioAssets:{voice:v.asset,crte:p.asset,...(d?{dx7:d.asset}:{}),...(f?{fm1:f.asset}:{})},timelineSession};
   writeFileSync(file('song.mpc.json'),JSON.stringify(project));
-  const allParts=[...parts,...orchestra,...(fmPart?[fmPart]:[])];
+  const allParts=[...parts.filter(p=>p.id!=='pad'),...orchestra,...(fmPart?[fmPart]:[])];
   if(fmPart)writeFileSync(file('fm1.mid'),writeMidiFile({bpm,ppq:480,endTick:timelineSession.totalTicks,tracks:[{...fmPart,channel:0}]}));
   writeFileSync(file('band.mid'),writeMidiFile({bpm,ppq:480,endTick:timelineSession.totalTicks,tracks:allParts}));
   if(dx7)writeFileSync(file('dx7.mid'),writeMidiFile({bpm,ppq:480,endTick:timelineSession.totalTicks,tracks:orchestra}));
   writeFileSync(file('chords.mid'),writeMidiFile({bpm,ppq:480,endTick:timelineSession.totalTicks,tracks:[pad]}));
   const names=data.chords.filter((c,i,list)=>!i||list[i-1].name!==c.name).map(c=>c.name);
-  writeFileSync(file('result.json'),JSON.stringify({bpm,duration,confident:data.confident,weakVoice:data.weakVoice,
+  const bass=parts.find(p=>p.id==='bass');
+  const transcription=reconstruction==='reimagine'?undefined:{
+    bass:bass?.notes.length??0, chordBass:bass?.name.startsWith('Chord bass')??false,
+    lead:parts.find(p=>p.id==='guitar')?.notes.length??0,
+    drums:parts.find(p=>p.id==='drums')?.notes.length??0,
+  };
+  writeFileSync(file('result.json'),JSON.stringify({reconstruction,transcription,revision,bpm,duration,confident:data.confident,weakVoice:data.weakVoice,
     map:data.chords.map(({name,time,end,notes,bass})=>({name,time,end,notes,bass})),
     fm1Name:fmPart?.name,dx7Name,voices:orchestra.map(p=>p.name.slice(6)),chords:names.slice(0,8),changes:names.length,notes:allParts.reduce((n,p)=>n+p.notes.length,0)}));
 }
-await render();
+await buildBand();
 await finish();
