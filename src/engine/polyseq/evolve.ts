@@ -1,6 +1,6 @@
 import { rollChance } from './rng';
 import { quantizeMidi, stepInKey, type ScaleDef, type ScaleKey } from './scales';
-import { clampInt, normalizeStep, type PolyLane, type PolyStep } from './types';
+import { clampInt, normalizeStep, stepNotes, type PolyLane, type PolyStep } from './types';
 
 export type EvolveParam = 'pitch' | 'octave' | 'probability' | 'velocity' | 'gate' | 'ratchets' | 'glide' | 'cc';
 export const EVOLVE_PARAMS: readonly EvolveParam[] = ['pitch', 'octave', 'probability', 'velocity', 'gate', 'ratchets', 'glide', 'cc'];
@@ -15,11 +15,14 @@ export interface LaneEvolve {
   enabled: Record<EvolveParam, boolean>;
   /** pitch: MIDI note; octave: octave offset from the written note; probability/velocity: 0..1; gate: lane steps; ratchets: 1..8; cc: 0..127. */
   bounds: Record<Exclude<EvolveParam, 'glide'>, Bounds>;
-  /** 0..1: chance each active step mutates, per parameter, each time the lane loops. */
+  /** 0..1: chance each active step mutates, per parameter, each time an evolution cycle triggers. */
   amount: number;
+  /** Mutate every N lane loops (1..16). Default 1 (every loop). */
+  everyLoops?: number;
 }
 
 export function createEvolve(partial: Partial<LaneEvolve> = {}): LaneEvolve {
+  const everyLoops = partial.everyLoops != null ? clampInt(partial.everyLoops, 1, 16) : undefined;
   return {
     enabled: {
       pitch: false, octave: false, probability: false, velocity: false,
@@ -37,11 +40,16 @@ export function createEvolve(partial: Partial<LaneEvolve> = {}): LaneEvolve {
       ...partial.bounds,
     },
     amount: Math.min(1, Math.max(0, partial.amount ?? 0.3)),
+    ...(everyLoops && everyLoops > 1 ? { everyLoops } : {}),
   };
 }
 
 export function anyEvolve(e?: LaneEvolve): boolean {
   return !!e && EVOLVE_PARAMS.some((p) => e.enabled[p]);
+}
+
+export function evolveInterval(e?: LaneEvolve): number {
+  return clampInt(e?.everyLoops ?? 1, 1, 16);
 }
 
 /** Fix min > max and out-of-range bounds. */
@@ -59,10 +67,21 @@ function makeRng(seed: number, laneIndex: number, cycle: number): () => number {
   return () => rollChance((seed ^ 0x5bd1e995) >>> 0, laneIndex * 4099 + 7, cycle * 8191 + n++);
 }
 
+function clampPitchInKey(midi: number, pitchB: Bounds, key: ScaleKey, custom: readonly ScaleDef[]): number {
+  let m = midi;
+  while (m > pitchB.max && m - 12 >= pitchB.min) m -= 12;
+  while (m < pitchB.min && m + 12 <= pitchB.max) m += 12;
+  m = Math.min(pitchB.max, Math.max(pitchB.min, m));
+  m = quantizeMidi(m, key, custom);
+  if (m > pitchB.max) m = stepInKey(m, -1, key, custom);
+  if (m < pitchB.min) m = stepInKey(m, 1, key, custom);
+  return m;
+}
+
 /**
  * One evolution pass over a lane's active steps. Pure: returns new steps and cc values.
  * `base` is the written pattern (octave bounds are measured from it); `current` is the
- * evolved state being mutated. Pitches always end up inside the pitch bounds and the key.
+ * evolved state being mutated. Pitches (including chord tones) always stay inside bounds and key.
  */
 export function evolveLane(
   base: PolyLane,
@@ -84,24 +103,30 @@ export function evolveLane(
     if (!cur.on) return cur;
     const written = base.steps[i] ?? cur;
     let s: PolyStep = { ...cur };
+    const origNotes = stepNotes(cur);
+    let rootMidi = cur.midi;
+
     if (en.pitch && hit()) {
       const dir = rng() < 0.5 ? -1 : 1;
       const deg = 1 + Math.floor(rng() * 2);
-      s.midi = stepInKey(s.midi, dir * deg, key, custom);
+      rootMidi = stepInKey(rootMidi, dir * deg, key, custom);
     }
     if (en.octave && hit()) {
-      const off = Math.round((s.midi - quantizeMidi(written.midi, key, custom)) / 12) + (rng() < 0.5 ? -1 : 1);
+      const off = Math.round((rootMidi - quantizeMidi(written.midi, key, custom)) / 12) + (rng() < 0.5 ? -1 : 1);
       const clamped = Math.min(octB.max, Math.max(octB.min, off));
-      s.midi = quantizeMidi(written.midi, key, custom) + clamped * 12;
+      rootMidi = quantizeMidi(written.midi, key, custom) + clamped * 12;
     }
     if (en.pitch || en.octave) {
-      // keep inside the pitch bounds by whole octaves, then snap to the key
-      while (s.midi > pitchB.max && s.midi - 12 >= pitchB.min) s.midi -= 12;
-      while (s.midi < pitchB.min && s.midi + 12 <= pitchB.max) s.midi += 12;
-      s.midi = Math.min(pitchB.max, Math.max(pitchB.min, s.midi));
-      s.midi = quantizeMidi(s.midi, key, custom);
-      if (s.midi > pitchB.max) s.midi = stepInKey(s.midi, -1, key, custom);
-      if (s.midi < pitchB.min) s.midi = stepInKey(s.midi, 1, key, custom);
+      const nextRoot = clampPitchInKey(rootMidi, pitchB, key, custom);
+      const delta = nextRoot - cur.midi;
+      s.midi = nextRoot;
+      if (origNotes.length > 1) {
+        const shifted = Array.from(
+          new Set(origNotes.map((n) => clampPitchInKey(n + delta, pitchB, key, custom)))
+        ).sort((a, b) => a - b);
+        s.midi = shifted[0];
+        s.notes = shifted.length > 1 ? shifted : undefined;
+      }
     }
     const nudge = (v: number, bd: Bounds, span: number) => clamp(v + (rng() - 0.5) * 2 * span, sanitizeBounds(bd, -1e9, 1e9));
     if (en.probability && hit()) s.probability = nudge(s.probability, sanitizeBounds(b.probability, 0, 1), 0.25);

@@ -1,7 +1,7 @@
-import { anyEvolve, evolveLane } from './evolve';
+import { anyEvolve, evolveInterval, evolveLane } from './evolve';
 import { rollChance } from './rng';
 import { DEFAULT_KEY, quantizeMidi } from './scales';
-import { audibleLanes, laneStepSec, type PolyLane, type PolyPattern, type PolyStep } from './types';
+import { audibleLanes, laneStepSec, stepNotes, type PolyLane, type PolyPattern, type PolyStep } from './types';
 
 export type PolyEvent =
   | {
@@ -23,7 +23,7 @@ export interface LaneClock {
   step: number;
   /** Audio time of that step. */
   time: number;
-  /** How many times the lane has wrapped; drives loop N-of-M conditions. */
+  /** How many times the lane has wrapped; drives loop N-of-M conditions and evolution interval. */
   loopCount: number;
 }
 export { rollChance };
@@ -34,6 +34,7 @@ export interface EvolvedLane {
   baseCc: PolyLane['ccLanes'];
   steps: PolyStep[];
   cc: (number | null)[][];
+  manualCycle: number;
 }
 
 export interface PlayerState {
@@ -58,6 +59,40 @@ function noteSteps(lane: PolyLane, steps: PolyStep[], i: number): number {
     k += 1;
   }
   return total;
+}
+
+/** Trigger one immediate deterministic evolution pass on a lane inside `state` (Sequentive "Evolve Once"). */
+export function evolveLaneInState(state: PlayerState, pattern: PolyPattern, laneId?: string): void {
+  const key = pattern.key ?? DEFAULT_KEY;
+  const custom = pattern.customScales ?? [];
+  pattern.lanes.forEach((lane, laneIndex) => {
+    if (laneId && lane.id !== laneId) return;
+    if (!lane.evolve || !anyEvolve(lane.evolve)) return;
+    let ov = state.evolved[lane.id];
+    if (!ov || ov.baseSteps !== lane.steps || ov.baseCc !== lane.ccLanes) {
+      ov = state.evolved[lane.id] = {
+        baseSteps: lane.steps,
+        baseCc: lane.ccLanes,
+        steps: lane.steps,
+        cc: lane.ccLanes.map((c) => c.values),
+        manualCycle: 0,
+      };
+    }
+    ov.manualCycle += 1;
+    const cycle = (state.clocks[lane.id]?.loopCount ?? 0) + ov.manualCycle * 1000;
+    const next = evolveLane(lane, ov, lane.evolve, key, custom, pattern.seed, laneIndex, cycle);
+    ov.steps = next.steps;
+    ov.cc = next.cc;
+  });
+}
+
+/** Reset evolved state back to the written base steps/CC (Sequentive "Reset"). */
+export function resetEvolvedInState(state: PlayerState, laneId?: string): void {
+  if (laneId) {
+    delete state.evolved[laneId];
+  } else {
+    state.evolved = {};
+  }
 }
 
 /**
@@ -95,6 +130,7 @@ export function collectEvents(
           baseCc: lane.ccLanes,
           steps: lane.steps,
           cc: lane.ccLanes.map((c) => c.values),
+          manualCycle: 0,
         };
       }
     } else if (state.evolved[lane.id]) {
@@ -121,19 +157,23 @@ export function collectEvents(
           const total = noteSteps(lane, steps, idx) * stepSec;
           const hits = s.ratchets;
           const hitSec = stepSec / hits;
+          const chordNotes = stepNotes(s);
+          const quantizedNotes = Array.from(new Set(chordNotes.map((m) => quantizeMidi(m, key, custom))));
           for (let r = 0; r < hits; r++) {
-            events.push({
-              type: 'note',
-              laneId: lane.id,
-              time: clock.time + r * hitSec,
-              midi: quantizeMidi(s.midi, key, custom),
-              velocity: s.velocity,
-              durationSec: hits > 1 ? Math.min(hitSec * s.gate, hitSec) : total,
-              glide: s.glide && r === 0,
-              channel: lane.midiChannel,
-              step: idx,
-              target: lane.target,
-            });
+            for (const qMidi of quantizedNotes) {
+              events.push({
+                type: 'note',
+                laneId: lane.id,
+                time: clock.time + r * hitSec,
+                midi: qMidi,
+                velocity: s.velocity,
+                durationSec: hits > 1 ? Math.min(hitSec * s.gate, hitSec) : total,
+                glide: s.glide && r === 0,
+                channel: lane.midiChannel,
+                step: idx,
+                target: lane.target,
+              });
+            }
           }
         }
       }
@@ -143,9 +183,12 @@ export function collectEvents(
         clock.step = 0;
         clock.loopCount += 1;
         if (ov && lane.evolve && pattern.generative !== false) {
-          const next = evolveLane(lane, ov, lane.evolve, key, custom, pattern.seed, laneIndex, clock.loopCount);
-          ov.steps = next.steps;
-          ov.cc = next.cc;
+          const interval = evolveInterval(lane.evolve);
+          if (clock.loopCount % interval === 0) {
+            const next = evolveLane(lane, ov, lane.evolve, key, custom, pattern.seed, laneIndex, clock.loopCount);
+            ov.steps = next.steps;
+            ov.cc = next.cc;
+          }
         }
       }
     }

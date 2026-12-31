@@ -23,7 +23,12 @@ function sanitizeEvolve(raw: unknown): LaneEvolve | undefined {
     const b = rawB[k];
     if (isObj(b)) bounds[k] = sanitizeBounds({ min: num(b.min, bounds[k].min), max: num(b.max, bounds[k].max) }, range[k][0], range[k][1]);
   }
-  return createEvolve({ enabled, bounds, amount: num(raw.amount, 0.3) });
+  return createEvolve({
+    enabled,
+    bounds,
+    amount: num(raw.amount, 0.3),
+    ...(raw.everyLoops != null ? { everyLoops: num(raw.everyLoops, 1) } : {}),
+  });
 }
 
 /** Rebuild a PolyPattern from untrusted saved JSON; returns undefined when nothing usable is there. */
@@ -36,9 +41,13 @@ export function sanitizePolyPattern(raw: unknown): PolyPattern | undefined {
       ? l.steps.slice(0, 64).map((s) => {
           const o = isObj(s) ? s : {};
           const loop = isObj(o.loop) ? { n: num(o.loop.n, 1), m: num(o.loop.m, 1) } : undefined;
+          const notes = Array.isArray(o.notes)
+            ? o.notes.slice(0, 8).filter((n): n is number => typeof n === 'number' && Number.isFinite(n))
+            : undefined;
           return createStep({
             on: o.on === true,
             midi: num(o.midi, 60),
+            ...(notes && notes.length > 1 ? { notes } : {}),
             velocity: num(o.velocity, 0.8),
             gate: num(o.gate, 0.9),
             probability: num(o.probability, 1),

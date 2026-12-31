@@ -1,5 +1,5 @@
 /**
- * Poly Seq (Epic 7): rule-based polyrhythmic step lanes. No AI, everything is deterministic
+ * Poly Seq (Epic 7 + Sequentive Upgrade): rule-based polyrhythmic step lanes. No AI, everything is deterministic
  * given the pattern and its seed. Pure data and helpers so the engine is unit-testable.
  */
 import type { LaneEvolve } from './evolve';
@@ -8,16 +8,62 @@ import type { ScaleDef, ScaleKey } from './scales';
 export const MIN_LANE_STEPS = 1;
 export const MAX_LANE_STEPS = 64;
 
-/** Clock divisions: how many lane steps fit in one quarter-note beat. */
-export const LANE_DIVISIONS = ['1/4', '1/8', '1/8T', '1/16', '1/16T', '1/32'] as const;
+/** Clock divisions: whole notes through dotted 1/32 (Sequentive full rate spectrum). */
+export const LANE_DIVISIONS = [
+  '1/1',
+  '1/2',
+  '1/2D',
+  '1/2T',
+  '1/4',
+  '1/4D',
+  '1/4T',
+  '1/8',
+  '1/8D',
+  '1/8T',
+  '1/16',
+  '1/16D',
+  '1/16T',
+  '1/32',
+  '1/32D',
+] as const;
 export type LaneDivision = (typeof LANE_DIVISIONS)[number];
-export const DIVISION_STEPS_PER_BEAT: Record<LaneDivision, number> = {
+
+/** Quarter-note beats per single lane step (exact rationals; 192 ticks/beat makes every value an integer). */
+export const DIVISION_BEATS_PER_STEP: Record<LaneDivision, number> = {
+  '1/1': 4,
+  '1/2': 2,
+  '1/2D': 3,
+  '1/2T': 4 / 3,
   '1/4': 1,
+  '1/4D': 1.5,
+  '1/4T': 2 / 3,
+  '1/8': 0.5,
+  '1/8D': 0.75,
+  '1/8T': 1 / 3,
+  '1/16': 0.25,
+  '1/16D': 0.375,
+  '1/16T': 1 / 6,
+  '1/32': 0.125,
+  '1/32D': 0.1875,
+};
+
+/** How many lane steps fit in one quarter-note beat. */
+export const DIVISION_STEPS_PER_BEAT: Record<LaneDivision, number> = {
+  '1/1': 0.25,
+  '1/2': 0.5,
+  '1/2D': 1 / 3,
+  '1/2T': 0.75,
+  '1/4': 1,
+  '1/4D': 2 / 3,
+  '1/4T': 1.5,
   '1/8': 2,
+  '1/8D': 4 / 3,
   '1/8T': 3,
   '1/16': 4,
+  '1/16D': 8 / 3,
   '1/16T': 6,
   '1/32': 8,
+  '1/32D': 16 / 3,
 };
 
 export type LaneTargetKind = 'synth' | 'drum' | 'patch' | 'midi';
@@ -36,8 +82,10 @@ export interface LoopCondition {
 
 export interface PolyStep {
   on: boolean;
-  /** MIDI note number 0..127. */
+  /** Primary MIDI note number 0..127 (lowest note when stacked as a chord). */
   midi: number;
+  /** Optional stacked chord notes (0..127, sorted unique; includes `midi` when present with >1 note). */
+  notes?: number[];
   /** 0.01..1 */
   velocity: number;
   /** Note length in lane steps, 0.05..8 (1 = a full step). */
@@ -104,6 +152,38 @@ function clamp(v: number, lo: number, hi: number): number {
   return Math.min(hi, Math.max(lo, v));
 }
 
+/** Return the sorted unique MIDI notes played by a step (empty when step is off). */
+export function stepNotes(s: PolyStep): number[] {
+  if (!s.on) return [];
+  if (s.notes && s.notes.length > 0) return s.notes;
+  return [s.midi];
+}
+
+/** Stack or remove a pitch on a step in chord mode. Removing the last pitch turns the step off. */
+export function toggleStepNote(step: PolyStep, midi: number): PolyStep {
+  const m = clampInt(midi, 0, 127);
+  const current = stepNotes(step);
+  if (current.includes(m)) {
+    const rest = current.filter((n) => n !== m);
+    if (rest.length === 0) {
+      return normalizeStep({ ...step, on: false, notes: undefined });
+    }
+    return normalizeStep({
+      ...step,
+      on: true,
+      midi: rest[0],
+      notes: rest.length > 1 ? rest : undefined,
+    });
+  }
+  const next = [...current, m].sort((a, b) => a - b);
+  return normalizeStep({
+    ...step,
+    on: true,
+    midi: next[0],
+    notes: next.length > 1 ? next : undefined,
+  });
+}
+
 export function createStep(partial: Partial<PolyStep> = {}): PolyStep {
   return normalizeStep({
     on: false,
@@ -119,9 +199,16 @@ export function createStep(partial: Partial<PolyStep> = {}): PolyStep {
 }
 
 export function normalizeStep(s: PolyStep): PolyStep {
+  const baseMidi = clampInt(s.midi, 0, 127);
+  let cleanNotes: number[] | undefined;
+  if (Array.isArray(s.notes) && s.notes.length > 0) {
+    const uniq = Array.from(new Set(s.notes.map((n) => clampInt(n, 0, 127)))).sort((a, b) => a - b).slice(0, 8);
+    if (uniq.length > 1) cleanNotes = uniq;
+  }
   const out: PolyStep = {
     on: !!s.on,
-    midi: clampInt(s.midi, 0, 127),
+    midi: cleanNotes ? cleanNotes[0] : baseMidi,
+    ...(cleanNotes ? { notes: cleanNotes } : {}),
     velocity: clamp(s.velocity, 0.01, 1),
     gate: clamp(s.gate, 0.05, 8),
     probability: clamp(s.probability, 0, 1),
@@ -219,17 +306,22 @@ export function reorderLane(lanes: PolyLane[], from: number, to: number): PolyLa
 
 /** Seconds per lane step at a tempo. */
 export function laneStepSec(bpm: number, division: LaneDivision): number {
-  return 60 / Math.max(1, bpm) / DIVISION_STEPS_PER_BEAT[division];
+  return (60 / Math.max(1, bpm)) * DIVISION_BEATS_PER_STEP[division];
 }
 
 /** Loop (lane-wrap) counts after which all lanes realign: LCM of the lane durations in beats. */
 export function realignSteps(lanes: PolyLane[]): number {
-  // Express each lane's cycle in 1/24-beat ticks so all divisions are integers.
+  if (lanes.length === 0) return 4;
+  // Express each lane's cycle in 1/192-beat ticks so all divisions (whole, dotted 1/32, triplets) are exact integers.
+  const TICKS_PER_BEAT = 192;
   const gcd = (a: number, b: number): number => (b ? gcd(b, a % b) : a);
   let l = 1;
   for (const lane of lanes) {
-    const ticks = (lane.length * 24) / DIVISION_STEPS_PER_BEAT[lane.division];
-    l = (l * ticks) / gcd(l, ticks);
+    const ticks = Math.round(lane.length * DIVISION_BEATS_PER_STEP[lane.division] * TICKS_PER_BEAT);
+    if (ticks <= 0) continue;
+    l = (l / gcd(l, ticks)) * ticks;
+    // Cap overflow for extreme co-prime dotted combinations
+    if (!Number.isSafeInteger(l) || l > TICKS_PER_BEAT * 4096) return 4096;
   }
-  return l / 24; // beats until every lane is back on step 1
+  return l / TICKS_PER_BEAT; // beats until every lane is back on step 1
 }

@@ -1,5 +1,5 @@
 import React, { useMemo, useRef, useState } from 'react';
-import { ChevronDown, ChevronRight, Dices, GripVertical, Play, Plus, Square, Trash2 } from 'lucide-react';
+import { ChevronDown, ChevronRight, Dices, GripVertical, Layers, Play, Plus, RotateCcw, Square, Trash2 } from 'lucide-react';
 import {
   LANE_DIVISIONS,
   MAX_LANE_STEPS,
@@ -9,8 +9,11 @@ import {
   createStep,
   normalizeStep,
   polyId,
+  realignSteps,
   reorderLane,
   setLaneLength,
+  stepNotes,
+  toggleStepNote,
   type CcLane,
   type LaneDivision,
   type LaneTarget,
@@ -18,11 +21,12 @@ import {
   type PolyPattern,
   type PolyStep,
 } from '../engine/polyseq/types';
-import { anyEvolve } from '../engine/polyseq/evolve';
+import { anyEvolve, evolveInterval } from '../engine/polyseq/evolve';
+import { SEQUENTIVE_PRESETS } from '../engine/polyseq/presets';
 import { isInKey } from '../engine/polyseq/scales';
 import { EvolvePanel, GenerativeToggle, ScalePanel } from './PolySeqEvolvePanel';
-import { keyOf, snapToPatternKey } from './polySeqUi';
-import { PolySeqFamilyBar } from './PolySeqFamilyBar';
+import { buildScaleChord, keyOf, snapToPatternKey } from './polySeqUi';
+import { PolySeqFamilyBar, type PolySwitchMode } from './PolySeqFamilyBar';
 import { PolySeqMidiPanel, type PolySeqMidiProps } from './PolySeqMidiPanel';
 import type { PolyBank } from '../engine/polyseq/bank';
 
@@ -46,12 +50,20 @@ export interface PolySeqScreenProps {
   onCapture?: () => void;
   /** MIDI export, clock follow and MIDI Learn (7.6). Panel renders only when given. */
   midi?: PolySeqMidiProps;
+  /** Sequentive live controls */
+  onAlignAll?: () => void;
+  onEvolveNow?: (laneId?: string) => void;
+  onResetEvolved?: (laneId?: string) => void;
+  switchMode?: PolySwitchMode;
+  onSwitchModeChange?: (mode: PolySwitchMode) => void;
+  queuedPlayId?: string | null;
+  onRequestPlayFamily?: (familyId: string) => void;
 }
 
 const selectCls =
   'bg-[#0b0d12] border border-[#222836] rounded px-1.5 py-1 text-xs text-[#e8ecf4] focus:outline-none focus:border-rose-500 min-w-0';
 const btnCls =
-  'inline-flex items-center gap-1 px-2 py-1 rounded border border-[#222836] bg-[#141824] text-xs text-[#e8ecf4] hover:border-rose-500/60 hover:bg-[#1a2030] transition-colors';
+  'inline-flex items-center gap-1 px-2 py-1 rounded border border-[#222836] bg-[#141824] text-xs text-[#e8ecf4] hover:border-rose-500/60 hover:bg-[#1a2030] transition-colors cursor-pointer';
 const panelCls = 'bg-[#0e1118] border border-[#222836] rounded-lg p-3 flex flex-col gap-2 min-w-0';
 const labelCls = 'text-[11px] text-[#8e9ab0] flex items-center gap-1.5';
 const headCls = 'text-[11px] uppercase tracking-wider text-[#8e9ab0] font-semibold';
@@ -67,10 +79,35 @@ function toggleCls(active: boolean, color: string) {
   return `${btnCls} ${active ? color : ''}`;
 }
 
-export function PolySeqScreen({ pattern, onChange, isPlaying, onTogglePlay, playheads, targetOptions, bank, onBankChange, onCapture, midi }: PolySeqScreenProps) {
+function formatBeats(beats: number): string {
+  if (beats >= 4096) return '4096+ beats';
+  const rounded = Math.round(beats * 100) / 100;
+  return `${rounded} ${rounded === 1 ? 'beat' : 'beats'}`;
+}
+
+export function PolySeqScreen({
+  pattern,
+  onChange,
+  isPlaying,
+  onTogglePlay,
+  playheads,
+  targetOptions,
+  bank,
+  onBankChange,
+  onCapture,
+  midi,
+  onAlignAll,
+  onEvolveNow,
+  onResetEvolved,
+  switchMode,
+  onSwitchModeChange,
+  queuedPlayId,
+  onRequestPlayFamily,
+}: PolySeqScreenProps) {
   const [selLaneId, setSelLaneId] = useState<string | null>(null);
   const [selStep, setSelStep] = useState(0);
   const [rangeShift, setRangeShift] = useState(0);
+  const [gridMode, setGridMode] = useState<'chord' | 'single'>('chord');
   const [dragIdx, setDragIdx] = useState<number | null>(null);
   const [overIdx, setOverIdx] = useState<number | null>(null);
   const [newCc, setNewCc] = useState(74);
@@ -79,6 +116,9 @@ export function PolySeqScreen({ pattern, onChange, isPlaying, onTogglePlay, play
   const selLane = lanes.find((l) => l.id === selLaneId) ?? lanes[0] ?? null;
   const stepIdx = selLane ? Math.min(selStep, selLane.length - 1) : 0;
 
+  const activeLanes = useMemo(() => lanes.filter((l) => !l.mute), [lanes]);
+  const cycleBeats = useMemo(() => (activeLanes.length > 0 ? realignSteps(activeLanes) : 0), [activeLanes]);
+
   const emit = (next: Partial<PolyPattern>) => onChange({ ...pattern, ...next });
   const updateLane = (id: string, fn: (l: PolyLane) => PolyLane) =>
     emit({ lanes: lanes.map((l) => (l.id === id ? fn(l) : l)) });
@@ -86,6 +126,11 @@ export function PolySeqScreen({ pattern, onChange, isPlaying, onTogglePlay, play
     updateLane(lane.id, (l) => ({
       ...l,
       steps: l.steps.map((s, k) => (k === i ? normalizeStep({ ...s, ...patch }) : s)),
+    }));
+  const replaceStep = (lane: PolyLane, i: number, nextStep: PolyStep) =>
+    updateLane(lane.id, (l) => ({
+      ...l,
+      steps: l.steps.map((s, k) => (k === i ? normalizeStep(nextStep) : s)),
     }));
 
   const addLane = () => {
@@ -99,15 +144,25 @@ export function PolySeqScreen({ pattern, onChange, isPlaying, onTogglePlay, play
     if (selLaneId === id) setSelLaneId(null);
   };
 
+  const loadPreset = (presetId: string) => {
+    const preset = SEQUENTIVE_PRESETS.find((p) => p.id === presetId);
+    if (!preset) return;
+    const built = preset.build();
+    onChange({ ...built, id: pattern.id });
+    setSelLaneId(built.lanes[0]?.id ?? null);
+    setSelStep(0);
+    onResetEvolved?.();
+  };
+
   // Piano-roll visible range
   const [lo, hi] = useMemo(() => {
     let min = 48;
     let max = 72;
     if (selLane) {
-      const on = selLane.steps.filter((s) => s.on).map((s) => s.midi);
-      if (on.length) {
-        min = Math.min(min, Math.min(...on) - 2);
-        max = Math.max(max, Math.max(...on) + 2);
+      const allNotes = selLane.steps.flatMap((s) => stepNotes(s));
+      if (allNotes.length) {
+        min = Math.min(min, Math.min(...allNotes) - 2);
+        max = Math.max(max, Math.max(...allNotes) + 2);
       }
     }
     min = Math.max(0, Math.min(127, min + rangeShift));
@@ -148,10 +203,11 @@ export function PolySeqScreen({ pattern, onChange, isPlaying, onTogglePlay, play
   };
 
   const step = selLane ? selLane.steps[stepIdx] : null;
+  const activeStepNotes = step ? stepNotes(step) : [];
 
   return (
     <div className="flex flex-col gap-3 h-full min-h-0 overflow-y-auto p-1" data-testid="polyseq-screen">
-      {/* Header */}
+      {/* Sequentive Polyrhythmic Transport & Presets Header */}
       <div className="flex flex-wrap items-center gap-2">
         <button
           type="button"
@@ -164,6 +220,18 @@ export function PolySeqScreen({ pattern, onChange, isPlaying, onTogglePlay, play
           {isPlaying ? <Square size={13} /> : <Play size={13} />}
           {isPlaying ? 'Stop' : 'Play'}
         </button>
+        {onAlignAll && (
+          <button
+            type="button"
+            data-testid="polyseq-align-all"
+            aria-label="Re-align all lanes to step 1"
+            onClick={onAlignAll}
+            className={`${btnCls} border-amber-500/50 text-amber-200`}
+            title="Bring all drifting lanes back to step 1 together"
+          >
+            <RotateCcw size={13} /> Re-Align
+          </button>
+        )}
         <label className={labelCls}>
           BPM
           <input
@@ -184,7 +252,7 @@ export function PolySeqScreen({ pattern, onChange, isPlaying, onTogglePlay, play
             value={pattern.seed}
             aria-label="Seed"
             onChange={(e) => emit({ seed: Math.max(0, Math.floor(Number(e.target.value) || 0)) >>> 0 })}
-            className={`${selectCls} w-24`}
+            className={`${selectCls} w-20`}
           />
         </label>
         <button
@@ -196,23 +264,64 @@ export function PolySeqScreen({ pattern, onChange, isPlaying, onTogglePlay, play
           <Dices size={13} /> Re-roll
         </button>
         <GenerativeToggle pattern={pattern} onChange={onChange} />
+        <label className={labelCls}>
+          Preset
+          <select
+            aria-label="Load Sequentive preset"
+            defaultValue=""
+            onChange={(e) => {
+              if (e.target.value) {
+                loadPreset(e.target.value);
+                e.target.value = '';
+              }
+            }}
+            className={selectCls}
+          >
+            <option value="">Load preset…</option>
+            {SEQUENTIVE_PRESETS.map((pr) => (
+              <option key={pr.id} value={pr.id}>
+                {pr.name}
+              </option>
+            ))}
+          </select>
+        </label>
         <button type="button" aria-label="Add lane" data-testid="polyseq-add-lane" onClick={addLane} className={btnCls}>
           <Plus size={13} /> Add lane
         </button>
+        {cycleBeats > 0 && (
+          <span
+            data-testid="polyseq-cycle-readout"
+            className="ml-auto text-[11px] font-mono text-[#8e9ab0] px-2 py-0.5 rounded bg-[#0e1118] border border-[#222836]"
+          >
+            Re-aligns: {formatBeats(cycleBeats)}
+          </span>
+        )}
       </div>
 
-      {bank && onBankChange && <PolySeqFamilyBar bank={bank} onBankChange={onBankChange} onCapture={onCapture} />}
+      {bank && onBankChange && (
+        <PolySeqFamilyBar
+          bank={bank}
+          onBankChange={onBankChange}
+          onCapture={onCapture}
+          switchMode={switchMode}
+          onSwitchModeChange={onSwitchModeChange}
+          queuedPlayId={queuedPlayId}
+          onRequestPlayFamily={onRequestPlayFamily}
+        />
+      )}
 
       <ScalePanel pattern={pattern} onChange={onChange} />
 
       {midi && <PolySeqMidiPanel {...midi} />}
 
-      {/* Lane list */}
+      {/* Polyrhythmic Lanes with Live Phase Drift Strips */}
       <div className="flex flex-col gap-2" role="list" aria-label="Lanes">
-        {lanes.length === 0 && <p className="text-xs text-[#8e9ab0]">No lanes yet. Add a lane to start.</p>}
+        {lanes.length === 0 && <p className="text-xs text-[#8e9ab0]">No lanes yet. Add a lane or load a preset to start.</p>}
         {lanes.map((lane, idx) => {
           const selected = selLane?.id === lane.id;
           const head = playheads[lane.id];
+          const evActive = anyEvolve(lane.evolve);
+          const evEvery = evolveInterval(lane.evolve);
           return (
             <div
               key={lane.id}
@@ -239,7 +348,7 @@ export function PolySeqScreen({ pattern, onChange, isPlaying, onTogglePlay, play
                 setOverIdx(null);
               }}
               onClick={() => setSelLaneId(lane.id)}
-              className={`${panelCls} !p-2 ${selected ? 'border-rose-500/70' : ''} ${overIdx === idx && dragIdx !== idx ? 'ring-1 ring-rose-400' : ''} ${lane.mute ? 'opacity-60' : ''}`}
+              className={`${panelCls} !p-2.5 ${selected ? 'border-rose-500/70' : ''} ${overIdx === idx && dragIdx !== idx ? 'ring-1 ring-rose-400' : ''} ${lane.mute ? 'opacity-60' : ''}`}
             >
               <div className="flex flex-wrap items-center gap-1.5">
                 <span
@@ -343,12 +452,12 @@ export function PolySeqScreen({ pattern, onChange, isPlaying, onTogglePlay, play
                     </label>
                   </>
                 )}
-                {anyEvolve(lane.evolve) && (
+                {evActive && (
                   <span
                     aria-label={`Evolving ${lane.name}`}
                     className="px-1.5 py-0.5 rounded border border-emerald-500/60 bg-emerald-500/10 text-[10px] text-emerald-200"
                   >
-                    Evolve
+                    Evolve {evEvery > 1 ? `÷${evEvery}` : ''}
                   </span>
                 )}
                 <button
@@ -387,33 +496,98 @@ export function PolySeqScreen({ pattern, onChange, isPlaying, onTogglePlay, play
                   <Trash2 size={12} />
                 </button>
               </div>
-              {lane.collapsed && (
-                <div className="flex gap-px overflow-x-auto" aria-label={`Step strip of ${lane.name}`}>
-                  {lane.steps.map((s, i) => (
-                    <span
-                      key={i}
-                      className={`h-2 w-1.5 shrink-0 rounded-sm ${i === head ? 'bg-white' : s.on ? 'bg-rose-500' : 'bg-[#222836]'}`}
-                    />
-                  ))}
+
+              {/* Always-visible Polyrhythmic Drift Strip */}
+              <div
+                className="flex items-center gap-1 overflow-x-auto pt-0.5"
+                aria-label={`Step strip of ${lane.name}`}
+                data-testid={`lane-drift-strip-${idx}`}
+              >
+                <span className="text-[10px] font-mono text-[#8e9ab0] shrink-0 w-12">
+                  {lane.length}·{lane.division}
+                </span>
+                <div className="flex gap-1 min-w-0">
+                  {lane.steps.map((s, i) => {
+                    const isHead = head === i;
+                    const isSelectedStep = selected && i === stepIdx;
+                    const chordCount = stepNotes(s).length;
+                    return (
+                      <button
+                        key={i}
+                        type="button"
+                        aria-label={`${lane.name} step ${i + 1}${s.on ? (chordCount > 1 ? ` chord (${chordCount} notes)` : ` ${noteName(s.midi)}`) : ' off'}`}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          setSelLaneId(lane.id);
+                          setSelStep(i);
+                        }}
+                        onDoubleClick={(e) => {
+                          e.stopPropagation();
+                          updateStep(lane, i, { on: !s.on });
+                        }}
+                        title={`Step ${i + 1}${s.on ? `: ${stepNotes(s).map(noteName).join(' ')}` : ' (off)'}${s.ratchets > 1 ? ` · ×${s.ratchets}` : ''}${s.probability < 1 ? ` · ${Math.round(s.probability * 100)}%` : ''} (double-click to toggle)`}
+                        className={`relative h-5 min-w-[16px] px-0.5 rounded-sm border text-[9px] font-mono flex items-center justify-center shrink-0 transition-colors cursor-pointer ${
+                          isHead
+                            ? 'bg-white text-black border-white font-bold'
+                            : s.on
+                              ? s.tie
+                                ? 'bg-sky-500/40 text-sky-100 border-sky-400/70'
+                                : chordCount > 1
+                                  ? 'bg-fuchsia-500/35 text-fuchsia-100 border-fuchsia-400/70'
+                                  : 'bg-rose-500/35 text-rose-100 border-rose-500/70'
+                              : i % 4 === 0
+                                ? 'bg-[#161b29] text-[#5e6a82] border-[#262e42]'
+                                : 'bg-[#0b0d12] text-[#454f63] border-[#1d2332]'
+                        } ${isSelectedStep ? 'ring-1 ring-sky-400' : ''}`}
+                      >
+                        {s.on ? (s.tie ? '—' : chordCount > 1 ? `C${chordCount}` : s.ratchets > 1 ? `×${s.ratchets}` : '●') : i + 1}
+                        {s.on && s.glide && (
+                          <span aria-hidden="true" className="absolute -top-0.5 -right-0.5 w-1.5 h-1.5 rounded-full bg-sky-400" />
+                        )}
+                      </button>
+                    );
+                  })}
                 </div>
-              )}
+              </div>
             </div>
           );
         })}
       </div>
 
-      {/* Note grid */}
+      {/* Note Grid (Polyphonic Chord Stacking + Single Note Mode) */}
       {selLane && step && (
         <section className={panelCls} aria-label={`Note grid for ${selLane.name}`}>
-          <div className="flex flex-wrap items-center gap-2">
-            <span className={headCls}>Note Grid — {selLane.name}</span>
-            <button type="button" aria-label="Scroll notes up an octave" className={btnCls} onClick={() => setRangeShift((s) => Math.min(60, s + 12))}>
-              Oct +
-            </button>
-            <button type="button" aria-label="Scroll notes down an octave" className={btnCls} onClick={() => setRangeShift((s) => Math.max(-36, s - 12))}>
-              Oct −
-            </button>
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex flex-wrap items-center gap-2">
+              <span className={headCls}>Note Grid — {selLane.name}</span>
+              <button type="button" aria-label="Scroll notes up an octave" className={btnCls} onClick={() => setRangeShift((s) => Math.min(60, s + 12))}>
+                Oct +
+              </button>
+              <button type="button" aria-label="Scroll notes down an octave" className={btnCls} onClick={() => setRangeShift((s) => Math.max(-36, s - 12))}>
+                Oct −
+              </button>
+            </div>
+            <div className="inline-flex items-center gap-1" role="group" aria-label="Note grid input mode">
+              <span className="text-[11px] text-[#8e9ab0]">Grid:</span>
+              <button
+                type="button"
+                aria-pressed={gridMode === 'chord'}
+                onClick={() => setGridMode('chord')}
+                className={toggleCls(gridMode === 'chord', 'border-fuchsia-500 bg-fuchsia-500/20 text-fuchsia-200 font-semibold')}
+              >
+                <Layers size={12} /> Chord Stack
+              </button>
+              <button
+                type="button"
+                aria-pressed={gridMode === 'single'}
+                onClick={() => setGridMode('single')}
+                className={toggleCls(gridMode === 'single', 'border-rose-500 bg-rose-500/20 text-rose-200 font-semibold')}
+              >
+                Single
+              </button>
+            </div>
           </div>
+
           <div className="overflow-auto max-h-[420px] border border-[#222836] rounded" data-testid="polyseq-grid-scroll">
             <div style={{ width: 44 + selLane.length * CELL }}>
               {rows.map((m) => (
@@ -425,7 +599,9 @@ export function PolySeqScreen({ pattern, onChange, isPlaying, onTogglePlay, play
                     {noteName(m)}
                   </div>
                   {selLane.steps.map((s, i) => {
-                    const active = s.on && s.midi === m;
+                    const notesInStep = stepNotes(s);
+                    const active = notesInStep.includes(m);
+                    const isChordCell = active && notesInStep.length > 1;
                     const playing = playheads[selLane.id] === i;
                     const outOfKey = !isInKey(m, keyOf(pattern), pattern.customScales ?? []);
                     return (
@@ -437,13 +613,21 @@ export function PolySeqScreen({ pattern, onChange, isPlaying, onTogglePlay, play
                         aria-pressed={active}
                         onClick={() => {
                           setSelStep(i);
-                          if (active) updateStep(selLane, i, { on: false });
-                          else updateStep(selLane, i, { on: true, midi: snapToPatternKey(pattern, m) });
+                          const snapped = snapToPatternKey(pattern, m);
+                          if (gridMode === 'chord') {
+                            replaceStep(selLane, i, toggleStepNote(s, snapped));
+                          } else if (active) {
+                            updateStep(selLane, i, { on: false, notes: undefined });
+                          } else {
+                            updateStep(selLane, i, { on: true, midi: snapped, notes: undefined });
+                          }
                         }}
-                        style={{ width: CELL, ...(active ? { opacity: 0.3 + 0.7 * s.velocity } : {}) }}
-                        className={`shrink-0 border-b border-r border-[#222836] ${
+                        style={{ width: CELL, ...(active ? { opacity: 0.35 + 0.65 * s.velocity } : {}) }}
+                        className={`shrink-0 border-b border-r border-[#222836] cursor-pointer ${
                           active
-                            ? 'bg-rose-500'
+                            ? isChordCell
+                              ? 'bg-fuchsia-500'
+                              : 'bg-rose-500'
                             : playing
                               ? 'bg-white/15'
                               : i === stepIdx
@@ -451,10 +635,10 @@ export function PolySeqScreen({ pattern, onChange, isPlaying, onTogglePlay, play
                                 : outOfKey
                                   ? 'bg-[#07080b]'
                                   : isBlack(m)
-                                  ? 'bg-[#0b0d12]'
-                                  : i % 4 === 0
-                                    ? 'bg-[#141824]'
-                                    : 'bg-[#10131b]'
+                                    ? 'bg-[#0b0d12]'
+                                    : i % 4 === 0
+                                      ? 'bg-[#141824]'
+                                      : 'bg-[#10131b]'
                         } ${active && i === stepIdx ? 'outline outline-1 outline-white' : ''}`}
                       />
                     );
@@ -485,7 +669,7 @@ export function PolySeqScreen({ pattern, onChange, isPlaying, onTogglePlay, play
                 <div key={i} className="relative" style={{ width: CELL }} aria-label={`Velocity step ${i + 1}: ${s.on ? Math.round(s.velocity * 127) : 'off'}`}>
                   {s.on && (
                     <div
-                      className={`absolute bottom-0 left-[3px] right-[3px] rounded-t ${playheads[selLane.id] === i ? 'bg-white' : 'bg-rose-500'}`}
+                      className={`absolute bottom-0 left-[3px] right-[3px] rounded-t ${playheads[selLane.id] === i ? 'bg-white' : stepNotes(s).length > 1 ? 'bg-fuchsia-500' : 'bg-rose-500'}`}
                       style={{ height: `${s.velocity * 100}%` }}
                     />
                   )}
@@ -494,7 +678,7 @@ export function PolySeqScreen({ pattern, onChange, isPlaying, onTogglePlay, play
             </div>
           </div>
 
-          {/* Step inspector */}
+          {/* Step Inspector (with 1-click Triad / 7th Chord Stacking) */}
           <div className="flex flex-wrap items-center gap-3 border-t border-[#222836] pt-2" role="group" aria-label={`Step inspector, step ${stepIdx + 1}`}>
             <span className={headCls}>Step {stepIdx + 1}</span>
             <label className={labelCls}>
@@ -507,18 +691,62 @@ export function PolySeqScreen({ pattern, onChange, isPlaying, onTogglePlay, play
               On
             </label>
             <label className={labelCls}>
-              Note
+              Root
               <input
                 type="number"
                 min={0}
                 max={127}
                 value={step.midi}
                 aria-label="Step MIDI note"
-                onChange={(e) => updateStep(selLane, stepIdx, { midi: snapToPatternKey(pattern, Number(e.target.value)) })}
+                onChange={(e) => {
+                  const nextRoot = snapToPatternKey(pattern, Number(e.target.value));
+                  const delta = nextRoot - step.midi;
+                  const shiftedNotes =
+                    step.notes && step.notes.length > 1
+                      ? step.notes.map((n) => snapToPatternKey(pattern, clampInt(n + delta, 0, 127)))
+                      : undefined;
+                  updateStep(selLane, stepIdx, { midi: nextRoot, notes: shiftedNotes });
+                }}
                 className={`${selectCls} w-14`}
               />
-              <span className="font-mono">{noteName(step.midi)}</span>
+              <span className="font-mono text-[#e8ecf4]" data-testid="step-notes-label">
+                {activeStepNotes.length > 0 ? activeStepNotes.map(noteName).join(' · ') : noteName(step.midi)}
+              </span>
             </label>
+            <div className="inline-flex items-center gap-1" role="group" aria-label="Step chord helpers">
+              <button
+                type="button"
+                aria-label="Stack triad on step"
+                onClick={() => {
+                  const chord = buildScaleChord(pattern, step.midi, 3);
+                  updateStep(selLane, stepIdx, { on: true, midi: chord[0], notes: chord });
+                }}
+                className={btnCls}
+              >
+                +Triad
+              </button>
+              <button
+                type="button"
+                aria-label="Stack 7th chord on step"
+                onClick={() => {
+                  const chord = buildScaleChord(pattern, step.midi, 4);
+                  updateStep(selLane, stepIdx, { on: true, midi: chord[0], notes: chord });
+                }}
+                className={btnCls}
+              >
+                +7th
+              </button>
+              {activeStepNotes.length > 1 && (
+                <button
+                  type="button"
+                  aria-label="Collapse chord to single note"
+                  onClick={() => updateStep(selLane, stepIdx, { notes: undefined })}
+                  className={btnCls}
+                >
+                  Mono
+                </button>
+              )}
+            </div>
             <label className={labelCls}>
               Velocity
               <input
@@ -640,7 +868,15 @@ export function PolySeqScreen({ pattern, onChange, isPlaying, onTogglePlay, play
         </section>
       )}
 
-      {selLane && <EvolvePanel pattern={pattern} lane={selLane} onChange={onChange} />}
+      {selLane && (
+        <EvolvePanel
+          pattern={pattern}
+          lane={selLane}
+          onChange={onChange}
+          onEvolveNow={onEvolveNow}
+          onResetEvolved={onResetEvolved}
+        />
+      )}
 
       {/* CC lanes */}
       {selLane && (

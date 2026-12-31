@@ -39,17 +39,22 @@ import {
 import { mapKnobToParamList, mapKnobToSlotTarget } from './engine/plugins/knobMapping';
 import { HarmonyLabScreen } from './components/HarmonyLabScreen';
 import { PolySeqScreen } from './components/PolySeqScreen';
+import type { PolySwitchMode } from './components/PolySeqFamilyBar';
 import { PolySeqDriver } from './engine/polyseq/driver';
 import { createLane, createPattern, createStep, type PolyPattern } from './engine/polyseq/types';
 import { eventToMidiMessages, panicMessages } from './engine/polyseq/midiOut';
 import { buildPolyMidi, exportLengthBeats } from './engine/polyseq/midiExport';
 import { applyPolyControl, bindControl, controlKind, findControlForCc, listControls, PolyCcTracker, sanitizeBindings, unbindControl, type PolyBindings } from './engine/polyseq/midiMap';
 import { downloadMidi } from './engine/harmony/midiFile';
-import { captureSnapshot, createBank, editFamily, playFamily, updateEditPattern, type PolyBank } from './engine/polyseq/bank';
+import { captureSnapshot, createBank, editFamily, playFamily, setPlayTarget, updateEditPattern, type PolyBank } from './engine/polyseq/bank';
 import { PianoRollScreen } from './components/PianoRollScreen';
 import { LoopCirclesScreen } from './components/LoopCirclesScreen';
 import { EmulatorHubScreen } from './components/EmulatorHubScreen';
 import { StageRackPanel, type StageRackHandle } from './features/stageRack/StageRackPanel';
+import { HyperRiffScreen } from './components/HyperRiffScreen';
+import { StyleMakerScreen } from './components/StyleMakerScreen';
+import { detectChordFromPitches, type LiveChord } from './engine/stylemaker/yamahaStyle';
+import type { ParsedMidiFile } from './engine/harmony/midiImporter';
 import { EMULATOR_MENU_ITEMS, prepareTakeChannels, type EmulatorViewId } from './engine/fm1/fm1Catalog';
 import { fm1Host } from './engine/fm1/fm1Host';
 import { HeldKeyNotes, resolveEmulatorNoteTarget } from './engine/fm1/emulatorInput';
@@ -565,7 +570,7 @@ function isTextEntryTarget(el: Element | null): boolean {
   return false;
 }
 
-type ActiveScreen = 'sampler' | 'chop' | 'sequencer' | 'pianoroll' | 'synth' | 'torus' | 'mixer' | 'harmony' | 'loops' | 'crte' | 'polyseq' | 'fm1' | 'stagerack';
+type ActiveScreen = 'sampler' | 'chop' | 'sequencer' | 'pianoroll' | 'synth' | 'torus' | 'mixer' | 'harmony' | 'loops' | 'crte' | 'polyseq' | 'fm1' | 'stagerack' | 'audiotomidi' | 'stylemaker';
 
 /** Keep existing keyboard shortcuts stable as views are added. */
 const SCREEN_HOTKEY_ORDER: readonly ActiveScreen[] = [
@@ -1330,6 +1335,11 @@ export default function App() {
   polyFollowClockRef.current = polyFollowClock;
   const [polyPlaying, setPolyPlaying] = useState(false);
   const [polyPlayheads, setPolyPlayheads] = useState<Record<string, number>>({});
+  const [polySwitchMode, setPolySwitchMode] = useState<PolySwitchMode>('nextBar');
+  const polySwitchModeRef = useRef<PolySwitchMode>('nextBar');
+  polySwitchModeRef.current = polySwitchMode;
+  const [polyQueuedPlayId, setPolyQueuedPlayId] = useState<string | null>(null);
+  const polySkipPhaseResetRef = useRef(false);
   const [pluginChains, setPluginChains] = useState<PluginChains>({});
   const pluginChainsRef = useRef<PluginChains>(pluginChains);
   const [insertsPanelOpen, setInsertsPanelOpen] = useState(false);
@@ -1854,6 +1864,7 @@ export default function App() {
       mpcAudio.cancelScheduledNotes();
       setPolyPlaying(false);
       setPolyPlayheads({});
+      setPolyQueuedPlayId(null);
       return;
     }
     if (!ensureAudioReady() || !mpcAudio.ctx) return;
@@ -1891,7 +1902,7 @@ export default function App() {
           vel,
           e.time,
           e.durationSec,
-          `poly:${e.laneId}`,
+          `poly:${e.laneId}:${e.midi}`,
           undefined,
           patchOverride,
           e.glide && prevMidi !== undefined && prevMidi !== e.midi ? midiNumberToNoteName(prevMidi) : undefined
@@ -1908,10 +1919,43 @@ export default function App() {
 
   useEffect(() => () => polyDriverRef.current?.stop(), []);
 
-  // Switching the play target restarts the lanes from step 1 so the new family enters cleanly.
+  // Switching the play target restarts the lanes from step 1 unless already committed cleanly at a bar boundary.
   useEffect(() => {
+    if (polySkipPhaseResetRef.current) {
+      polySkipPhaseResetRef.current = false;
+      return;
+    }
     polyDriverRef.current?.resetPhase();
   }, [polyBank.playId]);
+
+  const handleRequestPolyPlayFamily = useCallback((familyId: string) => {
+    const driver = polyDriverRef.current;
+    if (driver?.running && polySwitchModeRef.current === 'nextBar' && polyBankRef.current.playId !== familyId) {
+      setPolyQueuedPlayId(familyId);
+      driver.queueSwitch(() => {
+        polySkipPhaseResetRef.current = true;
+        setPolyBank((b) => setPlayTarget(b, familyId));
+        setPolyQueuedPlayId(null);
+      });
+      return;
+    }
+    driver?.cancelQueuedSwitch();
+    setPolyQueuedPlayId(null);
+    setPolyBank((b) => setPlayTarget(b, familyId));
+  }, []);
+
+  const handlePolyAlignAll = useCallback(() => {
+    polyDriverRef.current?.resetPhase();
+    setPolyPlayheads({});
+  }, []);
+
+  const handlePolyEvolveNow = useCallback((laneId?: string) => {
+    polyDriverRef.current?.evolveNow(laneId);
+  }, []);
+
+  const handlePolyResetEvolved = useCallback((laneId?: string) => {
+    polyDriverRef.current?.resetEvolved(laneId);
+  }, []);
 
   const capturePolySnapshot = useCallback(() => {
     const b = polyBankRef.current;
@@ -8155,6 +8199,45 @@ export default function App() {
       destination: mpcAudio.getSubmixBus('sub1') ?? mpcAudio.ctx?.destination ?? null,
     };
   }, [ensureAudioReady]);
+
+  // HyperRiff Audio-to-MIDI & Yamaha Style Maker state + handoffs
+  const [incomingStyleMidi, setIncomingStyleMidi] = useState<{
+    parsed: ParsedMidiFile;
+    name: string;
+    token: number;
+  } | null>(null);
+  const [styleLiveChord, setStyleLiveChord] = useState<LiveChord | null>(null);
+  const heldStyleNotesRef = useRef<Set<number>>(new Set());
+
+  const handleLoadSelectedPadForRiff = useCallback(async () => {
+    ensureAudioReady();
+    const pad = findPadById(selectedPadIdRef.current);
+    const buffer = mpcAudio.ensurePadBuffer(pad);
+    if (!buffer) return null;
+    const mono = new Float32Array(buffer.length);
+    for (let c = 0; c < buffer.numberOfChannels; c++) {
+      const ch = buffer.getChannelData(c);
+      for (let i = 0; i < buffer.length; i++) mono[i] += ch[i] / buffer.numberOfChannels;
+    }
+    return { samples: mono, sampleRate: buffer.sampleRate, name: pad.name };
+  }, [ensureAudioReady, findPadById]);
+
+  const handleSendRiffToPolySeq = useCallback(
+    (nextPattern: PolyPattern) => {
+      setPolyPattern(nextPattern);
+      setActiveScreen('polyseq');
+      notify(`Sent "${nextPattern.name}" to Poly Seq.`, 'success');
+    },
+    [notify, setPolyPattern]
+  );
+
+  const handleSendRiffToStyleMaker = useCallback(
+    (parsed: ParsedMidiFile, name: string) => {
+      setIncomingStyleMidi({ parsed, name, token: Date.now() });
+      setActiveScreen('stylemaker');
+    },
+    []
+  );
   const releaseAllStageRackNotes = useCallback(() => {
     for (const m of heldStageRackKeysRef.current.releaseAll()) stageRackRef.current?.noteOff(m);
     for (const m of keybedStageRackNotesRef.current.values()) stageRackRef.current?.noteOff(m);
@@ -9168,6 +9251,8 @@ export default function App() {
     { id: 'crte', label: 'CRTE Granular' },
     { id: 'stagerack', label: 'Stage Rack' },
     { id: 'polyseq', label: 'Poly Seq' },
+    { id: 'audiotomidi', label: 'Audio→MIDI' },
+    { id: 'stylemaker', label: 'Style Maker' },
     { id: 'fm1', label: 'Emulators' },
   ];
 
@@ -9207,7 +9292,7 @@ export default function App() {
             <nav
               ref={desktopViews}
               aria-label="Workstation Views"
-              className="flex items-center gap-3 2xl:gap-5 overflow-x-auto no-scrollbar min-w-0"
+              className="flex items-center gap-2.5 2xl:gap-4 overflow-x-auto no-scrollbar min-w-0"
             >
               {navItems
                 .filter((item) => item.id !== 'fm1')
@@ -10363,6 +10448,13 @@ export default function App() {
                 onTogglePlay={togglePolyPlay}
                 playheads={polyPlayheads}
                 targetOptions={polyTargetOptions}
+                onAlignAll={handlePolyAlignAll}
+                onEvolveNow={handlePolyEvolveNow}
+                onResetEvolved={handlePolyResetEvolved}
+                switchMode={polySwitchMode}
+                onSwitchModeChange={setPolySwitchMode}
+                queuedPlayId={polyQueuedPlayId}
+                onRequestPlayFamily={handleRequestPolyPlayFamily}
               />
             )}
 
@@ -10381,6 +10473,32 @@ export default function App() {
               <StageRackPanel
                 ref={stageRackRef}
                 resolveAudioTarget={resolveStageRackAudioTarget}
+              />
+            )}
+
+            {activeScreen === 'audiotomidi' && (
+              <HyperRiffScreen
+                resolveAudioTarget={resolveStageRackAudioTarget}
+                selectedPadLabel={selectedPadId}
+                onLoadSelectedPad={handleLoadSelectedPadForRiff}
+                onSendToPolySeq={handleSendRiffToPolySeq}
+                onSendToPianoRoll={(evs, riffBpm) => {
+                  if (Number.isFinite(riffBpm) && riffBpm >= 40 && riffBpm <= 240) {
+                    setBpm(Math.round(riffBpm));
+                  }
+                  handleSendHarmonyToPianoRoll(evs, 'HyperRiff', 'pluck');
+                }}
+                onSendToStyleMaker={handleSendRiffToStyleMaker}
+                onNotify={notify}
+              />
+            )}
+
+            {activeScreen === 'stylemaker' && (
+              <StyleMakerScreen
+                resolveAudioTarget={resolveStageRackAudioTarget}
+                incomingMidi={incomingStyleMidi}
+                externalChord={styleLiveChord}
+                onNotify={notify}
               />
             )}
 
@@ -10742,6 +10860,15 @@ export default function App() {
           }}
           onNoteOn={(n, v) => {
             const midi = noteNameToMidi(n);
+            if (activeScreenRef.current === 'stylemaker') {
+              heldStyleNotesRef.current.add(midi);
+              const held = [...heldStyleNotesRef.current];
+              if (held.length >= 2) {
+                setStyleLiveChord(detectChordFromPitches(held));
+              } else {
+                setStyleLiveChord({ root: ((midi % 12) + 12) % 12, quality: 'maj' });
+              }
+            }
             if (activeScreenRef.current === 'stagerack') {
               stageRackRef.current?.noteOn(midi, v ?? 0.84);
               keybedStageRackNotesRef.current.set(n, midi);
@@ -10754,6 +10881,7 @@ export default function App() {
             triggerNoteOn(n, v);
           }}
           onNoteOff={(n) => {
+            heldStyleNotesRef.current.delete(noteNameToMidi(n));
             const stageMidi = keybedStageRackNotesRef.current.get(n);
             if (stageMidi !== undefined) {
               keybedStageRackNotesRef.current.delete(n);

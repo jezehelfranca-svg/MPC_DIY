@@ -1,4 +1,11 @@
-import { collectEvents, createPlayerState, type PlayerState, type PolyEvent } from './player';
+import {
+  collectEvents,
+  createPlayerState,
+  evolveLaneInState,
+  resetEvolvedInState,
+  type PlayerState,
+  type PolyEvent,
+} from './player';
 import { laneStepSec, type PolyLane, type PolyPattern } from './types';
 
 export const POLY_TICK_MS = 25;
@@ -16,6 +23,11 @@ export interface PolyDriverDeps {
   clearTimer?: (h: unknown) => void;
 }
 
+interface PendingSwitch {
+  atTime: number;
+  commit: () => void;
+}
+
 /**
  * Lookahead scheduler for a PolyPattern. The pattern is read through `getPattern` on every tick,
  * so lane edits (length, division, steps, mute) take effect live without restarting.
@@ -24,6 +36,7 @@ export class PolySeqDriver {
   private state: PlayerState | null = null;
   private handle: unknown = null;
   private ccByLane = new Map<string, Record<number, number>>();
+  private pendingSwitch: PendingSwitch | null = null;
 
   constructor(
     private readonly getPattern: () => PolyPattern,
@@ -34,24 +47,66 @@ export class PolySeqDriver {
     return this.state !== null;
   }
 
+  get hasQueuedSwitch(): boolean {
+    return this.pendingSwitch !== null;
+  }
+
   start(): void {
     if (this.state) return;
     this.state = createPlayerState(this.deps.now() + POLY_START_OFFSET_SEC);
     this.ccByLane.clear();
+    this.pendingSwitch = null;
     this.loop();
   }
 
   stop(): void {
     this.state = null;
+    this.pendingSwitch = null;
     if (this.handle != null) (this.deps.clearTimer ?? ((h) => clearTimeout(h as number)))(this.handle);
     this.handle = null;
   }
 
-  /** Restart every lane from step 1 at the next scheduling moment (used when the play target switches). */
-  resetPhase(): void {
+  /** Restart every lane from step 1 at the next scheduling moment (Sequentive Re-Align / pattern entry). */
+  resetPhase(atTime?: number): void {
     if (!this.state) return;
-    this.state = createPlayerState(this.deps.now() + POLY_START_OFFSET_SEC);
+    const t = atTime ?? this.deps.now() + POLY_START_OFFSET_SEC;
+    this.state = createPlayerState(t);
     this.ccByLane.clear();
+  }
+
+  /**
+   * Queue a pattern switch to happen seamlessly on the next bar boundary (`barBeats`, default 4 beats)
+   * without losing the beat (Sequentive "Next Bar" mode).
+   */
+  queueSwitch(commit: () => void, barBeats = 4): number {
+    if (!this.state) {
+      commit();
+      return this.deps.now();
+    }
+    const pattern = this.getPattern();
+    const barSec = (60 / Math.max(1, pattern.bpm)) * Math.max(1, barBeats);
+    const now = this.deps.now();
+    const elapsed = Math.max(0, now - this.state.startTime);
+    const nextBarIndex = Math.floor(elapsed / barSec) + 1;
+    const atTime = this.state.startTime + nextBarIndex * barSec;
+    this.pendingSwitch = { atTime, commit };
+    return atTime;
+  }
+
+  cancelQueuedSwitch(): void {
+    this.pendingSwitch = null;
+  }
+
+  /** Trigger one immediate deterministic evolution pass on live state (all evolving lanes or one lane). */
+  evolveNow(laneId?: string): void {
+    if (!this.state) return;
+    evolveLaneInState(this.state, this.getPattern(), laneId);
+  }
+
+  /** Reset live evolved mutations back to the authored pattern (all lanes or one lane). */
+  resetEvolved(laneId?: string): void {
+    if (!this.state) return;
+    resetEvolvedInState(this.state, laneId);
   }
 
   /**
@@ -64,6 +119,7 @@ export class PolySeqDriver {
     const pattern = this.getPattern();
     this.state = createPlayerState(start);
     this.ccByLane.clear();
+    this.pendingSwitch = null;
     const b = Math.max(0, beats);
     for (const lane of pattern.lanes) {
       const stepSec = laneStepSec(pattern.bpm, lane.division);
@@ -87,7 +143,7 @@ export class PolySeqDriver {
       if (!ov) return lane;
       return {
         ...lane,
-        steps: ov.steps.map((s) => ({ ...s })),
+        steps: ov.steps.map((s) => ({ ...s, ...(s.notes ? { notes: [...s.notes] } : {}) })),
         ccLanes: lane.ccLanes.map((c, i) => ({ ...c, values: [...(ov.cc[i] ?? c.values)] })),
       };
     });
@@ -96,7 +152,28 @@ export class PolySeqDriver {
   /** Run one scheduling pass (exposed for tests). */
   tick(): void {
     if (!this.state) return;
-    const events = collectEvents(this.state, this.getPattern(), this.deps.now() + POLY_LOOKAHEAD_SEC);
+    const windowEnd = this.deps.now() + POLY_LOOKAHEAD_SEC;
+    const pending = this.pendingSwitch;
+
+    if (pending && pending.atTime <= windowEnd) {
+      // Finish scheduling events strictly before the bar boundary on the outgoing pattern
+      const preEvents = collectEvents(this.state, this.getPattern(), pending.atTime - 1e-6);
+      this.dispatchEvents(preEvents);
+      // Commit the queued pattern switch cleanly at the exact bar boundary
+      this.pendingSwitch = null;
+      pending.commit();
+      this.state = createPlayerState(pending.atTime);
+      this.ccByLane.clear();
+      const postEvents = collectEvents(this.state, this.getPattern(), windowEnd);
+      this.dispatchEvents(postEvents);
+      return;
+    }
+
+    const events = collectEvents(this.state, this.getPattern(), windowEnd);
+    this.dispatchEvents(events);
+  }
+
+  private dispatchEvents(events: PolyEvent[]): void {
     for (const e of events) {
       let cc = this.ccByLane.get(e.laneId);
       if (!cc) this.ccByLane.set(e.laneId, (cc = {}));

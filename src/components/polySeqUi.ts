@@ -1,6 +1,6 @@
 import { sanitizeBounds, createEvolve, type Bounds, type EvolveParam, type LaneEvolve } from '../engine/polyseq/evolve';
-import { DEFAULT_KEY, quantizeMidi, sanitizeIntervals, type ScaleKey } from '../engine/polyseq/scales';
-import { polyId, type PolyPattern } from '../engine/polyseq/types';
+import { DEFAULT_KEY, quantizeMidi, sanitizeIntervals, stepInKey, type ScaleKey } from '../engine/polyseq/scales';
+import { clampInt, polyId, type PolyPattern } from '../engine/polyseq/types';
 
 export type BoundedParam = Exclude<EvolveParam, 'glide'>;
 
@@ -19,6 +19,20 @@ export const keyOf = (p: PolyPattern): ScaleKey => p.key ?? DEFAULT_KEY;
 /** Snap a note to the pattern's key. */
 export function snapToPatternKey(p: PolyPattern, midi: number): number {
   return quantizeMidi(midi, keyOf(p), p.customScales ?? []);
+}
+
+/** Build an in-key diatonic triad (3 notes) or 7th chord (4 notes) above `rootMidi`. */
+export function buildScaleChord(p: PolyPattern, rootMidi: number, voices: 3 | 4): number[] {
+  const key = keyOf(p);
+  const custom = p.customScales ?? [];
+  const root = quantizeMidi(rootMidi, key, custom);
+  // In chromatic scale, build a minor triad/7th; in any named/custom scale, stack scale thirds (+2, +4, +6 degrees)
+  if (key.scaleId === 'chromatic') {
+    const offsets = voices === 4 ? [0, 3, 7, 10] : [0, 3, 7];
+    return offsets.map((o) => clampInt(root + o, 0, 127));
+  }
+  const degrees = voices === 4 ? [0, 2, 4, 6] : [0, 2, 4];
+  return Array.from(new Set(degrees.map((d) => stepInKey(root, d, key, custom)))).sort((a, b) => a - b);
 }
 
 /** Generative is ON unless explicitly false. */
@@ -65,4 +79,11 @@ export function withSwitch(e: LaneEvolve | undefined, param: EvolveParam, on: bo
 export function withAmount(e: LaneEvolve | undefined, pct: number): LaneEvolve {
   const ev = e ?? createEvolve();
   return { ...ev, amount: Math.min(1, Math.max(0, pct / 100)) };
+}
+
+export function withEveryLoops(e: LaneEvolve | undefined, loops: number): LaneEvolve {
+  const ev = e ?? createEvolve();
+  const n = clampInt(loops, 1, 16);
+  const { everyLoops: _drop, ...rest } = ev;
+  return n > 1 ? { ...rest, everyLoops: n } : rest;
 }

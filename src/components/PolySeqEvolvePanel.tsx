@@ -1,17 +1,17 @@
 import { useState } from 'react';
-import { ChevronDown, ChevronRight, Trash2 } from 'lucide-react';
-import { EVOLVE_PARAMS, type EvolveParam } from '../engine/polyseq/evolve';
+import { ChevronDown, ChevronRight, RotateCcw, Sparkles, Trash2 } from 'lucide-react';
+import { anyEvolve, evolveInterval, EVOLVE_PARAMS, type EvolveParam } from '../engine/polyseq/evolve';
 import { BUILTIN_SCALES, findScale } from '../engine/polyseq/scales';
 import type { PolyLane, PolyPattern } from '../engine/polyseq/types';
 import {
   EVOLVE_RANGES, isGenerative, keyOf, toggleInterval, withAmount, withBound, withDeletedScale,
-  withGenerative, withSavedScale, withSwitch, type BoundedParam,
+  withEveryLoops, withGenerative, withSavedScale, withSwitch, type BoundedParam,
 } from './polySeqUi';
 
 const selectCls =
   'bg-[#0b0d12] border border-[#222836] rounded px-1.5 py-1 text-xs text-[#e8ecf4] focus:outline-none focus:border-rose-500 min-w-0';
 const btnCls =
-  'inline-flex items-center gap-1 px-2 py-1 rounded border border-[#222836] bg-[#141824] text-xs text-[#e8ecf4] hover:border-rose-500/60 hover:bg-[#1a2030] transition-colors';
+  'inline-flex items-center gap-1 px-2 py-1 rounded border border-[#222836] bg-[#141824] text-xs text-[#e8ecf4] hover:border-rose-500/60 hover:bg-[#1a2030] transition-colors cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed';
 const panelCls = 'bg-[#0e1118] border border-[#222836] rounded-lg p-3 flex flex-col gap-2 min-w-0';
 const labelCls = 'text-[11px] text-[#8e9ab0] flex items-center gap-1.5';
 const headCls = 'text-[11px] uppercase tracking-wider text-[#8e9ab0] font-semibold';
@@ -91,7 +91,7 @@ export function ScalePanel({ pattern, onChange }: { pattern: PolyPattern; onChan
           onChange={(e) => setName(e.target.value)}
           className={`${selectCls} w-28`}
         />
-        <div className="flex gap-1">
+        <div className="flex flex-wrap gap-1">
           {PCS.map((n, i) => (
             <button
               key={n}
@@ -120,11 +120,17 @@ export function ScalePanel({ pattern, onChange }: { pattern: PolyPattern; onChan
 }
 
 export function EvolvePanel({
-  pattern, lane, onChange,
+  pattern,
+  lane,
+  onChange,
+  onEvolveNow,
+  onResetEvolved,
 }: {
   pattern: PolyPattern;
   lane: PolyLane;
   onChange: (p: PolyPattern) => void;
+  onEvolveNow?: (laneId: string) => void;
+  onResetEvolved?: (laneId: string) => void;
 }) {
   const [open, setOpen] = useState(false);
   const ev = lane.evolve;
@@ -132,18 +138,53 @@ export function EvolvePanel({
     onChange({ ...pattern, lanes: pattern.lanes.map((l) => (l.id === lane.id ? { ...l, evolve: fn(l.evolve) } : l)) });
   const defaults = withAmount(undefined, 30);
   const e = ev ?? defaults;
+  const interval = evolveInterval(e);
+  const active = anyEvolve(ev);
+
   return (
     <section className={panelCls} aria-label={`Evolve ${lane.name}`}>
-      <button
-        type="button"
-        aria-expanded={open}
-        aria-label={`Evolve section for ${lane.name}`}
-        onClick={() => setOpen((o) => !o)}
-        className={`${btnCls} self-start`}
-      >
-        {open ? <ChevronDown size={12} /> : <ChevronRight size={12} />}
-        Evolve — {lane.name}
-      </button>
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <button
+          type="button"
+          aria-expanded={open}
+          aria-label={`Evolve section for ${lane.name}`}
+          onClick={() => setOpen((o) => !o)}
+          className={btnCls}
+        >
+          {open ? <ChevronDown size={12} /> : <ChevronRight size={12} />}
+          Evolve — {lane.name}
+          {active && (
+            <span className="ml-1 px-1.5 py-0.25 rounded bg-emerald-500/20 text-emerald-200 text-[10px] font-semibold">
+              Every {interval} {interval === 1 ? 'loop' : 'loops'}
+            </span>
+          )}
+        </button>
+        <div className="flex flex-wrap items-center gap-1.5">
+          {onEvolveNow && (
+            <button
+              type="button"
+              aria-label={`Evolve ${lane.name} once`}
+              disabled={!active}
+              onClick={() => onEvolveNow(lane.id)}
+              className={`${btnCls} border-emerald-500/50 bg-emerald-500/10 text-emerald-200`}
+            >
+              <Sparkles size={12} /> Evolve Once
+            </button>
+          )}
+          {onResetEvolved && (
+            <button
+              type="button"
+              aria-label={`Reset evolved state of ${lane.name}`}
+              disabled={!active}
+              onClick={() => onResetEvolved(lane.id)}
+              className={btnCls}
+            >
+              <RotateCcw size={12} /> Reset
+            </button>
+          )}
+        </div>
+      </div>
+
       {open && (
         <div className="flex flex-col gap-1.5">
           {EVOLVE_PARAMS.map((p: EvolveParam) => (
@@ -179,19 +220,34 @@ export function EvolvePanel({
                 })}
             </div>
           ))}
-          <label className={labelCls}>
-            Amount
-            <input
-              type="range"
-              min={0}
-              max={100}
-              value={Math.round(e.amount * 100)}
-              aria-label="Evolve amount percent"
-              onChange={(ev2) => setEvolve((cur) => withAmount(cur, Number(ev2.target.value)))}
-              className="w-32 accent-rose-500"
-            />
-            <span className="font-mono w-9">{Math.round(e.amount * 100)}%</span>
-          </label>
+          <div className="flex flex-wrap items-center gap-4 pt-1 border-t border-[#1e2433]">
+            <label className={labelCls}>
+              Amount
+              <input
+                type="range"
+                min={0}
+                max={100}
+                value={Math.round(e.amount * 100)}
+                aria-label="Evolve amount percent"
+                onChange={(ev2) => setEvolve((cur) => withAmount(cur, Number(ev2.target.value)))}
+                className="w-32 accent-rose-500"
+              />
+              <span className="font-mono w-9">{Math.round(e.amount * 100)}%</span>
+            </label>
+            <label className={labelCls}>
+              Every
+              <input
+                type="number"
+                min={1}
+                max={16}
+                value={interval}
+                aria-label="Evolve every N loops"
+                onChange={(ev2) => setEvolve((cur) => withEveryLoops(cur, Number(ev2.target.value) || 1))}
+                className={`${selectCls} w-14`}
+              />
+              <span>{interval === 1 ? 'loop' : 'loops'}</span>
+            </label>
+          </div>
         </div>
       )}
     </section>
