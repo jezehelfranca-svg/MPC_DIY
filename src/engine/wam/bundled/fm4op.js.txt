@@ -6,6 +6,7 @@
  * Schedules Note On/Off, Pitch Bend and All-Notes-Off directly on the Web Audio clock.
  */
 const MAX_VOICES = 8;
+const GAIN_SCALE = 0.28; // headroom for a five-note chord at high velocity
 const MOD_SCALE = 4; // modulation index at operator level 1.0 (in multiples of the modulator frequency)
 
 // Operators are numbered 1-4 in the UI (0-3 in code). `carriers` reach the output; `mods[t]` lists the operators
@@ -151,13 +152,26 @@ class Fm4OpWam {
     const ctx = this.audioContext;
     const output = ctx.createGain();
     const master = ctx.createGain();
-    master.gain.value = this.params.gain * 0.5;
+    master.gain.value = this.params.gain * GAIN_SCALE;
     const tone = ctx.createBiquadFilter();
     tone.type = 'lowpass';
     tone.frequency.value = this.params.cutoff;
     tone.Q.value = 0.707;
     tone.connect(master);
-    master.connect(output);
+    // A fast limiter catches the rare stacked-velocity peak without pumping normal playing.
+    if (typeof ctx.createDynamicsCompressor === 'function') {
+      const limiter = ctx.createDynamicsCompressor();
+      limiter.threshold.value = -4;
+      limiter.knee.value = 3;
+      limiter.ratio.value = 12;
+      limiter.attack.value = 0.002;
+      limiter.release.value = 0.12;
+      master.connect(limiter);
+      limiter.connect(output);
+      this._limiter = limiter;
+    } else {
+      master.connect(output);
+    }
     this._master = master;
     this._tone = tone;
 
@@ -213,7 +227,7 @@ class Fm4OpWam {
       if (self.destroyed) return;
       self.destroyed = true;
       self._allNotesOff(ctx.currentTime);
-      try { tone.disconnect(); master.disconnect(); output.disconnect(); } catch {}
+      try { tone.disconnect(); master.disconnect(); if (self._limiter) self._limiter.disconnect(); output.disconnect(); } catch {}
       self.guiListeners.clear();
     };
 
@@ -235,7 +249,7 @@ class Fm4OpWam {
     this.params[id] = value;
     const now = this.audioContext.currentTime;
     if (id === 'cutoff' && this._tone) this._tone.frequency.setTargetAtTime(value, now, 0.015);
-    else if (id === 'gain' && this._master) this._master.gain.setTargetAtTime(value * 0.5, now, 0.015);
+    else if (id === 'gain' && this._master) this._master.gain.setTargetAtTime(value * GAIN_SCALE, now, 0.015);
     for (const cb of this.guiListeners) cb(id, value);
   }
 
