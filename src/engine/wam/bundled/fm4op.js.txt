@@ -22,7 +22,10 @@ const ALGORITHMS = [
   { name: '4-Op: Additive', carriers: [0, 1, 2, 3], mods: {} },
 ];
 
-const BANKS = ['Factory'];
+const BANKS = ['Factory', 'Techno/Electro', 'User'];
+const USER_BANK = 2;
+const USER_SLOTS = 16;
+const USER_STORE_KEY = 'mpc_diy_fm4op_user_v1';
 
 // Op fields per operator: ratio (frequency multiple), level, attack, decay, sustain (fraction), release.
 const OP_FIELDS = [
@@ -92,7 +95,24 @@ const FACTORY = [
   { name: 'Tape Pad', p: patch(6, 0.1, [[1, 0.5, 0.5, 1.2, 0.8, 1.2], [2, 0.18, 0.6, 1.4, 0.6, 1.2], [1.005, 0.5, 0.5, 1.2, 0.8, 1.2], [3, 0.16, 0.7, 1.4, 0.55, 1.2]], 4200) },
 ];
 
-const BANK_PRESETS = [FACTORY];
+
+const TECHNO = [
+  { name: 'Init 2-Op', p: {} },
+  { name: 'Punch Bass', p: patch(0, 0.3, [[1, 0.95, 0.002, 0.22, 0.55, 0.06], [1, 0.7, 0.002, 0.09, 0.1, 0.05], [1, 0, 0.004, 0.4, 0, 0.2], [1, 0, 0.004, 0.4, 0, 0.2]], 2800) },
+  { name: 'Grind Bass', p: patch(2, 0.55, [[1, 0.95, 0.002, 0.3, 0.7, 0.08], [1, 0.75, 0.002, 0.2, 0.5, 0.06], [2, 0.6, 0.002, 0.12, 0.3, 0.05], [0.5, 0.5, 0.002, 0.3, 0.6, 0.06]], 2400) },
+  { name: 'Sub Tone', p: patch(0, 0, [[1, 0.95, 0.003, 0.5, 0.8, 0.1], [1, 0.12, 0.003, 0.2, 0.2, 0.08], [1, 0, 0.004, 0.4, 0, 0.2], [1, 0, 0.004, 0.4, 0, 0.2]], 1600) },
+  { name: 'Rave Stab', p: patch(3, 0.4, [[1, 0.85, 0.004, 0.28, 0.25, 0.1], [2, 0.6, 0.004, 0.2, 0.15, 0.08], [1.01, 0.5, 0.004, 0.22, 0.1, 0.08], [3, 0.4, 0.004, 0.14, 0, 0.06]], 7500) },
+  { name: 'Chord Stab', p: patch(5, 0.15, [[1, 0.7, 0.003, 0.3, 0.2, 0.12], [1.5, 0.6, 0.003, 0.3, 0.2, 0.12], [2, 0.5, 0.003, 0.3, 0.2, 0.12], [1, 0.45, 0.003, 0.15, 0, 0.08]], 6500) },
+  { name: 'Zap Lead', p: patch(1, 0.5, [[1, 0.85, 0.002, 0.35, 0.6, 0.12], [4, 0.7, 0.002, 0.08, 0.05, 0.06], [2, 0.5, 0.002, 0.3, 0.5, 0.1], [3, 0.3, 0.002, 0.06, 0, 0.05]], 9500) },
+  { name: 'Hollow Lead', p: patch(0, 0.2, [[1, 0.85, 0.01, 0.4, 0.75, 0.15], [2, 0.3, 0.01, 0.4, 0.6, 0.12], [1, 0, 0.004, 0.4, 0, 0.2], [1, 0, 0.004, 0.4, 0, 0.2]], 8000) },
+  { name: 'Electro Bell', p: patch(1, 0, [[1, 0.8, 0.002, 0.9, 0, 0.35], [7, 0.55, 0.002, 0.3, 0, 0.15], [2, 0.5, 0.002, 0.7, 0, 0.3], [5, 0.3, 0.002, 0.2, 0, 0.1]], 13000) },
+  { name: 'Pluck Arp', p: patch(0, 0.1, [[1, 0.85, 0.002, 0.18, 0, 0.06], [3, 0.5, 0.002, 0.07, 0, 0.04], [1, 0, 0.004, 0.4, 0, 0.2], [1, 0, 0.004, 0.4, 0, 0.2]], 10000) },
+  { name: 'Robo Vox', p: patch(4, 0.35, [[1, 0.8, 0.02, 0.4, 0.7, 0.12], [3, 0.4, 0.02, 0.4, 0.6, 0.1], [5, 0.3, 0.02, 0.3, 0.5, 0.1], [2, 0.3, 0.02, 0.3, 0.5, 0.1]], 5200) },
+  { name: 'Hoover Stack', p: patch(6, 0.6, [[1, 0.8, 0.02, 0.6, 0.8, 0.2], [0.5, 0.6, 0.02, 0.6, 0.8, 0.2], [1.012, 0.8, 0.02, 0.6, 0.8, 0.2], [0.49, 0.6, 0.02, 0.6, 0.8, 0.2]], 6000) },
+  { name: 'Wide Pad', p: patch(6, 0.25, [[1, 0.6, 0.35, 1.0, 0.8, 0.9], [2, 0.2, 0.4, 1.2, 0.6, 0.9], [1.004, 0.6, 0.35, 1.0, 0.8, 0.9], [3, 0.18, 0.5, 1.2, 0.55, 0.9]], 5000) },
+];
+
+const BANK_PRESETS = [FACTORY, TECHNO];
 
 function midiToFreq(midi, bendSemitones = 0) {
   return 440 * Math.pow(2, (midi + bendSemitones - 69) / 12);
@@ -108,6 +128,32 @@ function activeOps(alg) {
   };
   for (const c of alg.carriers) visit(c);
   return seen;
+}
+
+/** Sound parameters only: bank and preset are where a sound came from, not part of it. */
+function isSoundParam(id) { return id !== 'bank' && id !== 'preset'; }
+
+function cleanSlots(raw) {
+  const out = new Array(USER_SLOTS).fill(null);
+  if (!Array.isArray(raw)) return out;
+  for (let i = 0; i < USER_SLOTS; i++) {
+    const slot = raw[i];
+    if (!slot || typeof slot !== 'object' || typeof slot.params !== 'object' || !slot.params) continue;
+    const p = {};
+    for (const [id, info] of Object.entries(PARAM_INFO)) {
+      const v = slot.params[id];
+      if (isSoundParam(id) && typeof v === 'number' && Number.isFinite(v)) p[id] = Math.max(info.minValue, Math.min(info.maxValue, v));
+    }
+    out[i] = { name: String(typeof slot.name === 'string' && slot.name.trim() ? slot.name : `User ${i + 1}`).slice(0, 24), params: p };
+  }
+  return out;
+}
+
+function loadStoredSlots() {
+  try {
+    if (typeof localStorage === 'undefined') return cleanSlots(null);
+    return cleanSlots(JSON.parse(localStorage.getItem(USER_STORE_KEY) || 'null'));
+  } catch { return cleanSlots(null); }
 }
 
 class Fm4OpWam {
@@ -145,6 +191,7 @@ class Fm4OpWam {
     this.voices = new Map();
     this.voiceOrder = [];
     this.guiListeners = new Set();
+    this.userSlots = loadStoredSlots();
     this.destroyed = false;
   }
 
@@ -180,9 +227,14 @@ class Fm4OpWam {
     const self = this;
     output.moduleId = this.moduleId;
     output.instanceId = this.instanceId;
-    output.getState = async () => ({ params: { ...self.params } });
+    output.getState = async () => ({ params: { ...self.params }, userSlots: JSON.parse(JSON.stringify(self.userSlots)) });
     output.setState = async (s) => { await self._applyState(s); };
-    output.getPresetNames = () => BANK_PRESETS.map((bank) => bank.map((pr) => pr.name));
+    output.getPresetNames = () => [
+      ...BANK_PRESETS.map((bank) => bank.map((pr) => pr.name)),
+      self.userSlots.map((slot, i) => (slot ? slot.name : `(empty ${i + 1})`)),
+    ];
+    output.saveUserSlot = (index, name) => self._saveUserSlot(index, name);
+    output.clearUserSlot = (index) => self._clearUserSlot(index);
     output.getParameterInfo = async (...ids) => {
       if (!ids || ids.length === 0) return { ...PARAM_INFO };
       const out = {};
@@ -253,10 +305,39 @@ class Fm4OpWam {
     for (const cb of this.guiListeners) cb(id, value);
   }
 
+  _persistSlots() {
+    try { if (typeof localStorage !== 'undefined') localStorage.setItem(USER_STORE_KEY, JSON.stringify(this.userSlots)); } catch {}
+    for (const cb of this.guiListeners) cb('userSlots', 0);
+  }
+
+  /** Stores the current sound in a user slot (saved with the project and in this browser). */
+  _saveUserSlot(index, name) {
+    const i = Math.round(index);
+    if (!(i >= 0 && i < USER_SLOTS)) return false;
+    const params = {};
+    for (const id of Object.keys(PARAM_INFO)) if (isSoundParam(id)) params[id] = this.params[id];
+    this.userSlots[i] = { name: String(name && String(name).trim() ? name : `User ${i + 1}`).slice(0, 24), params };
+    this._persistSlots();
+    return true;
+  }
+
+  _clearUserSlot(index) {
+    const i = Math.round(index);
+    if (!(i >= 0 && i < USER_SLOTS)) return false;
+    this.userSlots[i] = null;
+    this._persistSlots();
+    return true;
+  }
+
   /** Loads a bank preset: every sound parameter not named by the patch returns to its default. */
   _applyPreset(index) {
-    const bank = BANK_PRESETS[Math.round(this.params.bank)] || BANK_PRESETS[0];
-    const entry = bank[index];
+    let entry;
+    if (Math.round(this.params.bank) === USER_BANK) {
+      const slot = this.userSlots[index];
+      entry = slot ? { p: slot.params } : null; // an empty slot leaves the current sound alone
+    } else {
+      entry = (BANK_PRESETS[Math.round(this.params.bank)] || BANK_PRESETS[0])[index];
+    }
     if (!entry) return;
     for (const [id, info] of Object.entries(PARAM_INFO)) {
       if (id === 'preset' || id === 'bank') continue;
@@ -268,6 +349,11 @@ class Fm4OpWam {
   async _applyState(state) {
     const src = state && typeof state.params === 'object' ? state.params : state;
     if (!src || typeof src !== 'object') return;
+    if (Array.isArray(src.userSlots) || Array.isArray(state.userSlots)) {
+      // Slots saved with a project replace this instance's slots; the browser store only changes on an explicit save.
+      this.userSlots = cleanSlots(Array.isArray(state.userSlots) ? state.userSlots : src.userSlots);
+      for (const cb of this.guiListeners) cb('userSlots', 0);
+    }
     // A saved bank/preset index is only a label: the saved parameters below already hold its sound.
     for (const id of ['bank', 'preset']) {
       if (typeof src[id] === 'number' && Number.isFinite(src[id])) {
@@ -433,10 +519,31 @@ class Fm4OpWam {
     BANKS.forEach((b, i) => { const o = document.createElement('option'); o.value = String(i); o.textContent = b; bankSel.appendChild(o); });
     const presetSel = document.createElement('select');
     presetSel.style.cssText = `${fieldCss}flex:1;`;
+    // User-slot controls: name the sound, then save it into the slot chosen above (or clear the slot).
+    const userRow = document.createElement('div');
+    userRow.style.cssText = 'display:none;gap:8px;margin-bottom:10px;';
+    const nameInput = document.createElement('input');
+    nameInput.type = 'text';
+    nameInput.maxLength = 24;
+    nameInput.placeholder = 'Sound name';
+    nameInput.style.cssText = `${fieldCss}flex:1;`;
+    const saveBtn = document.createElement('button');
+    saveBtn.textContent = 'Save to slot';
+    saveBtn.style.cssText = `${fieldCss}cursor:pointer;`;
+    saveBtn.addEventListener('click', () => { this._saveUserSlot(Number(presetSel.value), nameInput.value); fillPresets(); });
+    const clearBtn = document.createElement('button');
+    clearBtn.textContent = 'Clear';
+    clearBtn.style.cssText = `${fieldCss}cursor:pointer;`;
+    clearBtn.addEventListener('click', () => { this._clearUserSlot(Number(presetSel.value)); fillPresets(); });
+    userRow.append(nameInput, saveBtn, clearBtn);
     const fillPresets = () => {
       presetSel.textContent = '';
-      (BANK_PRESETS[Math.round(this.params.bank)] || []).forEach((pr, i) => { const o = document.createElement('option'); o.value = String(i); o.textContent = `${String(i + 1).padStart(2, '0')} ${pr.name}`; presetSel.appendChild(o); });
-      presetSel.value = String(Math.round(this.params.preset));
+      const names = Math.round(this.params.bank) === USER_BANK
+        ? this.userSlots.map((sl, i) => (sl ? sl.name : `(empty ${i + 1})`))
+        : (BANK_PRESETS[Math.round(this.params.bank)] || []).map((pr) => pr.name);
+      names.forEach((nm, i) => { const o = document.createElement('option'); o.value = String(i); o.textContent = `${String(i + 1).padStart(2, '0')} ${nm}`; presetSel.appendChild(o); });
+      presetSel.value = String(Math.min(names.length - 1, Math.round(this.params.preset)));
+      userRow.style.display = Math.round(this.params.bank) === USER_BANK ? 'flex' : 'none';
     };
     fillPresets();
     bankSel.value = String(Math.round(this.params.bank));
@@ -444,8 +551,10 @@ class Fm4OpWam {
     presetSel.addEventListener('change', () => this._setParam('preset', Number(presetSel.value)));
     updaters.bank = (v) => { bankSel.value = String(Math.round(v)); fillPresets(); };
     updaters.preset = (v) => { presetSel.value = String(Math.round(v)); };
+    updaters.userSlots = () => fillPresets();
     pickRow.append(bankSel, presetSel);
     root.appendChild(pickRow);
+    root.appendChild(userRow);
 
     const grid = document.createElement('div');
     grid.style.cssText = 'display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px 12px;';

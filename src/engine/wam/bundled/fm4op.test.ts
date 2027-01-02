@@ -136,3 +136,72 @@ test('Voice stealing caps polyphony at 8 notes', async () => {
   const live = ctx.oscs.slice(base).filter((o) => !o.stopped).length;
   assert.equal(live, 16);
 });
+
+test('Techno/Electro bank: Init plus 12 named patches, each loads in range and plays', async () => {
+  const Fm = await load();
+  const ctx = new FakeCtx();
+  const node = (await Fm.createInstance('g', ctx, null)).audioNode;
+  const names = node.getPresetNames()[1] as string[];
+  assert.equal(names.length, 13);
+  assert.equal(new Set(names).size, 13);
+  const info = await node.getParameterInfo();
+  for (let p = 0; p < 13; p++) {
+    await node.setParameterValues({ ...set('bank', 1), ...set('preset', p) });
+    const v = (await node.getState()).params;
+    for (const [id, meta] of Object.entries(info) as Array<[string, any]>) assert.ok(v[id] >= meta.minValue && v[id] <= meta.maxValue, `${id} preset ${p}`);
+    node.scheduleEvents(noteOn(48), noteOff(48));
+  }
+  await node.setParameterValues({ ...set('bank', 1), ...set('preset', 1) });
+  assert.equal((await node.getState()).params.algorithm, 0, 'Punch Bass is a 2-op patch');
+});
+
+test('User slots save, recall, survive project state and the browser store', async () => {
+  const store = new Map<string, string>();
+  (globalThis as any).localStorage = { getItem: (k: string) => store.get(k) ?? null, setItem: (k: string, v: string) => { store.set(k, v); } };
+  try {
+    const Fm = await load();
+    const inst = await Fm.createInstance('g', new FakeCtx(), null);
+    const node = inst.audioNode;
+    assert.equal(node.getPresetNames()[2].length, 16);
+    await node.setParameterValues({ ...set('bank', 0), ...set('preset', 3) }); // Glass Bell
+    await node.setParameterValues(set('cutoff', 4321));
+    assert.equal(node.saveUserSlot(5, 'My Bell'), true);
+    assert.equal(node.saveUserSlot(99, 'x'), false);
+    assert.equal(node.getPresetNames()[2][5], 'My Bell');
+
+    await node.setParameterValues({ ...set('bank', 0), ...set('preset', 9) });
+    await node.setParameterValues({ ...set('bank', 2), ...set('preset', 5) });
+    const v = (await node.getState()).params;
+    assert.equal(v.cutoff, 4321);
+    assert.equal(v.algorithm, 0);
+
+    // empty slot leaves the sound untouched
+    await node.setParameterValues(set('preset', 6));
+    assert.equal((await node.getState()).params.cutoff, 4321);
+
+    // project state carries the slots
+    const saved = await node.getState();
+    const fromProject = (await Fm.createInstance('g', new FakeCtx(), saved)).audioNode;
+    assert.equal(fromProject.getPresetNames()[2][5], 'My Bell');
+    // a fresh instance with no state reads the browser store
+    const fromBrowser = (await Fm.createInstance('g', new FakeCtx(), null)).audioNode;
+    assert.equal(fromBrowser.getPresetNames()[2][5], 'My Bell');
+
+    node.clearUserSlot(5);
+    assert.equal(node.getPresetNames()[2][5], '(empty 6)');
+    const again = (await Fm.createInstance('g', new FakeCtx(), null)).audioNode;
+    assert.equal(again.getPresetNames()[2][5], '(empty 6)');
+  } finally {
+    delete (globalThis as any).localStorage;
+  }
+});
+
+test('Malformed saved user slots are ignored or clamped', async () => {
+  const Fm = await load();
+  const node = (await Fm.createInstance('g', new FakeCtx(), { params: {}, userSlots: [null, { name: 'Bad', params: { cutoff: 1e9, op1Ratio: 'x' } }, 'junk', 5] })).audioNode;
+  const names = node.getPresetNames()[2] as string[];
+  assert.equal(names[1], 'Bad');
+  assert.equal(names[0], '(empty 1)');
+  await node.setParameterValues({ ...set('bank', 2), ...set('preset', 1) });
+  assert.equal((await node.getState()).params.cutoff, 16000);
+});
