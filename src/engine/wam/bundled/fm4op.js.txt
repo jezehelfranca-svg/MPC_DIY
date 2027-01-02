@@ -1,0 +1,476 @@
+/**
+ * Built-in WAM 2.0 FM 4-Op instrument (MIT License): a lo-fi 2/4-operator FM synth in the spirit of late-80s
+ * Yamaha home keyboards. Eight algorithms (from a plain 2-op pair up to four stacked operators), per-operator
+ * ratio / level / envelope, operator-1 feedback, and a Factory preset bank of original patches.
+ * Zero external fetches, zero AudioWorklet dependency: runs identically offline and in single-file builds.
+ * Schedules Note On/Off, Pitch Bend and All-Notes-Off directly on the Web Audio clock.
+ */
+const MAX_VOICES = 8;
+const MOD_SCALE = 4; // modulation index at operator level 1.0 (in multiples of the modulator frequency)
+
+// Operators are numbered 1-4 in the UI (0-3 in code). `carriers` reach the output; `mods[t]` lists the operators
+// that frequency-modulate operator t. Operators that are not reachable from a carrier stay silent and cost nothing.
+const ALGORITHMS = [
+  { name: '2-Op: 2 > 1', carriers: [0], mods: { 0: [1] } },
+  { name: '2-Op: 2 > 1 + 4 > 3', carriers: [0, 2], mods: { 0: [1], 2: [3] } },
+  { name: '4-Op: 4 > 3 > 2 > 1', carriers: [0], mods: { 0: [1], 1: [2], 2: [3] } },
+  { name: '4-Op: 3 + 4 > 2 > 1', carriers: [0], mods: { 0: [1], 1: [2, 3] } },
+  { name: '4-Op: 2 + (4 > 3) > 1', carriers: [0], mods: { 0: [1, 2], 2: [3] } },
+  { name: '4-Op: 4 > 1, 2, 3', carriers: [0, 1, 2], mods: { 0: [3], 1: [3], 2: [3] } },
+  { name: '4-Op: 3 > 1, 4 > 2', carriers: [0, 1], mods: { 0: [2], 1: [3] } },
+  { name: '4-Op: Additive', carriers: [0, 1, 2, 3], mods: {} },
+];
+
+const BANKS = ['Factory'];
+
+// Op fields per operator: ratio (frequency multiple), level, attack, decay, sustain (fraction), release.
+const OP_FIELDS = [
+  ['Ratio', 'float', 0.25, 16, 1, ' x'],
+  ['Level', 'float', 0, 1, 0.6, ''],
+  ['Attack', 'float', 0.002, 1.5, 0.004, 's'],
+  ['Decay', 'float', 0.02, 3, 0.4, 's'],
+  ['Sustain', 'float', 0, 1, 0.5, ''],
+  ['Release', 'float', 0.02, 3, 0.2, 's'],
+];
+const OP_KEYS = ['Ratio', 'Level', 'Attack', 'Decay', 'Sustain', 'Release'];
+
+// The first eight parameters stay first and unchanged: hardware knobs K1-K8 map to them in order.
+const PARAM_INFO = {
+  algorithm: { label: 'Algorithm', type: 'choice', minValue: 0, maxValue: ALGORITHMS.length - 1, defaultValue: 1, discreteStep: 1, choices: ALGORITHMS.map((a) => a.name) },
+  feedback: { label: 'Feedback', type: 'float', minValue: 0, maxValue: 1, defaultValue: 0 },
+  op2Ratio: null, op2Level: null, op1Decay: null, op1Release: null,
+  cutoff: { label: 'Tone', type: 'float', minValue: 200, maxValue: 16000, defaultValue: 9000, units: 'Hz' },
+  gain: { label: 'Gain', type: 'float', minValue: 0, maxValue: 1, defaultValue: 0.72 },
+  bank: { label: 'Bank', type: 'choice', minValue: 0, maxValue: BANKS.length - 1, defaultValue: 0, discreteStep: 1, choices: BANKS },
+  preset: { label: 'Preset', type: 'float', minValue: 0, maxValue: 31, defaultValue: 0, discreteStep: 1 },
+};
+for (let n = 1; n <= 4; n++) {
+  for (const [name, type, min, max, def, units] of OP_FIELDS) {
+    const id = `op${n}${name}`;
+    // Op 2 is the main modulator in the default 2-op pair, so it starts brighter and slower than the others.
+    const d = n === 1 && name === 'Level' ? 0.8 : n === 2 && name === 'Level' ? 0.5 : def;
+    PARAM_INFO[id] = { label: `Op ${n} ${name}`, type, minValue: min, maxValue: max, defaultValue: d, units };
+  }
+}
+// Re-order so the eight knob parameters come first, in the documented order.
+{
+  const order = ['algorithm', 'feedback', 'op2Ratio', 'op2Level', 'op1Decay', 'op1Release', 'cutoff', 'gain'];
+  const rest = Object.keys(PARAM_INFO).filter((k) => !order.includes(k));
+  const next = {};
+  for (const k of [...order, ...rest]) next[k] = PARAM_INFO[k];
+  for (const k of Object.keys(PARAM_INFO)) delete PARAM_INFO[k];
+  Object.assign(PARAM_INFO, next);
+}
+
+/** Patch shorthand: alg, fb, and four operators [ratio, level, attack, decay, sustain, release]. Names are original. */
+function patch(alg, fb, ops, tone = 9000) {
+  const p = { algorithm: alg, feedback: fb, cutoff: tone };
+  ops.forEach((op, i) => {
+    OP_KEYS.forEach((key, k) => { p[`op${i + 1}${key}`] = op[k]; });
+  });
+  return p;
+}
+
+const FACTORY = [
+  { name: 'Init 2-Op', p: {} },
+  { name: 'Tine Keys', p: patch(1, 0, [[1, 0.8, 0.004, 1.4, 0.15, 0.35], [14, 0.22, 0.002, 0.18, 0, 0.1], [1, 0.5, 0.004, 1.2, 0.1, 0.3], [1, 0.3, 0.002, 0.5, 0, 0.2]]) },
+  { name: 'Pocket Piano', p: patch(1, 0.05, [[1, 0.8, 0.003, 1.0, 0.1, 0.25], [2, 0.35, 0.002, 0.3, 0, 0.12], [1, 0.45, 0.003, 0.7, 0.05, 0.2], [3, 0.18, 0.002, 0.15, 0, 0.1]], 7000) },
+  { name: 'Glass Bell', p: patch(0, 0, [[1, 0.8, 0.002, 2.4, 0, 1.2], [3.5, 0.55, 0.002, 1.4, 0, 0.8], [1, 0, 0.004, 0.4, 0, 0.2], [1, 0, 0.004, 0.4, 0, 0.2]], 12000) },
+  { name: 'Toy Bell', p: patch(1, 0, [[2, 0.75, 0.002, 1.1, 0, 0.5], [5.04, 0.5, 0.002, 0.6, 0, 0.3], [4, 0.5, 0.002, 0.9, 0, 0.4], [7, 0.25, 0.002, 0.3, 0, 0.2]], 11000) },
+  { name: 'Vibes', p: patch(1, 0, [[1, 0.8, 0.003, 1.8, 0.2, 0.7], [4, 0.2, 0.002, 0.4, 0, 0.2], [1, 0.4, 0.003, 1.6, 0.15, 0.6], [10, 0.1, 0.002, 0.2, 0, 0.1]], 8000) },
+  { name: 'Marimba', p: patch(0, 0, [[1, 0.85, 0.002, 0.45, 0, 0.18], [4, 0.4, 0.002, 0.08, 0, 0.06], [1, 0, 0.004, 0.4, 0, 0.2], [1, 0, 0.004, 0.4, 0, 0.2]], 6500) },
+  { name: 'Brass Hit', p: patch(2, 0.35, [[1, 0.8, 0.03, 0.5, 0.7, 0.18], [1, 0.55, 0.05, 0.6, 0.6, 0.15], [1, 0.4, 0.03, 0.4, 0.5, 0.15], [1, 0.5, 0.04, 0.5, 0.6, 0.15]], 5500) },
+  { name: 'Soft Brass', p: patch(3, 0.2, [[1, 0.8, 0.09, 0.6, 0.7, 0.3], [1, 0.35, 0.1, 0.7, 0.55, 0.25], [2, 0.2, 0.08, 0.5, 0.4, 0.2], [1, 0.25, 0.1, 0.6, 0.5, 0.25]], 4800) },
+  { name: 'Slap Bass', p: patch(0, 0.15, [[1, 0.9, 0.002, 0.35, 0.35, 0.1], [1, 0.6, 0.002, 0.16, 0.05, 0.08], [1, 0, 0.004, 0.4, 0, 0.2], [1, 0, 0.004, 0.4, 0, 0.2]], 3600) },
+  { name: 'Rubber Bass', p: patch(2, 0.3, [[1, 0.9, 0.003, 0.5, 0.4, 0.12], [1, 0.55, 0.003, 0.25, 0.1, 0.1], [1, 0.4, 0.003, 0.2, 0, 0.08], [0.5, 0.35, 0.003, 0.3, 0.2, 0.1]], 3000) },
+  { name: 'Pluck Harp', p: patch(0, 0, [[1, 0.8, 0.002, 1.3, 0, 0.5], [2, 0.3, 0.002, 0.12, 0, 0.08], [1, 0, 0.004, 0.4, 0, 0.2], [1, 0, 0.004, 0.4, 0, 0.2]], 9500) },
+  { name: 'Pluck Guitar', p: patch(3, 0.1, [[1, 0.85, 0.002, 0.7, 0.05, 0.2], [1, 0.4, 0.002, 0.2, 0, 0.1], [3, 0.2, 0.002, 0.1, 0, 0.08], [1, 0.3, 0.002, 0.15, 0, 0.1]], 6500) },
+  { name: 'Drawbar Organ', p: patch(7, 0.1, [[1, 0.5, 0.008, 0.2, 0.95, 0.1], [2, 0.4, 0.008, 0.2, 0.95, 0.1], [3, 0.22, 0.008, 0.2, 0.95, 0.1], [4, 0.14, 0.008, 0.2, 0.95, 0.1]], 7500) },
+  { name: 'Reed Clav', p: patch(4, 0.25, [[1, 0.8, 0.002, 0.3, 0.2, 0.08], [3, 0.4, 0.002, 0.1, 0, 0.06], [1, 0.3, 0.002, 0.12, 0, 0.06], [7, 0.3, 0.002, 0.08, 0, 0.05]], 6000) },
+  { name: 'Breath Flute', p: patch(0, 0.22, [[1, 0.8, 0.07, 0.4, 0.8, 0.22], [1, 0.18, 0.05, 0.3, 0.5, 0.2], [1, 0, 0.004, 0.4, 0, 0.2], [1, 0, 0.004, 0.4, 0, 0.2]], 6500) },
+  { name: 'Tape Pad', p: patch(6, 0.1, [[1, 0.5, 0.5, 1.2, 0.8, 1.2], [2, 0.18, 0.6, 1.4, 0.6, 1.2], [1.005, 0.5, 0.5, 1.2, 0.8, 1.2], [3, 0.16, 0.7, 1.4, 0.55, 1.2]], 4200) },
+];
+
+const BANK_PRESETS = [FACTORY];
+
+function midiToFreq(midi, bendSemitones = 0) {
+  return 440 * Math.pow(2, (midi + bendSemitones - 69) / 12);
+}
+
+/** Operators that actually sound: every carrier plus everything that modulates one, directly or indirectly. */
+function activeOps(alg) {
+  const seen = new Set();
+  const visit = (o) => {
+    if (seen.has(o)) return;
+    seen.add(o);
+    for (const m of alg.mods[o] || []) visit(m);
+  };
+  for (const c of alg.carriers) visit(c);
+  return seen;
+}
+
+class Fm4OpWam {
+  static isWebAudioModuleConstructor = true;
+
+  static async createInstance(groupId, audioContext, initialState) {
+    const inst = new Fm4OpWam(groupId, audioContext);
+    await inst.initialize(initialState);
+    return inst;
+  }
+
+  constructor(groupId, audioContext) {
+    this.groupId = groupId;
+    this.audioContext = audioContext;
+    this.moduleId = 'com.mpcDiy.fm4op';
+    this.instanceId = `${this.moduleId}-${Math.random().toString(36).slice(2, 10)}`;
+    this.isWebAudioModule = true;
+    this.descriptor = {
+      identifier: this.moduleId,
+      name: 'WAM FM 4-Op',
+      vendor: 'MPC Key Studio',
+      description: 'Built-in offline lo-fi 2/4-operator FM synthesizer with preset banks (WAM 2.0)',
+      version: '1.0.0',
+      sdkVersion: '1.0.0',
+      keywords: ['instrument', 'synth', 'fm'],
+      isInstrument: true,
+      hasAudioInput: false,
+      hasAudioOutput: true,
+      hasMidiInput: true,
+      hasMidiOutput: false,
+    };
+    this.params = {};
+    for (const [id, info] of Object.entries(PARAM_INFO)) this.params[id] = info.defaultValue;
+    this.pitchBendSemitones = 0;
+    this.voices = new Map();
+    this.voiceOrder = [];
+    this.guiListeners = new Set();
+    this.destroyed = false;
+  }
+
+  async initialize(initialState) {
+    const ctx = this.audioContext;
+    const output = ctx.createGain();
+    const master = ctx.createGain();
+    master.gain.value = this.params.gain * 0.5;
+    const tone = ctx.createBiquadFilter();
+    tone.type = 'lowpass';
+    tone.frequency.value = this.params.cutoff;
+    tone.Q.value = 0.707;
+    tone.connect(master);
+    master.connect(output);
+    this._master = master;
+    this._tone = tone;
+
+    if (initialState && typeof initialState === 'object') await this._applyState(initialState);
+
+    const self = this;
+    output.moduleId = this.moduleId;
+    output.instanceId = this.instanceId;
+    output.getState = async () => ({ params: { ...self.params } });
+    output.setState = async (s) => { await self._applyState(s); };
+    output.getPresetNames = () => BANK_PRESETS.map((bank) => bank.map((pr) => pr.name));
+    output.getParameterInfo = async (...ids) => {
+      if (!ids || ids.length === 0) return { ...PARAM_INFO };
+      const out = {};
+      for (const id of ids) if (PARAM_INFO[id]) out[id] = PARAM_INFO[id];
+      return out;
+    };
+    output.getParameterValues = async (normalized = false, ...ids) => {
+      const keys = ids && ids.length > 0 ? ids : Object.keys(PARAM_INFO);
+      const out = {};
+      for (const id of keys) {
+        const info = PARAM_INFO[id];
+        if (!info) continue;
+        const val = self.params[id];
+        const norm = (val - info.minValue) / Math.max(1e-6, info.maxValue - info.minValue);
+        out[id] = { id, value: normalized ? norm : val, normalized };
+      }
+      return out;
+    };
+    output.setParameterValues = async (values) => {
+      if (!values || typeof values !== 'object') return;
+      // A bank change and a preset change in one call must land in that order.
+      const entries = Object.entries(values).sort(([a], [b]) => (a === 'bank' ? -1 : b === 'bank' ? 1 : 0));
+      for (const [key, entry] of entries) {
+        const id = entry && entry.id ? entry.id : key;
+        const info = PARAM_INFO[id];
+        if (!info || !entry || typeof entry.value !== 'number' || !Number.isFinite(entry.value)) continue;
+        let next = entry.normalized ? info.minValue + entry.value * (info.maxValue - info.minValue) : entry.value;
+        if (info.discreteStep) next = info.minValue + Math.round((next - info.minValue) / info.discreteStep) * info.discreteStep;
+        self._setParam(id, Math.max(info.minValue, Math.min(info.maxValue, next)));
+      }
+    };
+    output.scheduleEvents = (...events) => {
+      if (self.destroyed) return;
+      for (const ev of events) {
+        if (!ev || ev.type !== 'wam-midi' || !ev.data || !ev.data.bytes) continue;
+        const t = typeof ev.time === 'number' && Number.isFinite(ev.time) ? Math.max(ctx.currentTime, ev.time) : ctx.currentTime;
+        self._handleMidi(ev.data.bytes, t);
+      }
+    };
+    output.clearEvents = () => { self._allNotesOff(ctx.currentTime); };
+    output.destroy = () => {
+      if (self.destroyed) return;
+      self.destroyed = true;
+      self._allNotesOff(ctx.currentTime);
+      try { tone.disconnect(); master.disconnect(); output.disconnect(); } catch {}
+      self.guiListeners.clear();
+    };
+
+    this.audioNode = output;
+    return output;
+  }
+
+  _setParam(id, value) {
+    if (id === 'preset') {
+      this.params.preset = value;
+      this._applyPreset(Math.round(value));
+      for (const cb of this.guiListeners) cb('preset', value);
+      return;
+    }
+    this._setParamValue(id, value);
+  }
+
+  _setParamValue(id, value) {
+    this.params[id] = value;
+    const now = this.audioContext.currentTime;
+    if (id === 'cutoff' && this._tone) this._tone.frequency.setTargetAtTime(value, now, 0.015);
+    else if (id === 'gain' && this._master) this._master.gain.setTargetAtTime(value * 0.5, now, 0.015);
+    for (const cb of this.guiListeners) cb(id, value);
+  }
+
+  /** Loads a bank preset: every sound parameter not named by the patch returns to its default. */
+  _applyPreset(index) {
+    const bank = BANK_PRESETS[Math.round(this.params.bank)] || BANK_PRESETS[0];
+    const entry = bank[index];
+    if (!entry) return;
+    for (const [id, info] of Object.entries(PARAM_INFO)) {
+      if (id === 'preset' || id === 'bank') continue;
+      const v = Object.prototype.hasOwnProperty.call(entry.p, id) ? entry.p[id] : info.defaultValue;
+      this._setParamValue(id, v);
+    }
+  }
+
+  async _applyState(state) {
+    const src = state && typeof state.params === 'object' ? state.params : state;
+    if (!src || typeof src !== 'object') return;
+    // A saved bank/preset index is only a label: the saved parameters below already hold its sound.
+    for (const id of ['bank', 'preset']) {
+      if (typeof src[id] === 'number' && Number.isFinite(src[id])) {
+        const info = PARAM_INFO[id];
+        this.params[id] = Math.max(info.minValue, Math.min(info.maxValue, Math.round(src[id])));
+        for (const cb of this.guiListeners) cb(id, this.params[id]);
+      }
+    }
+    for (const [id, info] of Object.entries(PARAM_INFO)) {
+      if (id === 'preset' || id === 'bank') continue;
+      const v = src[id];
+      if (typeof v === 'number' && Number.isFinite(v)) this._setParamValue(id, Math.max(info.minValue, Math.min(info.maxValue, v)));
+    }
+  }
+
+  _handleMidi(bytes, when) {
+    const status = bytes[0] & 0xf0;
+    const d1 = bytes[1] ?? 0;
+    const d2 = bytes[2] ?? 0;
+    if (status === 0x90 && d2 > 0) this._noteOn(d1, d2 / 127, when);
+    else if (status === 0x80 || (status === 0x90 && d2 === 0)) this._noteOff(d1, when);
+    else if (status === 0xb0 && (d1 === 120 || d1 === 123)) this._allNotesOff(when);
+    else if (status === 0xe0) {
+      const raw = ((d2 << 7) | d1) - 8192;
+      this.pitchBendSemitones = (raw / 8192) * 2;
+      for (const v of this.voices.values()) {
+        const base = midiToFreq(v.midi, this.pitchBendSemitones);
+        try { for (const op of v.ops) { op.freq = base * op.ratio; for (const o of op.oscs) o.frequency.setTargetAtTime(op.freq, when, 0.008); } } catch {}
+      }
+    }
+  }
+
+  _noteOn(midi, vel, when) {
+    const ctx = this.audioContext;
+    if (!this._tone) return;
+    if (this.voices.has(midi)) this._noteOff(midi, when);
+    while (this.voiceOrder.length >= MAX_VOICES) {
+      const oldest = this.voiceOrder.shift();
+      if (oldest !== undefined) this._noteOff(oldest, when);
+    }
+
+    const p = this.params;
+    const alg = ALGORITHMS[Math.round(p.algorithm)] || ALGORITHMS[0];
+    const active = activeOps(alg);
+    const base = midiToFreq(midi, this.pitchBendSemitones);
+    const voiceOut = ctx.createGain();
+    voiceOut.gain.value = 1 / Math.sqrt(alg.carriers.length);
+    voiceOut.connect(this._tone);
+
+    const ops = [];
+    const nodes = [voiceOut];
+    for (let i = 0; i < 4; i++) {
+      if (!active.has(i)) { ops.push(null); continue; }
+      const n = i + 1;
+      const ratio = p[`op${n}Ratio`];
+      const isCarrier = alg.carriers.includes(i);
+      // Velocity opens carriers (loudness) and modulators (brightness), the latter less so.
+      const level = p[`op${n}Level`] * (isCarrier ? 0.35 + 0.65 * vel : 0.6 + 0.4 * vel);
+      const freq = base * ratio;
+      const osc = ctx.createOscillator();
+      osc.type = 'sine';
+      osc.frequency.setValueAtTime(freq, when);
+      const env = ctx.createGain();
+      const a = Math.max(0.002, p[`op${n}Attack`]);
+      const d = Math.max(0.02, p[`op${n}Decay`]);
+      const peak = Math.max(0.0001, level);
+      const sus = Math.max(0.0001, peak * p[`op${n}Sustain`]);
+      env.gain.setValueAtTime(0.0001, when);
+      env.gain.linearRampToValueAtTime(peak, when + a);
+      env.gain.exponentialRampToValueAtTime(sus, when + a + d);
+      osc.connect(env);
+      osc.start(when);
+      const op = { index: i, ratio, freq, oscs: [osc], env, osc, peak, release: Math.max(0.02, p[`op${n}Release`]) };
+      nodes.push(osc, env);
+
+      // Operator 1 feedback: a second copy of the operator phase-modulates the first, which gives the
+      // saw-like brightening of hardware feedback without a Web Audio feedback cycle.
+      if (i === 0 && p.feedback > 0.001) {
+        const fbOsc = ctx.createOscillator();
+        fbOsc.type = 'sine';
+        fbOsc.frequency.setValueAtTime(freq, when);
+        const fbDepth = ctx.createGain();
+        fbDepth.gain.value = p.feedback * freq * 2.2;
+        fbOsc.connect(fbDepth);
+        fbDepth.connect(osc.frequency);
+        fbOsc.start(when);
+        op.oscs.push(fbOsc);
+        nodes.push(fbOsc, fbDepth);
+      }
+      ops.push(op);
+      if (isCarrier) env.connect(voiceOut);
+    }
+    // Wire modulators into their targets; depth scales with the modulator's own frequency.
+    for (const [target, sources] of Object.entries(alg.mods)) {
+      const t = ops[Number(target)];
+      if (!t) continue;
+      for (const s of sources) {
+        const src = ops[s];
+        if (!src) continue;
+        const depth = ctx.createGain();
+        depth.gain.value = src.freq * MOD_SCALE;
+        src.env.connect(depth);
+        depth.connect(t.osc.frequency);
+        nodes.push(depth);
+      }
+    }
+
+    const voice = { midi, ops: ops.filter(Boolean), voiceOut, nodes, released: false };
+    this.voices.set(midi, voice);
+    this.voiceOrder.push(midi);
+    // A modulator can outlive a carrier; clean up when the last oscillator ends.
+    const all = voice.ops.flatMap((o) => o.oscs);
+    let alive = all.length;
+    for (const o of all) {
+      o.onended = () => {
+        alive -= 1;
+        if (alive > 0) return;
+        if (this.voices.get(midi) === voice) this.voices.delete(midi);
+        this.voiceOrder = this.voiceOrder.filter((m) => m !== midi || this.voices.has(m));
+        for (const node of nodes) { try { node.disconnect(); } catch {} }
+      };
+    }
+  }
+
+  _noteOff(midi, when) {
+    const voice = this.voices.get(midi);
+    if (!voice || voice.released) return;
+    voice.released = true;
+    this.voices.delete(midi);
+    this.voiceOrder = this.voiceOrder.filter((m) => m !== midi);
+    for (const op of voice.ops) {
+      try {
+        op.env.gain.cancelScheduledValues(when);
+        op.env.gain.setValueAtTime(Math.max(0.0005, op.env.gain.value || op.peak * 0.5), when);
+        op.env.gain.exponentialRampToValueAtTime(0.0001, when + op.release);
+        for (const o of op.oscs) o.stop(when + op.release + 0.02);
+      } catch {}
+    }
+  }
+
+  _allNotesOff(when) {
+    for (const midi of Array.from(this.voices.keys())) this._noteOff(midi, when);
+    this.voices.clear();
+    this.voiceOrder = [];
+  }
+
+  async createGui() {
+    const root = document.createElement('div');
+    root.style.cssText = 'background:#111622;color:#e6ecf8;border:1px solid #2b354b;border-radius:8px;padding:12px;font-family:system-ui,sans-serif;max-width:520px;width:100%;box-sizing:border-box;';
+    const title = document.createElement('div');
+    title.textContent = 'WAM FM 4-Op';
+    title.style.cssText = 'font-size:12px;font-weight:700;letter-spacing:0.06em;text-transform:uppercase;color:#f472b6;margin-bottom:10px;';
+    root.appendChild(title);
+
+    const updaters = {};
+    const fieldCss = 'background:#0b0f19;color:#e6ecf8;border:1px solid #2b354b;border-radius:4px;padding:3px;font-size:11px;';
+
+    // Bank + preset pickers.
+    const pickRow = document.createElement('div');
+    pickRow.style.cssText = 'display:flex;gap:8px;margin-bottom:10px;';
+    const bankSel = document.createElement('select');
+    bankSel.style.cssText = fieldCss;
+    BANKS.forEach((b, i) => { const o = document.createElement('option'); o.value = String(i); o.textContent = b; bankSel.appendChild(o); });
+    const presetSel = document.createElement('select');
+    presetSel.style.cssText = `${fieldCss}flex:1;`;
+    const fillPresets = () => {
+      presetSel.textContent = '';
+      (BANK_PRESETS[Math.round(this.params.bank)] || []).forEach((pr, i) => { const o = document.createElement('option'); o.value = String(i); o.textContent = `${String(i + 1).padStart(2, '0')} ${pr.name}`; presetSel.appendChild(o); });
+      presetSel.value = String(Math.round(this.params.preset));
+    };
+    fillPresets();
+    bankSel.value = String(Math.round(this.params.bank));
+    bankSel.addEventListener('change', () => { this._setParam('bank', Number(bankSel.value)); this._setParam('preset', 0); fillPresets(); });
+    presetSel.addEventListener('change', () => this._setParam('preset', Number(presetSel.value)));
+    updaters.bank = (v) => { bankSel.value = String(Math.round(v)); fillPresets(); };
+    updaters.preset = (v) => { presetSel.value = String(Math.round(v)); };
+    pickRow.append(bankSel, presetSel);
+    root.appendChild(pickRow);
+
+    const grid = document.createElement('div');
+    grid.style.cssText = 'display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px 12px;';
+    for (const [id, info] of Object.entries(PARAM_INFO)) {
+      if (id === 'bank' || id === 'preset') continue;
+      const wrap = document.createElement('label');
+      wrap.style.cssText = 'display:flex;flex-direction:column;gap:3px;font-size:11px;color:#b8c3d8;';
+      const head = document.createElement('span');
+      head.style.cssText = 'display:flex;justify-content:space-between;font-family:monospace;font-size:10px;';
+      const nameEl = document.createElement('span');
+      nameEl.textContent = info.label;
+      const valEl = document.createElement('span');
+      valEl.style.color = '#f472b6';
+      head.append(nameEl, valEl);
+      wrap.appendChild(head);
+      const fmt = (v) => (info.type === 'choice' ? info.choices[Math.round(v)] : info.maxValue >= 100 ? `${Math.round(v)}${info.units || ''}` : `${v.toFixed(2)}${info.units || ''}`);
+      const input = document.createElement('input');
+      input.type = 'range';
+      input.min = String(info.minValue);
+      input.max = String(info.maxValue);
+      input.step = info.discreteStep ? String(info.discreteStep) : info.maxValue >= 100 ? '1' : '0.01';
+      input.value = String(this.params[id]);
+      input.style.cssText = 'width:100%;accent-color:#f472b6;';
+      valEl.textContent = fmt(this.params[id]);
+      input.addEventListener('input', () => this._setParam(id, Number(input.value)));
+      updaters[id] = (v) => { input.value = String(v); valEl.textContent = fmt(v); };
+      wrap.appendChild(input);
+      grid.appendChild(wrap);
+    }
+    const listener = (id, v) => updaters[id]?.(v);
+    this.guiListeners.add(listener);
+    root._wamGuiCleanup = () => this.guiListeners.delete(listener);
+    root.appendChild(grid);
+    return root;
+  }
+
+  destroyGui(el) {
+    if (el && typeof el._wamGuiCleanup === 'function') el._wamGuiCleanup();
+  }
+}
+
+export default Fm4OpWam;
