@@ -530,12 +530,17 @@ class Fm4OpWam {
     const saveBtn = document.createElement('button');
     saveBtn.textContent = 'Save to slot';
     saveBtn.style.cssText = `${fieldCss}cursor:pointer;`;
-    saveBtn.addEventListener('click', () => { this._saveUserSlot(Number(presetSel.value), nameInput.value); fillPresets(); });
+    saveBtn.addEventListener('click', () => { this._saveUserSlot(Number(destSel.value), nameInput.value); fillPresets(); });
     const clearBtn = document.createElement('button');
     clearBtn.textContent = 'Clear';
     clearBtn.style.cssText = `${fieldCss}cursor:pointer;`;
-    clearBtn.addEventListener('click', () => { this._clearUserSlot(Number(presetSel.value)); fillPresets(); });
-    userRow.append(nameInput, saveBtn, clearBtn);
+    clearBtn.addEventListener('click', () => { this._clearUserSlot(Number(destSel.value)); fillPresets(); });
+    // The destination picker never recalls a sound, so the current edits are what gets saved.
+    const destSel = document.createElement('select');
+    destSel.style.cssText = fieldCss;
+    destSel.title = 'Slot to save into';
+    saveBtn.addEventListener('click', () => { nameInput.value = ''; });
+    userRow.append(destSel, nameInput, saveBtn, clearBtn);
     const fillPresets = () => {
       presetSel.textContent = '';
       const names = Math.round(this.params.bank) === USER_BANK
@@ -543,11 +548,21 @@ class Fm4OpWam {
         : (BANK_PRESETS[Math.round(this.params.bank)] || []).map((pr) => pr.name);
       names.forEach((nm, i) => { const o = document.createElement('option'); o.value = String(i); o.textContent = `${String(i + 1).padStart(2, '0')} ${nm}`; presetSel.appendChild(o); });
       presetSel.value = String(Math.min(names.length - 1, Math.round(this.params.preset)));
+      const keep = destSel.value;
+      destSel.textContent = '';
+      names.forEach((nm, i) => { const o = document.createElement('option'); o.value = String(i); o.textContent = `Slot ${i + 1}`; destSel.appendChild(o); });
+      destSel.value = keep && Number(keep) < names.length ? keep : presetSel.value;
       userRow.style.display = Math.round(this.params.bank) === USER_BANK ? 'flex' : 'none';
     };
     fillPresets();
     bankSel.value = String(Math.round(this.params.bank));
-    bankSel.addEventListener('change', () => { this._setParam('bank', Number(bankSel.value)); this._setParam('preset', 0); fillPresets(); });
+    bankSel.addEventListener('change', () => {
+      this._setParam('bank', Number(bankSel.value));
+      // Entering the User bank keeps the sound on screen so it can be saved; the built-in banks load their first patch.
+      if (Math.round(this.params.bank) === USER_BANK) this.params.preset = 0;
+      else this._setParam('preset', 0);
+      fillPresets();
+    });
     presetSel.addEventListener('change', () => this._setParam('preset', Number(presetSel.value)));
     updaters.bank = (v) => { bankSel.value = String(Math.round(v)); fillPresets(); };
     updaters.preset = (v) => { presetSel.value = String(Math.round(v)); };
